@@ -133,6 +133,52 @@ async fn a_value_is_released_under_a_seal_after_its_record_is_stored() {
         )
     );
     assert_eq!(event["name"], "");
+
+    // The origin is what a browser gives as the origin of a document: a name a browser takes
+    // for a host is no reason to refuse a login, and the record states the origin as it is.
+    for origin in [
+        "https://some_name.example.com",
+        "https://[2001:db8::1]:8443",
+        "https://localhost:3000",
+    ] {
+        let answer = harness
+            .post(
+                "/v4/vault/release",
+                release(&device, json!({"record": password}), "password", origin),
+            )
+            .await;
+        assert_eq!(answer.status, 200, "{origin}: {}", answer.json());
+        assert_eq!(
+            opened(&answer.json(), &device, id, "password", origin).as_deref(),
+            Some("hunter2-pw"),
+            "{origin}"
+        );
+        assert_eq!(device.last_event(&harness)["origin"], origin);
+    }
+    // A text that is no origin: nothing reaches the log store.
+    let stored = harness.log.written().len();
+    for origin in [
+        "http://login.example.com",
+        "https://",
+        "https://login.example.com/",
+        "https://login.example.com/path",
+        "https://user@login.example.com",
+        "https://login.example.com?next",
+        "https://login example.com",
+    ] {
+        let answer = harness
+            .post(
+                "/v4/vault/release",
+                release(&device, json!({"record": password}), "password", origin),
+            )
+            .await;
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (400, "invalid_request"),
+            "{origin}"
+        );
+    }
+    assert_eq!(harness.log.written().len(), stored);
     // A store that does not confirm: no value.
     harness.log.answer_writes(Mode::Status(500));
     let answer = harness.post("/v4/vault/release", request).await;
@@ -221,6 +267,31 @@ async fn a_named_secret_is_released_only_for_an_origin_it_is_bound_to() {
     let events = device.events(&harness);
     assert_eq!(events.len(), stored + 1);
     assert_eq!(events.last().unwrap().1[0]["origin"], origin);
+    // A text in the place of the host that is no host is in no list of hosts: the value is
+    // not bound to such an origin, also when the text ends like a host of the value.
+    for origin in [
+        "https://some_name.shop.example",
+        "https://Shop.example",
+        "https://shop.example:80a",
+        "https://[2001:db8::1]",
+    ] {
+        let stored = device.events(&harness).len();
+        let answer = harness
+            .post(
+                "/v4/vault/release",
+                release(&device, json!({"record": page}), "value", origin),
+            )
+            .await;
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (403, "not_allowed"),
+            "{origin}"
+        );
+        assert!(answer.json().get("sealed").is_none());
+        let events = device.events(&harness);
+        assert_eq!(events.len(), stored + 1, "{origin}");
+        assert_eq!(events.last().unwrap().1[0]["origin"], origin);
+    }
     // A request value is put into requests and handed to no caller.
     let request_value = named_secret(
         &device,
@@ -774,6 +845,20 @@ async fn a_one_time_value_stays_in_memory_until_its_time_or_its_discard() {
         (&json!(id), &json!("one_time"))
     );
     assert!(event.get("record_id").is_none());
+    // A value of every host goes to every origin, whatever stands in the place of its host.
+    let source = json!({"one_time": {"key_id": device.key_id(), "id": id}});
+    let origin = "https://some_name.example.com";
+    let answer = harness
+        .post(
+            "/v4/vault/release",
+            release(&device, source, "value", origin),
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    assert_eq!(
+        opened(&answer.json(), &device, id, "value", origin).as_deref(),
+        Some(VALUE)
+    );
     // An hour after its first use the value is gone.
     harness.advance_with_credentials(3_599_000).await;
     assert_eq!(release_one_time(&harness, &device, id).await.status, 200);

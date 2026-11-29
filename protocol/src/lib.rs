@@ -192,6 +192,8 @@ pub mod limits {
     pub const SLOT_NAME_BYTES: usize = 64;
     /// Longest host, in bytes.
     pub const HOST_BYTES: usize = 253;
+    /// Longest origin a call of `vault/release` states, in bytes.
+    pub const ORIGIN_BYTES: usize = 512;
     /// Longest label of a host, in bytes.
     pub const HOST_LABEL_BYTES: usize = 63;
     /// Longest stored vault value, in bytes.

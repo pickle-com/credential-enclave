@@ -20,6 +20,15 @@
 //! Where a named secret may be used stands in its plaintext, so that check is made after the
 //! record of the call is stored: a call that states an origin the value is not bound to gets
 //! no value, and the record with that origin stays for the user to see.
+//!
+//! The origin is what the operator domain states. The node checks its form
+//! (`credential_enclave_protocol::vault::Origin`: a text behind `https://` without a path)
+//! and writes it into the record as it is. A password, a card and a TOTP code are bound to no
+//! origin in their record: the node compares the origin of their call with nothing, and a
+//! name a browser takes for a host is no reason to refuse it. A named secret and a one-time
+//! value are handed out for an origin whose host is among their sites. A text in the place of
+//! the host that is no host by the grammar of the sites is in no list of hosts, and a
+//! one-time value of every host goes to every origin.
 
 use std::sync::Arc;
 

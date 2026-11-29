@@ -2174,6 +2174,15 @@ fn vault_reach_section() -> Value {
         "https://",
         "shop.example",
         "",
+        "https://some_name.example.com",
+        "https://localhost:3000",
+        "https://[2001:db8::1]",
+        "https://[2001:db8::1]:8443",
+        "https://shop.example?next",
+        "https://shop.example#top",
+        "https://shop.example\\",
+        "https://shop .example",
+        "https://shop.example\n",
     ]
     .into_iter()
     .map(|stated| {
@@ -2201,6 +2210,14 @@ fn vault_reach_section() -> Value {
         ),
         (json!(["shop.example"]), "https://.shop.example"),
         (json!("any"), "https://whatever.example"),
+        // The text in the place of the host of an origin is compared as it stands: one that
+        // is no host is in no list of hosts, and `"any"` is every origin.
+        (json!(["example.com"]), "https://some_name.example.com"),
+        (json!(["shop.example"]), "https://Shop.example"),
+        (json!(["shop.example"]), "https://shop.example:80a"),
+        (json!(["shop.example"]), "https://[2001:db8::1]:8443"),
+        (json!("any"), "https://some_name.example.com"),
+        (json!("any"), "https://[2001:db8::1]:8443"),
     ]
     .into_iter()
     .map(|(sites, stated)| {
