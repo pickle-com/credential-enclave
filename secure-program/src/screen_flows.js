@@ -1,39 +1,360 @@
 // What each protected screen does: the values the program hands it, its actions, and the procedure
-// that opens it.
+// that opens it. The screens of the vault are in vault.js.
 
-/** Shows the transfer of a master key on its protected screen. */
+// ---- access_log ----
+
+/** The setting a screen shows for a key: {state, days}. No record of a setting, a setting the
+ *  device does not know and a turning off that waits for its confirmation show as off, with the
+ *  period the next turning on offers. */
+function shownSetting(setting, kept) {
+  if (setting !== null && setting.state === "on" && !(kept !== null && kept.off_pending)) {
+    return { state: "on", days: setting.days };
+  }
+  return { state: "off", days: kept === null ? FIRST_PERIOD_DAYS : kept.period_days };
+}
+
+/** The values of the access log screen for one key, from what the device keeps: nothing is read
+ *  yet. */
+function keptLogValues(view) {
+  const keyId = view.selected;
+  const kept = keyId === null ? null : keptDelegation(keyId);
+  const read = keyId === null ? null : readStored("log." + keyId);
+  view.seen = kept === null ? null : kept.setting;
+  view.confirmed = false;
+  view.rows = [];
+  return {
+    selected: keyId, selected_current: keyId !== null && keyId === view.accountKeyId,
+    read_state: keyId === null ? "read" : "reading",
+    read_text: read === null || read.read_ms === 0 ? null : formatTime(read.read_ms, "stamp"),
+    setting: shownSetting(view.seen, kept), setting_read: false, off_pending: kept !== null && kept.off_pending,
+    days: [], has_more: false, older_state: "idle", summary: null,
+  };
+}
+
+/** Hands the setting of the selected key to the screen as the device knows it now. read is
+ *  whether a node stated it in this screen. */
+function showLogSetting(view, setting, read) {
+  const kept = keptDelegation(view.selected);
+  view.seen = setting;
+  if (read) view.confirmed = true;
+  updateScreen(view.session, {
+    setting: shownSetting(setting, kept), setting_read: view.confirmed, off_pending: kept !== null && kept.off_pending,
+  });
+}
+
+/** Reads the first content of the selected key on the read line and hands it to the screen, then
+ *  counts the uses of the last seven days page by page. A read the user left behind (another key,
+ *  a closed screen) hands nothing. A read a newer read of the same key waits behind hands nothing
+ *  it read; when it could not read, it says so, so the screen does not go on saying that it reads
+ *  for the time of two reads. */
+function startLogRead(view) {
+  const keyId = view.selected;
+  const key = view.keys.get(keyId);
+  if (key === undefined) return;
+  view.reads += 1;
+  const mine = view.reads;
+  const wanted = function () { return !view.session.ended && view.selected === keyId; };
+  const current = function () { return wanted() && view.reads === mine; };
+  onLine("read", async function () {
+    if (!current()) return;
+    const first = await readFirst(key);
+    if (!current()) {
+      if (wanted() && !first.events_read) updateScreen(view.session, { read_state: "unread" });
+      return;
+    }
+    view.rows = first.rows;
+    const kept = keptDelegation(keyId);
+    view.seen = first.setting_read ? first.setting : kept === null ? null : kept.setting;
+    if (first.setting_read) view.confirmed = true;
+    updateScreen(view.session, {
+      read_state: first.events_read ? "read" : "unread",
+      read_text: first.read_ms === 0 ? null : formatTime(first.read_ms, "stamp"),
+      setting: shownSetting(view.seen, kept), setting_read: view.confirmed, off_pending: kept !== null && kept.off_pending,
+      days: rowDays(view.rows), has_more: first.has_more, older_state: "idle",
+    });
+    if (first.first !== null) {
+      fillSummary(key, first.first, function (counted) {
+        if (current()) updateScreen(view.session, { summary: counted });
+      }).then(noop, noop);
+    }
+  }).then(noop, noop);
+}
+
+/** The key of the selected key when it is the key the account uses; invalid_state otherwise: the
+ *  delegation of a key the account does not use is not turned on. */
+function currentLogKey(view) {
+  const key = view.keys.get(view.selected);
+  if (key === undefined || view.selected !== view.accountKeyId) throw fail("invalid_state", "not the key of the account");
+  return key;
+}
+
+/** One operation on the setting of the selected key. operation returns whether a node confirmed
+ *  that the setting is recorded. The screen follows what the device keeps afterwards, whatever the
+ *  operation came to, and the first content is read anew: the rows of the setting records changed. */
+async function logOperation(view, operation) {
+  const keyId = view.selected;
+  try {
+    const confirmed = await operation();
+    if (view.selected === keyId) {
+      const kept = keptDelegation(keyId);
+      showLogSetting(view, kept === null ? null : kept.setting, confirmed);
+    }
+  } catch (error) {
+    if (view.selected === keyId) {
+      const kept = keptDelegation(keyId);
+      showLogSetting(view, kept === null ? null : kept.setting, failureCode(error) === "setting_changed");
+    }
+    throw error;
+  } finally {
+    if (view.selected === keyId) startLogRead(view);
+  }
+  return {};
+}
+
+/** open_access_log: shows the records and the setting of the delegation of every master key of
+ *  the device. Which keys it reads does not follow what the backend says: the backend names the
+ *  key the account uses, and no more. The screen is drawn at once from what the device keeps and
+ *  filled as the reads come. */
+async function openAccessLogProcedure(args, turn) {
+  const keys = new Map();
+  for (const key of deviceKeys()) keys.set(key.keyId, key);
+  const judged = await settled(judgeKey(turn));
+  const account = readStored("account");
+  const accountKeyId = judged.ok ? judged.value.keyId : account === null ? null : account.key_id;
+  const order = Array.from(keys.keys()).sort(function (a, b) {
+    return a === accountKeyId ? -1 : b === accountKeyId ? 1 : a < b ? -1 : 1;
+  });
+  const view = {
+    session: null, keys: keys, accountKeyId: accountKeyId, selected: order.length === 0 ? null : order[0],
+    seen: null, confirmed: false, rows: [], reads: 0,
+  };
+  const values = Object.assign({
+    keys: order.map(function (keyId) { return { key_id: keyId, short: keyId.slice(0, 4), current: keyId === accountKeyId }; }),
+    character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
+  }, keptLogValues(view));
+  const actions = {
+    refresh: { confirm: false, run: async function () {
+      if (view.selected === null) return {};
+      updateScreen(view.session, { read_state: "reading" });
+      startLogRead(view);
+      return {};
+    } },
+    load_older: { confirm: false, run: async function () {
+      const keyId = view.selected;
+      const key = view.keys.get(keyId);
+      if (key === undefined) return {};
+      updateScreen(view.session, { older_state: "reading" });
+      const mine = view.reads;
+      onLine("read", async function () {
+        const page = await settled(readOlder(key));
+        if (view.session.ended || view.selected !== keyId || view.reads !== mine) return;
+        if (!page.ok) {
+          updateScreen(view.session, { older_state: "unread" });
+          return;
+        }
+        view.rows = view.rows.concat(page.value.rows);
+        updateScreen(view.session, { days: rowDays(view.rows), has_more: page.value.has_more, older_state: "idle" });
+      }).then(noop, noop);
+      return {};
+    } },
+    select_key: { confirm: false, run: async function (given) {
+      if (!view.keys.has(given.key_id)) throw fail("invalid_input", "key_id");
+      view.selected = given.key_id;
+      updateScreen(view.session, keptLogValues(view));
+      startLogRead(view);
+      return {};
+    } },
+    set_delegation: { confirm: true, run: async function (given, actionTurn) {
+      if (typeof given.enabled !== "boolean") throw fail("invalid_input", "enabled");
+      if (given.enabled) {
+        const key = currentLogKey(view);
+        const days = view.session.values.setting.days;
+        const seen = view.seen;
+        return logOperation(view, async function () { return (await changeSetting(key, days, seen, actionTurn)).changed; });
+      }
+      const key = view.keys.get(view.selected);
+      if (key === undefined) throw fail("invalid_state", "no key");
+      return logOperation(view, async function () { return (await turnOff(key, actionTurn)).confirmed; });
+    } },
+    set_days: { confirm: true, run: async function (given, actionTurn) {
+      if (!isPeriod(given.days)) throw fail("invalid_input", "days");
+      const key = currentLogKey(view);
+      if (view.session.values.setting.state !== "on") throw fail("invalid_state", "the delegation is off");
+      const seen = view.seen;
+      return logOperation(view, async function () { return (await changeSetting(key, given.days, seen, actionTurn)).changed; });
+    } },
+  };
+  let session = null;
+  session = await showScreen("access_log", values, Object.assign(actions, closingActions(function () { endScreen(session, {}); })));
+  view.session = session;
+  if (view.selected !== null) startLogRead(view);
+  // The procedure ends with {} however the screen closed.
+  return { finished: session.finished.then(function () { return {}; }, function () { return {}; }) };
+}
+
+// ---- key_create ----
+
+/** create_key: the screen on which the user confirms the making of the master key. The
+ *  confirmation of that screen is the operation of the user that turns the delegation of the key
+ *  on for the first time. */
+async function createKeyProcedure(args, turn) {
+  const judged = await judgeKey(turn);
+  if (judged.keyState === "present") throw fail("invalid_state", judged.keyState);
+  const replace = judged.keyState === "waiting";
+  let session = null;
+  session = await showScreen("key_create", {
+    mode: replace ? "replace" : "first", period_days: FIRST_PERIOD_DAYS,
+    character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
+  }, Object.assign({
+    confirm: { confirm: true, run: async function (given, actionTurn) {
+      endScreen(session, await makeKey(judged, replace, actionTurn));
+      return {};
+    } },
+  }, closingActions(function () { cancelScreen(session); })));
+  return session;
+}
+
+// ---- mail_app_password ----
+
+/** The mail account name an ordinary screen gave, as the screen may show it: a value that is no
+ *  text, is longer than DECLARED_IDENTITY_CHARS or holds a line break or a control character is
+ *  the empty text. The value is not cut: a cut value would be another account name. */
+function declaredIdentity(value) {
+  return typeof value === "string" && Array.from(value).length <= DECLARED_IDENTITY_CHARS && !hasControl(value) ? value : "";
+}
+
+/** enter_app_password: the screen on which the user enters the mail app password. The value comes
+ *  to the program as the argument of the action of that screen only, and goes into the record. */
+async function enterAppPasswordProcedure(args, turn) {
+  const judged = await presentKey(turn);
+  await ensureOn(judged.key, turn);
+  let session = null;
+  session = await showScreen("mail_app_password", { identity: declaredIdentity(args.identity) }, Object.assign({
+    submit: { confirm: true, run: async function (given, actionTurn) {
+      endScreen(session, await saveAppPassword(judged, { username: given.username, password: given.password, request_id: "" }, actionTurn));
+      return {};
+    } },
+  }, closingActions(function () { cancelScreen(session); })));
+  return session;
+}
+
+// ---- key_transfer ----
+
+// The screen of the transfer of this runtime, or null.
+let transferScreen = null;
+// Whether the screen of the transfer is being opened.
+let transferOpening = false;
+
+const TRANSFER_SHOWN_FAILURES = ["code_mismatch", "expired", "taken", "declined", "cancelled"];
+
+/** The values of the transfer screen for the transfer as it stands. A device that asks for the key
+ *  shows the stage requested from the moment its screen opens, while its request goes out. */
+function transferValues() {
+  const run = transferRun;
+  const approving = run !== null && run.role === "approving";
+  let failure = null;
+  if (run !== null && transferTerminal(run.phase)) {
+    failure = TRANSFER_SHOWN_FAILURES.indexOf(run.failure) >= 0 ? run.failure
+      : TRANSFER_SHOWN_FAILURES.indexOf(run.phase) >= 0 ? run.phase : null;
+  }
+  return {
+    role: approving ? "approving" : "requesting", stage: run === null ? "requested" : run.phase,
+    code: transferShownCode(), failure: failure,
+    device: approving ? declaredName(run.device.model) : null,
+  };
+}
+
+/** Opens the screen of the transfer of this runtime. A transfer in progress that the user leaves
+ *  is cancelled (declined on the device that was asked to approve it); a transfer that ended is
+ *  closed. The screen closes also when the backend could not be told: the transfer then ends at
+ *  the backend when its time is over. */
+async function openTransferScreen() {
+  let session = null;
+  const leave = async function (actionTurn) {
+    const told = await settled(cancelTransfer(actionTurn));
+    if (!told.ok) resetTransfer();
+    if (!session.ended) endScreen(session, {});
+    return {};
+  };
+  transferOpening = true;
+  try {
+    session = await showScreen("key_transfer", transferValues(), {
+      approve: { confirm: true, run: async function (given, actionTurn) {
+        await approveTransfer(actionTurn);
+        return {};
+      } },
+      decline: { confirm: false, run: function (given, actionTurn) { return leave(actionTurn); } },
+      submit_code: { confirm: true, run: async function (given, actionTurn) {
+        await enterTransferCode(given.code, actionTurn);
+        return {};
+      } },
+      cancel: { confirm: false, run: function (given, actionTurn) { return leave(actionTurn); } },
+      close: { confirm: false, run: function (given, actionTurn) { return leave(actionTurn); } },
+      back: { confirm: false, run: function (given, actionTurn) { return leave(actionTurn); } },
+    });
+  } finally {
+    transferOpening = false;
+  }
+  transferScreen = session;
+  session.finished.then(function () { return true; }, function () { return false; }).then(function (left) {
+    if (transferScreen === session) transferScreen = null;
+    // The screen went away without the user leaving it there. A transfer in progress has no screen
+    // any more: a request that waits for the approval is taken up again at the next wake, and any
+    // other transfer is cancelled.
+    const run = transferRun;
+    if (left || run === null || !transferActive()) return;
+    if (run.role === "approving" && run.phase === "pending_approval") {
+      forgetTransfer();
+      return;
+    }
+    onLine("user", async function () {
+      if (transferRun !== run) return;
+      const told = await settled(cancelTransfer(newTurn(REQUEST_TIMEOUT_MS)));
+      if (!told.ok && transferRun === run) resetTransfer();
+    }).then(noop, noop);
+  });
+  updateScreen(session, transferValues());
+  return session;
+}
+
+/** Shows the transfer of a master key on its protected screen: the open screen follows the
+ *  transfer, and a request another device of the account made opens the screen on which the user
+ *  approves it. When another protected screen is open the request is left for the next wake. */
 function transferScreenShow() {
-  return undefined;
+  if (transferScreen !== null) {
+    if (transferRun !== null) updateScreen(transferScreen, transferValues());
+    return;
+  }
+  const run = transferRun;
+  if (transferOpening || run === null || run.role !== "approving" || run.phase !== "pending_approval") return;
+  onLine("user", openTransferScreen).then(noop, function () {
+    if (transferRun === run && run.phase === "pending_approval") forgetTransfer();
+  });
 }
 
-async function createKeyProcedure() {
-  throw fail("screen_unavailable", "key_create");
-}
-
-async function beginTransferProcedure() {
-  throw fail("screen_unavailable", "key_transfer");
-}
-
-async function openAccessLogProcedure() {
-  throw fail("screen_unavailable", "access_log");
-}
-
-async function enterAppPasswordProcedure() {
-  throw fail("screen_unavailable", "mail_app_password");
-}
-
-async function openLoginProcedure() {
-  throw fail("screen_unavailable", "vault_login");
-}
-
-async function openCardProcedure() {
-  throw fail("screen_unavailable", "vault_card");
-}
-
-async function openSecretProcedure() {
-  throw fail("screen_unavailable", "vault_secret");
-}
-
-async function openSecretAddProcedure() {
-  throw fail("screen_unavailable", "vault_secret_add");
+/** begin_transfer: the device without the key the account uses opens the screen of the transfer
+ *  and asks for the key; the user enters the code the other device shows on that screen. No
+ *  request goes out on an app build that cannot show the screen. The procedure ends when the
+ *  screen closed: with the key state, or with cancelled when the key did not arrive. */
+async function beginTransferProcedure(args, turn) {
+  const judged = await judgeKey(turn);
+  if (judged.keyState !== "waiting") throw fail("invalid_state", judged.keyState);
+  if (transferRun !== null && !transferActive()) forgetTransfer();
+  const session = await openTransferScreen();
+  try {
+    await beginTransfer(turn);
+  } catch (error) {
+    cancelScreen(session, error);
+    await session.finished.then(noop, noop);
+    throw error;
+  }
+  return {
+    finished: session.finished.then(noop, noop).then(function () {
+      const now = judgedKey();
+      const kept = readStored("account");
+      const held = kept !== null && deviceKey(kept.key_id) !== null;
+      if (!held) throw fail("cancelled", "key_transfer");
+      return { key_state: now !== null ? now.keyState : "present" };
+    }),
+  };
 }

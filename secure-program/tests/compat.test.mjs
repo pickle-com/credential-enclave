@@ -25,20 +25,8 @@ async function withKey(world, options) {
   return { device: device, keys: c.deriveKeys(masterKey), made: made };
 }
 
-/** Opens a credential record with the user key of keys and returns its plaintext object. */
-function openRecord(keys, record) {
-  const aad = ["pickle.secure.v1.record", "1", record.id, record.user_id, record.key_id, record.custody, record.kind, record.provider].join("\n");
-  const key = c.hkdf("sha256", keys.userKey, c.bytes(record.id), c.utf8("pickle.secure.v1.record"), 32);
-  return JSON.parse(c.aeadOpen("chacha20poly1305", key, c.bytes(record.nonce), c.utf8(aad), c.bytes(record.ct)).toString("utf8"));
-}
-
-function sealRecord(keys, userId, kind, plain) {
-  const record = { v: 1, id: c.b64u(crypto.randomBytes(16)), user_id: userId, key_id: keys.keyId, custody: "enclave", kind: kind, provider: "vault", nonce: c.b64u(crypto.randomBytes(12)), ct: "" };
-  const aad = ["pickle.secure.v1.record", "1", record.id, record.user_id, record.key_id, record.custody, record.kind, record.provider].join("\n");
-  const key = c.hkdf("sha256", keys.userKey, c.bytes(record.id), c.utf8("pickle.secure.v1.record"), 32);
-  record.ct = c.b64u(c.aeadSeal("chacha20poly1305", key, c.bytes(record.nonce), c.utf8(aad), c.utf8(JSON.stringify(plain))));
-  return record;
-}
+const openRecord = c.openRecord;
+const sealRecord = c.sealRecord;
 
 test("the start of a runtime publishes every value anew: nothing a program before it left stays", async () => {
   const world = new World();
@@ -262,6 +250,11 @@ test("store_secret seals a value an ordinary screen took as one that came throug
   // The places the screen showed must be the places of the item.
   assert.equal(await failureOf(device.run("store_secret", { name: "API_KEY", value: "v", sites: "other.example.com", slots: "header:authorization" })), "binding_changed");
   assert.equal(await failureOf(device.run("store_secret", { name: "API_KEY", value: "", sites: "", slots: "" })), "invalid_input");
+  // A value for requests that no node would send is not stored: 8 bytes at least are left of it
+  // without the white space at its ends.
+  const stored = world.sent("/api/secure/v4/vault/secret/API_KEY", "PUT").length;
+  assert.equal(await failureOf(device.run("store_secret", { name: "API_KEY", value: " 1234567\n" })), "invalid_input");
+  assert.equal(world.sent("/api/secure/v4/vault/secret/API_KEY", "PUT").length, stored);
   assert.equal(await failureOf(device.run("store_secret", { name: "NOPE", value: "v" })), "not_found");
   // No value reaches a published value, a kept value or a log line.
   assert.equal(JSON.stringify([device.state, device.runtime, Array.from(device.store.values()), device.logs]).indexOf("v-123456789"), -1);

@@ -5,6 +5,10 @@
 // The clock of the model is a value the tests move. nowMs and sleep of the bridge, the delays of
 // the backend and the time of the nodes do not read real time: no test waits for real time.
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { assemble } from "../build.mjs";
@@ -34,6 +38,27 @@ export function buildSource(options) {
   const given = options || {};
   const source = assemble({ trust: given.trust === undefined ? TRUST_FOLDER : given.trust, screens: given.screens });
   return given.version === undefined ? source : withVersion(source, given.version);
+}
+
+// The values and the actions of every protected screen, as screens/contract.json of this
+// repository names them.
+export const CONTRACT = JSON.parse(fs.readFileSync(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "screens", "contract.json"), "utf8"));
+
+/** A folder of screen definitions with the contract of this repository and one bare component per
+ *  screen. A program assembled from it has every protected screen to open, whatever the screens
+ *  of this repository look like: the tests of the program look at what the program hands a screen
+ *  and takes from it. */
+export function bareScreens() {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "secure-program-screens-"));
+  process.on("exit", () => fs.rmSync(folder, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(folder, "components"));
+  fs.writeFileSync(path.join(folder, "contract.json"), JSON.stringify(CONTRACT));
+  for (const screen of Object.keys(CONTRACT)) {
+    fs.writeFileSync(path.join(folder, "components", screen + ".json"),
+      JSON.stringify({ props: {}, tree: { type: "stack", props: { axis: "v" } } }));
+  }
+  return folder;
 }
 
 /** The same source with the functions and values named put on the global __probe, so a check can
@@ -815,6 +840,12 @@ export class World {
       return ok({ current: kept.password === null ? null : { made_by: kept.madeBy || "user", at: 1, record: kept.madeBy === "vault" ? kept.password : undefined } });
     }
     if (key === "PUT /api/secure/v4/vault/card") {
+      // The backend refuses a member it does not know, and a brand or last digits without a value.
+      const known = ["name", "cardholder", "brand", "last4", "exp_month", "exp_year", "postal", "value", "request_id"];
+      if (Object.keys(body).some((member) => known.indexOf(member) < 0) ||
+          (body.value === undefined && (body.brand !== undefined || body.last4 !== undefined))) {
+        return failed(400, "invalid_input");
+      }
       const name = body.name === "" ? "card-" + (account.cards.size + 1) : body.name;
       account.cards.set(name, Object.assign({}, account.cards.get(name) || {}, body, { name: name }));
       return ok({ name: name });
@@ -1069,9 +1100,15 @@ export class Device {
     return Promise.resolve(null);
   }
 
+  /** Closes the screen of an id. With screenCloseMs the screen is gone, and the program is told,
+   *  that much later: as on a device, where the closing is not told within the same call. */
   screenClose(args) {
-    if (this.screen !== null && this.screen.id === args.id) this.closeScreen("closed");
-    return Promise.resolve(null);
+    const close = () => {
+      if (this.screen !== null && this.screen.id === args.id) this.closeScreen("closed");
+      return null;
+    };
+    if (!this.screenCloseMs) return Promise.resolve(close());
+    return this.world.clock.sleep(this.screenCloseMs).then(close);
   }
 
   closeScreen(reason) {
@@ -1162,6 +1199,33 @@ export function register(world, userId, keys) {
   account.signPk = c.b64u(keys.signPk);
   account.logPk = c.b64u(keys.logPk);
   return account;
+}
+
+// ---- What a test does with a protected screen ----
+
+/** Calls a procedure that opens a protected screen and returns {ended} once the screen is on the
+ *  display (or the procedure ended without one). ended is the promise of the procedure: it
+ *  settles when the screen closed. */
+export async function open(device, name, args) {
+  const procedure = device.call(name, args);
+  procedure.catch(() => {});
+  await device.world.clock.advance(0);
+  return { ended: procedure };
+}
+
+/** The failure a procedure ends with that opens no screen. */
+export async function openFails(device, name, args) {
+  return failureOf((await open(device, name, args)).ended);
+}
+
+/** Sends an action of the open screen and moves the clock until it ends. */
+export function act(device, name, args) {
+  return device.world.clock.until(device.action(name, args));
+}
+
+/** Lets the time pass in which a screen that just came to the display takes no confirmation. */
+export function arm(device) {
+  return device.world.clock.advance(500);
 }
 
 /** A failure a promise ends with, as its code; fails when the promise does not fail. */

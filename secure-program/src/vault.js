@@ -13,6 +13,7 @@ const VAULT_ITEM_NAME = /^[a-z0-9][a-z0-9.-]*$/;
 const VAULT_PADDED_BYTES = [256, 512, 1024, 2048, 4096, 8192, 12272];
 const VAULT_VALUE_BYTES = 12000;
 const ONE_TIME_VALUE_BYTES = 1024;
+const REQUEST_VALUE_BYTES_MIN = 8;
 const VAULT_SITES_MAX = 8;
 const VAULT_SLOTS_MAX = 4;
 const VAULT_SLOT_NAME_BYTES = 64;
@@ -43,14 +44,16 @@ function isSiteHost(host) {
   return /^[a-z]/.test(labels[labels.length - 1]);
 }
 
+/** Whether a code point is a control character or a white space character. */
+function isBlank(code) {
+  return code <= 0x20 || (code >= 0x7f && code <= 0xa0) || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000;
+}
+
 /** Whether a name holds neither a control character nor a white space character. */
 function plainName(name) {
   for (const symbol of name) {
-    const code = symbol.codePointAt(0);
-    if (code <= 0x20 || (code >= 0x7f && code <= 0xa0) || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) ||
-        code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000) {
-      return false;
-    }
+    if (isBlank(symbol.codePointAt(0))) return false;
   }
   return true;
 }
@@ -136,6 +139,24 @@ function secretPlaintext(value, name, reach, source) {
   let pad = "";
   for (let i = bare; i < padded; i += 1) pad += ".";
   return written(pad);
+}
+
+/** Refuses a value the user entered for places of requests when no node would send it: fewer than
+ *  REQUEST_VALUE_BYTES_MIN bytes are left of it without the white space characters, the control
+ *  characters and U+FEFF at its ends. A node searches the response of a request for the value it
+ *  put in, and it looks for no shorter form. A value for an input of a web page has no such limit. */
+function checkRequestValue(value, reach) {
+  if (typeof value !== "string" || (reach.slots.length === 1 && reach.slots[0] === "field")) return;
+  const symbols = Array.from(value);
+  const stripped = function (symbol) {
+    const code = symbol.codePointAt(0);
+    return isBlank(code) || code === 0xfeff;
+  };
+  let from = 0;
+  let to = symbols.length;
+  while (from < to && stripped(symbols[from])) from += 1;
+  while (to > from && stripped(symbols[to - 1])) to -= 1;
+  if (utf8(symbols.slice(from, to).join("")).length < REQUEST_VALUE_BYTES_MIN) throw fail("invalid_input", "value");
 }
 
 // ---- The records ----
@@ -311,4 +332,315 @@ async function saveCard(judged, fields, turn) {
   body.request_id = fields.request_id;
   const saved = await api("PUT", VAULT_PATH + "/card", body, null, null, turn);
   return { name: typeof saved.name === "string" ? saved.name : fields.name };
+}
+
+// ---- The protected screens of the vault ----
+//
+// On an app build with protected screens a vault value the user enters comes to the program as an
+// argument of an action of a protected screen only, and a saved value goes to such a screen as
+// its value revealed only. No procedure of such a build takes a vault value or returns one.
+
+/** Whether a text is the name of an item of a login or of a payment card. */
+function isVaultItemName(name) {
+  return typeof name === "string" && name.length <= 255 && VAULT_ITEM_NAME.test(name) && name.indexOf("..") < 0;
+}
+
+/** open_login: the screen on which the user enters the user name, the password and the TOTP seed
+ *  of a site, and sees a password the vault made. It ends with {name} once it saved. */
+async function openLoginProcedure(args, turn) {
+  const judged = await presentKey(turn);
+  const name = textOf(args.name);
+  if (!isVaultItemName(name)) throw fail("invalid_input", "name");
+  const username = declaredText(args.username, 320);
+  let session = null;
+  const actions = {
+    save: { confirm: true, run: async function (given, actionTurn) {
+      const entered = textOf(given.username).trim();
+      const password = textOf(given.password);
+      const totp = textOf(given.totp).replace(/\s/g, "");
+      // Nothing changed: the screen closes, and nothing is saved.
+      if (password === "" && totp === "" && entered === username.trim()) {
+        cancelScreen(session);
+        return {};
+      }
+      const saved = await saveLogin(judged, { name: name, username: entered, password: password, totp: totp }, actionTurn);
+      endScreen(session, { name: saved.name });
+      return {};
+    } },
+    show_password: { confirm: false, run: async function (given, actionTurn) {
+      await ownerAuthentication(actionTurn);
+      const listed = await api("GET", VAULT_PATH + "/login/" + name + "/passwords", null, null, null, actionTurn);
+      const current = listed.current;
+      if (!isObject(current) || !isObject(current.record)) throw fail("record_invalid", "vault_password");
+      const plain = openVaultRecord(judged.key, current.record, "vault_password");
+      if (typeof plain.value !== "string" || plain.value === "") throw fail("record_invalid", "vault_password");
+      revealOn(session, plain.value);
+      return {};
+    } },
+    hide: { confirm: false, run: async function () {
+      hideOn(session);
+      return {};
+    } },
+  };
+  session = await showScreen("vault_login", {
+    site: name, username: username, has_password: args.has_password === true, has_totp: args.has_totp === true,
+    made_by_vault: args.made_by_vault === true, revealed: null,
+    character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
+  }, Object.assign(actions, closingActions(function () { cancelScreen(session); })));
+  return session;
+}
+
+/** open_card: the screen on which the user enters a payment card or deletes a saved one. It ends
+ *  with {name} once it saved, and with {name, deleted: true} once it deleted. */
+async function openCardProcedure(args, turn) {
+  const judged = await presentKey(turn);
+  const name = textOf(args.name);
+  const requestId = textOf(args.request_id);
+  if ((name !== "" && !isVaultItemName(name)) || requestId.length > 255) throw fail("invalid_input", "card");
+  const month = Number.isInteger(args.exp_month) && args.exp_month >= 1 && args.exp_month <= 12 ? args.exp_month : 0;
+  const year = Number.isInteger(args.exp_year) && args.exp_year >= 2000 && args.exp_year <= 2999 ? args.exp_year : 0;
+  const two = function (value) { return (value < 10 ? "0" : "") + String(value); };
+  let session = null;
+  const actions = {
+    save: { confirm: true, run: async function (given, actionTurn) {
+      const number = textOf(given.number);
+      // A new card has a number.
+      if (name === "" && number.replace(/[\s-]/g, "") === "") throw fail("invalid_input", "number");
+      const saved = await saveCard(judged, {
+        name: name, cardholder: textOf(given.cardholder), number: number, expiry: textOf(given.expiry),
+        cvc: textOf(given.cvc), postal: textOf(given.postal), request_id: requestId,
+      }, actionTurn);
+      endScreen(session, { name: saved.name });
+      return {};
+    } },
+    delete: { confirm: true, run: async function (given, actionTurn) {
+      if (name === "") throw fail("invalid_state", "no saved card");
+      await api("DELETE", "/api/vault/payment_card/" + name, null, null, null, actionTurn);
+      endScreen(session, { name: name, deleted: true });
+      return {};
+    } },
+  };
+  session = await showScreen("vault_card", {
+    existing: name !== "",
+    brand: ["visa", "mastercard", "amex", "card"].indexOf(args.brand) >= 0 ? args.brand : "",
+    last4: typeof args.last4 === "string" && /^[0-9]{4}$/.test(args.last4) ? args.last4 : "",
+    cardholder: declaredText(args.cardholder, 128), postal: declaredText(args.postal, 16),
+    expiry: month === 0 || year === 0 ? "" : two(month) + two(year % 100), has_value: args.has_value === true,
+    character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
+  }, Object.assign(actions, closingActions(function () { cancelScreen(session); })));
+  return session;
+}
+
+/** The places of a value as a screen shows them: [{slot, kind, name}]. kind is field, path,
+ *  basic_user, basic_password, or header, query, form, json with the name of the place. */
+function shownPlaces(slots) {
+  return slots.map(function (slot) {
+    if (slot === "basic:user") return { slot: slot, kind: "basic_user", name: "" };
+    if (slot === "basic:password") return { slot: slot, kind: "basic_password", name: "" };
+    const colon = slot.indexOf(":");
+    if (colon < 0) return { slot: slot, kind: slot, name: "" };
+    return { slot: slot, kind: slot.slice(0, colon), name: slot.slice(colon + 1) };
+  });
+}
+
+/** What the screen of a named secret shows of where its value may be used. reach is null for a
+ *  value whose places the device does not know. */
+function shownReach(reach) {
+  if (reach === null) return { use: "page", sites: [], any_site: false, places: [] };
+  const typed = reach.slots.length === 1 && reach.slots[0] === "field";
+  return {
+    use: typed ? "page" : "request", sites: Array.isArray(reach.sites) ? reach.sites : [],
+    any_site: reach.sites === "any", places: shownPlaces(reach.slots),
+  };
+}
+
+/** Whether a failure is the answer of the backend that it has no such item. */
+function isNotFound(error) {
+  return error !== null && typeof error === "object" && error.status === 404;
+}
+
+/** Reads the item of a named secret for its screen: {state, one_time, label, reach, plain}. state
+ *  is absent when the backend has no such item. reach is the places the screen shows, or null:
+ *  those of the opened record for an item that holds a record (plain is its plaintext, and null
+ *  when the record does not open with the key of this device), those the backend names for an
+ *  item without a value (null when they have not the form of places: of a stored value, or of a
+ *  one-time value for an item of a one-time value), and none for a one-time value that is
+ *  deposited: the nodes hold it, and the device keeps nothing of it. */
+async function readSecretItem(judged, name, turn) {
+  const answered = await settled(api("GET", VAULT_PATH + "/secret/" + name, null, null, null, turn));
+  if (!answered.ok) {
+    if (!isNotFound(answered.error)) throw answered.error;
+    return { state: "absent", one_time: false, label: "", reach: null, plain: null };
+  }
+  const item = answered.value;
+  const read = {
+    state: item.state === "ready" ? "ready" : "empty", one_time: item.one_time === true,
+    label: declaredText(item.label, 80), reach: null, plain: null,
+  };
+  if (read.state === "empty") {
+    const reach = readReach(item.sites, item.slots);
+    if (reach !== null && (read.one_time || Array.isArray(reach.sites))) read.reach = reach;
+  } else if (!read.one_time && isObject(item.record)) {
+    try {
+      const plain = openVaultRecord(judged.key, item.record, "vault_secret");
+      if (plain.name === name) read.plain = plain;
+    } catch (error) {
+      read.plain = null;
+    }
+    if (read.plain !== null) read.reach = { sites: read.plain.sites, slots: read.plain.slots };
+  }
+  return read;
+}
+
+/** open_secret: the screen of one named secret. An item without a value takes one there; an item
+ *  with a value shows it and the places it may be used, and has its hosts changed. The procedure
+ *  ends when the screen closed, with {name, state, deleted}: state is the state of the item then. */
+async function openSecretProcedure(args, turn) {
+  const judged = await presentKey(turn);
+  const name = textOf(args.name);
+  if (!SECRET_NAME.test(name)) throw fail("invalid_input", "name");
+  let read = await readSecretItem(judged, name, turn);
+  if (read.state === "empty" && read.reach === null) throw fail("invalid_state", "places");
+  // A one-time value is deposited with nodes that hold a delegation. The user learns that the
+  // delegation is off before entering a value, not after.
+  if (read.one_time && read.state === "empty") await ensureOn(judged.key, turn);
+  let session = null;
+  const shownItem = function () {
+    return Object.assign({
+      label: read.label === "" ? name : read.label, state: read.state, one_time: read.one_time,
+      source: read.plain === null ? "" : read.plain.source, openable: read.plain !== null,
+    }, shownReach(read.reach));
+  };
+  const closed = function (deleted) {
+    return { name: name, state: deleted ? "absent" : read.state, deleted: deleted };
+  };
+  // Seals the value of the item anew with other hosts. The value, the name, the slots and where
+  // the value came from stay; the record gets a new id and a new nonce.
+  const rebind = async function (sites, actionTurn) {
+    const plain = read.plain;
+    const reach = readReach(sites, plain.slots);
+    if (reach === null || !Array.isArray(reach.sites)) throw fail("invalid_input", "host");
+    const record = sealVaultRecord(judged, "vault_secret", secretPlaintext(plain.value, name, reach, plain.source));
+    await api("POST", VAULT_PATH + "/secret/" + name + "/binding", { record: record, sites: reach.sites, slots: reach.slots },
+      null, null, actionTurn);
+    read.plain = { value: plain.value, name: name, sites: reach.sites, slots: reach.slots, source: plain.source };
+    read.reach = reach;
+    updateScreen(session, { sites: reach.sites });
+    return {};
+  };
+  const actions = {
+    save: { confirm: true, run: async function (given, actionTurn) {
+      const reach = read.reach;
+      if (read.state !== "empty" || reach === null) throw fail("invalid_state", read.state);
+      // The name and the places bound to the value are the ones this screen showed.
+      try {
+        if (read.one_time) {
+          checkRequestValue(given.value, reach);
+          await depositOneTime(judged, { name: name, sites: reach.sites, slots: reach.slots, value: given.value }, actionTurn, false);
+        } else {
+          const plaintext = secretPlaintext(given.value, name, reach, "device");
+          checkRequestValue(given.value, reach);
+          await api("PUT", VAULT_PATH + "/secret/" + name, {
+            record: sealVaultRecord(judged, "vault_secret", plaintext), sites: reach.sites, slots: reach.slots,
+          }, null, null, actionTurn);
+        }
+      } catch (error) {
+        // The places of the item are no more the ones the screen showed: the screen shows the item
+        // as it is now, and the user enters the value once more.
+        if (failureCode(error) === "binding_changed") {
+          const anew = await settled(readSecretItem(judged, name, actionTurn));
+          if (anew.ok) {
+            read = anew.value;
+            updateScreen(session, shownItem());
+          }
+        }
+        throw error;
+      }
+      read.state = "ready";
+      endScreen(session, closed(false));
+      return {};
+    } },
+    show: { confirm: false, run: async function (given, actionTurn) {
+      if (read.plain === null) throw fail("record_invalid", "vault_secret");
+      await ownerAuthentication(actionTurn);
+      revealOn(session, read.plain.value);
+      return {};
+    } },
+    hide: { confirm: false, run: async function () {
+      hideOn(session);
+      return {};
+    } },
+    add_site: { confirm: true, run: async function (given, actionTurn) {
+      if (read.plain === null) throw fail("invalid_state", "no record of this device");
+      const host = textOf(given.host);
+      // A host is not mended: an upper case letter is not made a lower case one.
+      if (!isSiteHost(host) || read.plain.sites.indexOf(host) >= 0 || read.plain.sites.length >= VAULT_SITES_MAX) {
+        throw fail("invalid_input", "host");
+      }
+      return rebind(read.plain.sites.concat([host]), actionTurn);
+    } },
+    remove_site: { confirm: true, run: async function (given, actionTurn) {
+      if (read.plain === null) throw fail("invalid_state", "no record of this device");
+      const left = read.plain.sites.filter(function (host) { return host !== given.host; });
+      if (left.length === read.plain.sites.length || left.length === 0) throw fail("invalid_input", "host");
+      return rebind(left, actionTurn);
+    } },
+    delete: { confirm: true, run: async function (given, actionTurn) {
+      // An item the backend has no more is deleted already, which is what the user asked for.
+      const answered = await settled(api("DELETE", VAULT_PATH + "/secret/" + name, null, null, null, actionTurn));
+      if (!answered.ok && !isNotFound(answered.error)) throw answered.error;
+      endScreen(session, closed(true));
+      return {};
+    } },
+  };
+  session = await showScreen("vault_secret", Object.assign({
+    name: name, revealed: null,
+    character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
+  }, shownItem()), Object.assign(actions, closingActions(function () { endScreen(session, closed(false)); })));
+  // The screen shows and changes a value: however it closed, the procedure ends with its result.
+  return { finished: session.finished.then(function (result) { return result; }, function () { return closed(false); }) };
+}
+
+/** open_secret_add: the screen on which the user makes a named secret: its label, the host and the
+ *  place its value may be used, and the value. It ends with {name, state} once it saved. The
+ *  places that go into the record are the ones the user set on this screen. */
+async function openSecretAddProcedure(args, turn) {
+  const judged = await presentKey(turn);
+  let session = null;
+  const actions = {
+    save: { confirm: true, run: async function (given, actionTurn) {
+      const label = textOf(given.label).trim();
+      const place = textOf(given.place);
+      const slot = place === "basic_user" ? "basic:user" : place === "basic_password" ? "basic:password"
+        : ["header", "query", "form", "json"].indexOf(place) >= 0 ? place + ":" + textOf(given.place_name) : place;
+      const reach = readReach([given.host], [slot]);
+      if (label === "" || Array.from(label).length > 80 || hasControl(label) || reach === null) {
+        throw fail("invalid_input", "secret");
+      }
+      // The value is checked before the item is made, whatever name the item gets.
+      secretPlaintext(given.value, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", reach, "device");
+      checkRequestValue(given.value, reach);
+      const made = await api("POST", VAULT_PATH + "/secret", { label: label, sites: reach.sites, slots: reach.slots },
+        null, null, actionTurn);
+      const name = textOf(made.name);
+      const named = SECRET_NAME.test(name);
+      try {
+        if (!named) throw fail("unavailable", "name");
+        await api("PUT", VAULT_PATH + "/secret/" + name, {
+          record: sealVaultRecord(judged, "vault_secret", secretPlaintext(given.value, name, reach, "device")),
+          sites: reach.sites, slots: reach.slots,
+        }, null, null, actionTurn);
+      } catch (failure) {
+        // The item this action made holds no value: it is removed again.
+        if (named) await settled(api("DELETE", VAULT_PATH + "/secret/" + name));
+        throw failure;
+      }
+      endScreen(session, { name: name, state: "ready" });
+      return {};
+    } },
+  };
+  session = await showScreen("vault_secret_add", {
+    character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
+  }, Object.assign(actions, closingActions(function () { cancelScreen(session); })));
+  return session;
 }

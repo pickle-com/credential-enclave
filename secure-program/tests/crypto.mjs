@@ -203,6 +203,35 @@ export function keyIdOf(signPk) {
   return sha256(signPk).subarray(0, 8).toString("hex");
 }
 
+// ---- The credential records (node.md) ----
+
+function recordAad(record) {
+  return utf8(["pickle.secure.v1.record", "1", record.id, record.user_id, record.key_id, record.custody, record.kind,
+    record.provider].join("\n"));
+}
+
+function recordKey(keys, record) {
+  return hkdf("sha256", keys.userKey, bytes(record.id), utf8("pickle.secure.v1.record"), 32);
+}
+
+/** The plaintext object of a credential record, opened with the user key of keys. */
+export function openRecord(keys, record) {
+  const plain = aeadOpen("chacha20poly1305", recordKey(keys, record), bytes(record.nonce), recordAad(record), bytes(record.ct));
+  return JSON.parse(plain.toString("utf8"));
+}
+
+/** A credential record of custody enclave whose plaintext is the JSON of plain, made with the
+ *  user key of keys (provider vault without another one). */
+export function sealRecord(keys, userId, kind, plain, provider) {
+  const record = {
+    v: 1, id: b64u(crypto.randomBytes(16)), user_id: userId, key_id: keys.keyId, custody: "enclave", kind: kind,
+    provider: provider === undefined ? "vault" : provider, nonce: b64u(crypto.randomBytes(12)), ct: "",
+  };
+  record.ct = b64u(aeadSeal("chacha20poly1305", recordKey(keys, record), bytes(record.nonce), recordAad(record),
+    utf8(JSON.stringify(plain))));
+  return record;
+}
+
 /** A value a party signs: {body, sig} over the purpose line and the bytes of the JSON of object. */
 export function signedValue(seed, purposeLine, object) {
   const body = utf8(JSON.stringify(object));

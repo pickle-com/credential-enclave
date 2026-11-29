@@ -403,13 +403,15 @@ async function compatStoreSecret(args, turn) {
     if (!sameMembers(shown, reach[part])) throw fail("binding_changed", part);
   }
   if (item.one_time === true) {
+    checkRequestValue(args.value, reach);
     const kept = await depositOneTime(judged, { name: name, sites: reach.sites, slots: reach.slots, value: args.value },
       turn, true);
     return { name: name, state: compatSavedState(kept) };
   }
-  const record = sealVaultRecord(judged, "vault_secret", secretPlaintext(args.value, name, reach, "operator"));
+  const plaintext = secretPlaintext(args.value, name, reach, "operator");
+  checkRequestValue(args.value, reach);
   const saved = await api("PUT", VAULT_PATH + "/secret/" + name, {
-    record: record, sites: reach.sites, slots: reach.slots, source: "operator",
+    record: sealVaultRecord(judged, "vault_secret", plaintext), sites: reach.sites, slots: reach.slots, source: "operator",
   }, null, null, turn);
   return { name: name, state: compatSavedState(saved) };
 }
@@ -421,6 +423,7 @@ async function compatStoreNewSecret(args, judged, turn) {
   if (wanted === null || !Array.isArray(wanted.sites)) throw fail("invalid_input", "sites and slots");
   // The value is checked before the item is made, whatever name the item gets.
   secretPlaintext(args.value, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", wanted, "operator");
+  checkRequestValue(args.value, wanted);
   const made = await api("POST", VAULT_PATH + "/secret", { label: label, sites: wanted.sites, slots: wanted.slots },
     null, null, turn);
   const name = textOf(made.name);

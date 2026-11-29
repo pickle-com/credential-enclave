@@ -105,38 +105,59 @@ function withTexts(node, strings, file) {
   return out;
 }
 
-/** The definition of the protected screens from the files of screens/ (the JSON object of the
- *  form the apps read). A folder without components gives the definition without a screen. */
-export function readScreens(folder) {
-  const read = (name, fallback) => {
+/** The files of a screens folder as they are written: {shared, strings, contract, components,
+ *  images}. components: the JSON of each file of components/ under its name. images: the file
+ *  name and the bytes of each file of images/ under the name of the image. A file that is absent
+ *  reads as an empty object. */
+export function readScreenFiles(folder) {
+  const read = (name) => {
     const file = path.join(folder, name);
-    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : fallback;
+    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
   };
   const list = (name) => {
     const directory = path.join(folder, name);
     return fs.existsSync(directory) ? fs.readdirSync(directory).filter((file) => !file.startsWith(".")).sort() : [];
   };
-  const shared = read("shared.json", {});
-  const strings = read("strings.json", {});
-  const contract = read("contract.json", {});
   const components = {};
   for (const file of list("components")) {
     if (!file.endsWith(".json")) throw new Error("screens/components/" + file + ": not a component file");
-    components[file.slice(0, -5)] = withTexts(read(path.join("components", file)), strings, file);
+    components[file.slice(0, -5)] = read(path.join("components", file));
   }
   const images = {};
   for (const file of list("images")) {
     const match = /^(.+)@([123])x\.(png|jpg)$/.exec(file);
     if (match === null) throw new Error("screens/images/" + file + ": the name is not {name}@{scale}x.{ext}");
-    images[match[1]] = {
-      ext: match[3], scale: Number(match[2]),
-      data: fs.readFileSync(path.join(folder, "images", file)).toString("base64"),
-    };
+    if (images[match[1]] !== undefined) throw new Error("screens/images/" + file + ": the image " + match[1] + " twice");
+    images[match[1]] = { file: file, ext: match[3], scale: Number(match[2]), bytes: fs.readFileSync(path.join(folder, "images", file)) };
   }
-  const screens = Object.keys(contract).sort();
+  return {
+    shared: read("shared.json"), strings: read("strings.json"), contract: read("contract.json"),
+    components: components, images: images,
+  };
+}
+
+/** The definition of the protected screens from the files of screens/ (the JSON object of the
+ *  form the apps read). A folder without components gives the definition without a screen: a
+ *  program assembled from it opens no protected screen. */
+export function readScreens(folder) {
+  const files = readScreenFiles(folder);
+  if (Object.keys(files.components).length === 0) {
+    return { tokens: {}, styles: {}, motion: {}, components: {}, protected_screens: [], images: {} };
+  }
+  const components = {};
+  for (const name of Object.keys(files.components)) {
+    components[name] = withTexts(files.components[name], files.strings, "screens/components/" + name + ".json");
+  }
+  const images = {};
+  for (const name of Object.keys(files.images)) {
+    const image = files.images[name];
+    images[name] = { ext: image.ext, scale: image.scale, data: image.bytes.toString("base64") };
+  }
+  const screens = Object.keys(files.contract).sort();
   for (const screen of screens) {
     if (components[screen] === undefined) throw new Error("screens/contract.json: no component of the screen " + screen);
   }
+  const shared = files.shared;
   return {
     tokens: shared.tokens === undefined ? {} : shared.tokens,
     styles: shared.styles === undefined ? {} : shared.styles,
