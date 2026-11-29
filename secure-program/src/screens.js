@@ -34,9 +34,16 @@ function declaredName(value) {
  *  does nothing and fails with too_early: a press the user began on an ordinary screen confirms
  *  nothing. The session: {values, finished, ended}. finished is the outcome of the procedure that
  *  opened the screen: the result endScreen gave, or the failure cancelled when the screen was
- *  closed without one or went away without the program closing it. */
+ *  closed without one or went away without the program closing it.
+ *
+ *  The failure screen_busy says the screen cannot come to the display now: another protected
+ *  screen is open, or the app is not on the display (the user left it, or a window of the system
+ *  covers it, while the procedure waited for the backend and the nodes). An ordinary screen shows
+ *  nothing for it and the user presses again. Without the second case the app binary would refuse
+ *  the opening with screen_unavailable, the failure of an app build that cannot draw the screen,
+ *  and the ordinary screen would tell the user of an up-to-date app to update it. */
 async function showScreen(name, values, actions) {
-  if (openScreen !== null) throw fail("screen_busy", name);
+  if (openScreen !== null || appState().foreground !== true) throw fail("screen_busy", name);
   const session = { name: name, id: null, armedAt: null, values: values, ended: false, outcome: null };
   session.finished = new Promise(function (resolve, reject) {
     session.resolve = resolve;

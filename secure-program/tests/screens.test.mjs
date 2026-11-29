@@ -168,9 +168,10 @@ test("one protected screen is open at a time, and an app build without the scree
   assert.equal(await openFails(device, "open_login", { name: "shop.example" }), "screen_busy");
   await act(device, "close");
   await log.ended;
-  // The app is not on the screen.
+  // The app is not on the screen: the screen cannot come to the display now. It is the failure an
+  // ordinary screen shows nothing for, and not the one of an app build that cannot draw the screen.
   device.foreground = false;
-  assert.equal(await openFails(device, "open_access_log", {}), "screen_unavailable");
+  assert.equal(await openFails(device, "open_access_log", {}), "screen_busy");
   // A program whose definition holds no screen opens none.
   const plain = new Device(world, { userId: "user-1" });
   plain.keyStore.set(Array.from(device.keyStore.keys())[0], Array.from(device.keyStore.values())[0]);
@@ -627,6 +628,6 @@ test("a request that finds another screen open is taken up at the next wake", as
   const hidden = new Device(world, { userId: "user-1", foreground: false });
   hidden.load(SOURCE);
   const before = world.sent("/api/secure/v4/transfers", "POST").length;
-  assert.equal(await openFails(hidden, "begin_transfer", {}), "screen_unavailable");
+  assert.equal(await openFails(hidden, "begin_transfer", {}), "screen_busy");
   assert.equal(world.sent("/api/secure/v4/transfers", "POST").length, before);
 });
