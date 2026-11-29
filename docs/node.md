@@ -85,6 +85,193 @@ makes one:
 
 A node answers a call its role does not take with `not_allowed`, before it reads the body.
 
+## The request and the answer of each call
+
+The body of a request and of an answer is one JSON object, unless a frame is named. `{...}`
+stands for a credential record ([protocol.md](protocol.md)), and `context` is the text the
+caller states about what the call is for. `log_item` in an answer is the name of the record of
+the credential log the node stored for that call.
+
+A call is HTTP/1.1 with a path that begins with `/v4/`. Success is the status 200. A call that
+fails answers with one of the statuses below and the body
+`{"code":"<code>","message":"...","used":false}`. `message` is a fixed text of the source and
+holds no value of the call. `used` is false when the node let no byte that carries the
+credential out of the node in that call, and true when it began to send a request that carries
+it: a caller sends a call on to another node only when `used` is false.
+
+| Status | Codes |
+| --- | --- |
+| 400 | `invalid_request`, `unsupported_version`, `bad_challenge`, `bad_signature`, `user_mismatch`, `wrong_node`, `open_failed`, `bad_period` |
+| 403 | `not_allowed`, `peer_unverified` |
+| 404 | `provider_unknown`, `state_unknown`, `definitions_unknown` |
+| 409 | `delegation_absent`, `key_mismatch`, `setting_changed`, `one_time_absent` |
+| 413 | `too_large` |
+| 422 | `record_invalid` |
+| 429 | `account_limit` |
+| 500 | `internal` |
+| 502 | `exchange_failed`, `refresh_failed`, `provider_unreachable`, `response_withheld`, `outcome_unknown` |
+| 503 | `not_booted`, `closing`, `log_store_unavailable`, `capacity_unavailable` |
+| 504 | `timeout` |
+
+`delegation_absent` says that this node holds no valid delegation of that key. It does not say
+that no node holds one.
+
+```text
+GET  /v4/health
+     -> {"node":"<node>","release":"v3.0.0","platform":"nitro","booted":true,"env":"prod","role":"call",
+         "capabilities":[],"closing":false,"credentials_expires_ms":0,"filled":true,"ready":true,
+         "started_ms":0,"time_ms":0,"slots":256,"slots_in_use":0,"delegations":0,
+         "pending_authorizations":0,"lingering_connections":0,"counts":{...},"memory":{...}}
+
+POST /v4/boot
+     {"env":"prod","role":"call","log":{"name":"...","region":"us-west-2","account":"...","buckets":1024},
+      "slots":256}
+     -> {"node":"<node>","binding":"<b64u of the binding>"}
+
+GET  /v4/attestation
+     -> {"v":4,"platform":"nitro","node":"<node>","release":"v3.0.0","document":"<b64u of the document>"}
+
+POST /v4/log-store/credentials
+     {"access_key_id":"...","secret_access_key":"...","session_token":"...","expires_ms":0}
+     -> {"credentials_expires_ms":0}
+
+POST /v4/close
+     {} -> {"closing":true,"slots_in_use":0,"pending_authorizations":0}
+
+POST /v4/challenge
+     {} -> {"challenge":"<b64u of 16 random bytes of the node>"}
+
+POST /v4/commands
+     {"user_id":"<the account the backend found for the login>","envelope":<envelope of a command>}
+     -> {"reply":{"body":"...","sig":"..."}}
+
+POST /v4/delegations/query
+     {"user_id":"...","key_ids":["..."]}
+     -> {"delegations":[{"key_id":"...","present":true,"deadline_ms":0}],"time_ms":0}
+
+POST /v4/log/list
+     {"request":{"body":"...","sig":"..."}} -> {"statement":{"body":"...","sig":"..."}}
+
+POST /v4/transfer/give
+     {"to":<verification material of the receiving node>,
+      "select":{"pool":"reserve","ordinal":3,"count":17,"after":"<key_id, or the empty string>"}}
+     {"to":<verification material of the receiving node>,"select":{"key_id":"..."}}
+     -> {"envelope":<envelope of a transfer, or null>,"delegations":n,"next":"<key_id>" or null}
+
+POST /v4/transfer/take
+     {"from":<verification material of the giving node>,"envelope":<envelope of a transfer>}
+     -> {"taken":n,"kept":n}
+
+POST /v4/fill/complete
+     {} -> {"filled":true}
+
+POST /v4/definitions
+     {"definitions":"<b64u of the definition bytes>","proof":<proof of that definition release>,
+      "operator_signature":<its operator signature>}
+     -> {"definitions_sha256":"<64 hex characters>","release":"definitions-v7","providers":["..."]}
+
+POST /v4/oauth/begin
+     {"user_id":"...","key_id":"...","definitions_sha256":"...","provider":"google_workspace",
+      "client":{"client_id":"...","redirect_uri":"https://...","publishable_key":""},
+      "params":{"scope":"..."},"operator_state":"..."}
+     -> {"authorization_url":"https://...","state":"...","statement":{"body":"...","sig":"..."},"expires_ms":n}
+
+POST /v4/oauth/complete
+     {"user_id":"...","state":"...","code":"...",
+      "client":{"client_id":"...","client_secret":"...","redirect_uri":"...","publishable_key":""},
+      "context":"..."}
+     -> {"record":{...},"public":{...},"log_item":"..."}
+
+POST /v4/oauth/merge
+     {"user_id":"...","record":{...},"previous":{...},"definitions_sha256":"...","context":"..."}
+     -> {"record":{...},"public":{...},"log_item":"..."}
+
+POST /v4/refresh
+     {"user_id":"...","record":{...},"definitions_sha256":"...",
+      "client":{"client_id":"...","client_secret":"...","publishable_key":""},"context":"..."}
+     -> {"record":{...},"public":{...},"log_item":"..."}
+
+POST /v4/revoke
+     {"user_id":"...","record":{...},"definitions_sha256":"...",
+      "client":{"client_id":"...","client_secret":"...","publishable_key":""},"context":"..."}
+     -> {"revoked":true,"log_item":"..."}
+
+POST /v4/store
+     {"user_id":"...","key_id":"...","kind":"vault_password","value":"...","context":"..."}
+     {"user_id":"...","key_id":"...","kind":"vault_secret","name":"OPENAI_API_KEY",
+      "sites":["api.openai.com"],"slots":["header:authorization"],"value":"...","context":"..."}
+     {"user_id":"...","key_id":"...","kind":"app_password","username":"...","password":"...","context":"..."}
+     -> {"record":{...},"log_item":"..."}
+
+POST /v4/vault/release
+     {"user_id":"...","record":{...},"field":"password","origin":"https://host",
+      "seal_to":"<b64u of 32 bytes>","context":"..."}
+     {"user_id":"...","one_time":{"key_id":"...","id":"..."},"field":"value","origin":"https://host",
+      "seal_to":"<b64u of 32 bytes>","context":"..."}
+     -> {"sealed":{"enc":"<b64u of 32 bytes>","ct":"<b64u>"},"log_item":"..."}
+
+POST /v4/vault/handoff
+     {"user_id":"...","record":{...},"to":<verification material of a node of the role send>,
+      "request":{"method":"POST","host":"api.openai.com","path":"/v1/chat/completions","query":"",
+                 "slot":"header:authorization","placeholder":"...","body_bytes":0,"body_sha256":""},
+      "context":"..."}
+     -> {"envelope":{"v":4,"to":"<node>","enc":"<b64u>","ct":"<b64u>"},"log_item":"..."}
+
+POST /v4/vault/discard
+     {"user_id":"...","key_id":"...","ids":["..."],"context":"..."}
+     -> {"discarded":1,"log_item":"..."}
+```
+
+`public` in an answer of the OAuth calls holds the parts of the token response the provider
+definitions name as public (the granted scope, the lifetime of the access token and the like).
+The tokens themselves are in `record`, encrypted.
+
+**Calls with a frame.** `forward`, `forward/batch`, the mail calls and `vault/send` carry a body
+of bytes beside their JSON, in a frame:
+
+```text
+frame  = meta_len (unsigned 32-bit, big-endian) || meta (a UTF-8 JSON object of meta_len bytes) || payload (the rest)
+         Content-Type: application/vnd.pickle.frame
+
+stream = meta_len || meta || part ... || end
+part   = part_len (unsigned 32-bit, big-endian, 1 to 1,048,576) || part_len bytes
+end    = 0 (unsigned 32-bit) || the end record (a UTF-8 JSON object, the rest)
+         Content-Type: application/vnd.pickle.stream
+```
+
+```text
+POST /v4/forward
+     meta of the request: {"user_id":"...","record":{...},"definitions_sha256":"...","method":"GET",
+                           "url":"https://host/path?query","headers":[["name","value"]],"context":"...",
+                           "timeout_ms":30000,"stream":false}
+     payload of the request: the body of the request to the provider
+     meta of the answer:  {"status":200,"headers":[["name","value"]],"log_item":"..."}
+     end record of a stream: {"complete":true}, or {"complete":false,"code":"response_withheld","message":"..."}
+
+POST /v4/forward/batch
+     meta of the request: {"user_id":"...","record":{...},"definitions_sha256":"...","context":"...",
+                           "timeout_ms":30000,
+                           "requests":[{"method":"GET","url":"https://host/path?query",
+                                        "headers":[["name","value"]],"body_bytes":0}]}
+     meta of the answer:  {"results":[{"status":200,"headers":[["name","value"]],"body_bytes":0},
+                                      {"error":"timeout","used":true}],"log_item":"..."}
+
+POST /v4/vault/send
+     meta of the request: {"envelope":{...},"headers":[["name","value"]],"timeout_ms":30000}
+     payload of the request: the body of the request, with the placeholder in the place of the value
+     answer: a stream whose meta is {"status":200,"headers":[["name","value"]]}
+```
+
+The mail calls take a record of kind `app_password` and one action:
+
+| Call | Action | What the node does | Answer |
+| --- | --- | --- | --- |
+| `mail/verify` | `{}` | signs in to IMAP and to SMTP with the mail app password, one after the other | `{"identity":"<the address of the account>"}` |
+| `mail/read` | `{"action":"folders"}` | reads the names of the mailboxes | `{"folders":[{"name":"INBOX"}]}` |
+| `mail/read` | `{"action":"search","mailbox":"INBOX","uid_validity":n,"before_uid":n,"from":"...","subject":"...","since":"YYYY-MM-DD","limit":20}` | finds the messages that match, from the highest UID down, and reads the UID, the size and the headers of each | `{"uid_validity":n,"messages":[{"uid":n,"size":n,"headers":"<b64u>"}],"next_uid":n}` |
+| `mail/read` | `{"action":"read","mailbox":"INBOX","uid_validity":n,"uid":n}` | reads one message | the bytes of the message (`message/rfc822`) |
+| `mail/submit` | `{"recipients":["a@b.example"]}`, with the bytes of the message as the payload | submits the message | none |
+
 ## What holds for every call that uses a credential
 
 - **The delegation.** The node opens and makes a credential record only while it holds the
