@@ -1,22 +1,26 @@
-//! The start, the description and the end of the enclave (enclave.md section 9), all through
-//! `nitro-cli`.
+//! The start and the end of the node: an enclave through `nitro-cli`, or, in the env `local`,
+//! the node program as a child process.
 //!
 //! ```text
 //! nitro-cli run-enclave --eif-path /opt/credential-enclave/enclave.eif \
-//!     --cpu-count 2 --memory {CREDENTIAL_ENCLAVE_MEMORY_MIB, default 4096} --enclave-cid 16
+//!     --cpu-count {CREDENTIAL_ENCLAVE_CPU_COUNT} --memory {CREDENTIAL_ENCLAVE_MEMORY_MIB} --enclave-cid 16
 //! nitro-cli describe-enclaves
 //! nitro-cli terminate-enclave --all
+//!
+//! /opt/credential-enclave/credential-enclave --platform local
 //! ```
 //!
-//! The arguments are constants of the host program, except the memory, which the environment
-//! variable `CREDENTIAL_ENCLAVE_MEMORY_MIB` gives. `nitro-cli` writes to the standard output
-//! and the standard error of the host program, so its messages and error codes are part of the
-//! container log.
+//! The size of the enclave (its vCPUs and its memory) is given by the environment and is no
+//! constant of this source. The enclave is never started with the argument of the debug mode.
+//! `nitro-cli` writes to the standard output and the standard error of the host program, so
+//! its messages and error codes are part of the container log.
+//!
+//! A development node is the same node program outside an enclave, started by the host program
+//! as well: so the boot values, the credentials of the log store, the state of the pod and the
+//! planned termination are the same code in every env.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
-use serde_json::Value;
+use std::process::{Command, ExitStatus, Stdio};
 
 use crate::relay::ENCLAVE_CID;
 
@@ -24,38 +28,10 @@ use crate::relay::ENCLAVE_CID;
 const NITRO_CLI: &str = "nitro-cli";
 /// The enclave image file of the host image.
 pub const EIF_PATH: &str = "/opt/credential-enclave/enclave.eif";
-/// The measurements of that enclave image file.
-pub const MEASUREMENTS_PATH: &str = "/opt/credential-enclave/measurements.json";
-/// The release proofs of that enclave image file (protocol.md section 9): the release
-/// statement and the attestation of the job that built it. The host image of a release holds
-/// the file. An image built outside a release, and the image of the local platform, hold none.
-pub const RELEASE_PROOFS_PATH: &str = "/opt/credential-enclave/release-proofs.json";
-/// Longest file of release proofs the host program serves: a release statement of 16,384
-/// bytes in base64url and an attestation of 65,536 bytes fit it with room to spare.
-pub const RELEASE_PROOFS_LIMIT_BYTES: u64 = 131_072;
-/// The vCPUs of the enclave.
-const CPU_COUNT: u32 = 2;
-/// The variable that gives the memory of the enclave, in MiB.
-pub const MEMORY_VARIABLE: &str = "CREDENTIAL_ENCLAVE_MEMORY_MIB";
-/// The memory of the enclave when the variable is not set, in MiB.
-pub const DEFAULT_MEMORY_MIB: u32 = 4096;
+/// The node program of the host image: the development node of the env `local`.
+pub const NODE_PATH: &str = "/opt/credential-enclave/credential-enclave";
 /// Longest output of `describe-enclaves` the host program puts into its log line.
 const DESCRIBE_LINE_BYTES: usize = 4096;
-
-/// Reads the memory of the enclave from the environment (`variable` reads one variable): the
-/// default when the variable is not set, else its value as a positive integer of MiB. A value
-/// that is not a positive integer is an error, and the host program does not start.
-pub fn memory_mib(variable: &dyn Fn(&str) -> Option<String>) -> Result<u32, String> {
-    let Some(value) = variable(MEMORY_VARIABLE) else {
-        return Ok(DEFAULT_MEMORY_MIB);
-    };
-    let canonical = value.bytes().all(|byte| byte.is_ascii_digit()) && !value.starts_with('0');
-    value
-        .parse::<u32>()
-        .ok()
-        .filter(|_| canonical)
-        .ok_or_else(|| format!("{MEMORY_VARIABLE} is not a positive integer: {value:?}"))
-}
 
 /// Where `nitro-cli` keeps the socket of a running enclave.
 const SOCKET_DIRECTORY: &str = "/run/nitro_enclaves";
@@ -64,14 +40,14 @@ const LOG_DIRECTORY: &str = "/var/log/nitro_enclaves";
 /// How much of the end of each `nitro-cli` log file is printed after a failed start.
 const LOG_TAIL_BYTES: usize = 16 * 1024;
 
-/// The arguments of the start, with the memory of the enclave in MiB.
-fn run_enclave_arguments(memory_mib: u32) -> Vec<String> {
+/// The arguments of the start, with the vCPUs of the enclave and its memory in MiB.
+fn run_enclave_arguments(cpu_count: u32, memory_mib: u32) -> Vec<String> {
     [
         "run-enclave",
         "--eif-path",
         EIF_PATH,
         "--cpu-count",
-        &CPU_COUNT.to_string(),
+        &cpu_count.to_string(),
         "--memory",
         &memory_mib.to_string(),
         "--enclave-cid",
@@ -161,16 +137,16 @@ fn log_tails(directory: &Path) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// Starts the enclave with `memory_mib` MiB of memory and waits until `nitro-cli` reports the
-/// start. This call blocks.
+/// Starts the enclave with `cpu_count` vCPUs and `memory_mib` MiB of memory and waits until
+/// `nitro-cli` reports the start. This call blocks.
 ///
 /// After a failure the log files of `nitro-cli` are printed to the standard error: the files
 /// are gone when the container restarts, and the container log is what remains.
-pub fn run_enclave(memory_mib: u32) -> Result<(), String> {
+pub fn run_enclave(cpu_count: u32, memory_mib: u32) -> Result<(), String> {
     for directory in [SOCKET_DIRECTORY, LOG_DIRECTORY] {
         let _ = std::fs::create_dir_all(directory);
     }
-    let outcome = run(NITRO_CLI, &run_enclave_arguments(memory_mib));
+    let outcome = run(NITRO_CLI, &run_enclave_arguments(cpu_count, memory_mib));
     if outcome.is_err() {
         for (path, text) in log_tails(Path::new(LOG_DIRECTORY)) {
             eprintln!("---- {} ----\n{}", path.display(), text.trim_end());
@@ -190,68 +166,45 @@ pub fn terminate_enclave() -> Result<(), String> {
     run(NITRO_CLI, &terminate_enclave_arguments())
 }
 
-/// One line that names the release of the enclave image file, from the measurements file next
-/// to it (`release`, `git_commit`, `pcr0`, `pcr1`, `pcr2`).
-pub fn release_line(measurements: &Path) -> String {
-    let values = std::fs::read(measurements)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let Some(values) = values else {
-        return format!(
-            "enclave image: no measurements at {}",
-            measurements.display()
-        );
-    };
-    let field = |name: &str| -> String {
-        values
-            .get(name)
-            .and_then(Value::as_str)
-            .unwrap_or("?")
-            .chars()
-            .filter(char::is_ascii_graphic)
-            .take(128)
-            .collect()
-    };
-    format!(
-        "enclave image: release {}, commit {}, pcr0 {}, pcr1 {}, pcr2 {}",
-        field("release"),
-        field("git_commit"),
-        field("pcr0"),
-        field("pcr1"),
-        field("pcr2")
-    )
+/// A development node: the node program as a child process of the host program. The process
+/// ends when this value is dropped.
+pub struct LocalNode {
+    child: tokio::process::Child,
 }
 
-/// The bytes of the file of release proofs of the host image, and one line that says what
-/// the host program found. The bytes are `None` when there is no file at `path`, when it
-/// cannot be read and when it is longer than [`RELEASE_PROOFS_LIMIT_BYTES`]. The host program
-/// reads the file once, at its start, and does not look at its content: the proofs are
-/// verified by whoever asks for them.
-pub fn release_proofs(path: &Path) -> (Option<Vec<u8>>, String) {
-    use std::io::Read;
+impl LocalNode {
+    /// Starts `program --platform local` with the output streams of the host program.
+    pub fn start(program: &str) -> Result<LocalNode, String> {
+        LocalNode::start_with(program, &["--platform", "local"])
+    }
 
-    let mut bytes = Vec::new();
-    let read = std::fs::File::open(path).and_then(|file| {
-        file.take(RELEASE_PROOFS_LIMIT_BYTES + 1)
-            .read_to_end(&mut bytes)
-    });
-    match read {
-        Err(_) => (
-            None,
-            format!("release proofs: none at {}", path.display()),
-        ),
-        Ok(_) if bytes.len() as u64 > RELEASE_PROOFS_LIMIT_BYTES => (
-            None,
-            format!(
-                "release proofs: the file at {} is longer than {RELEASE_PROOFS_LIMIT_BYTES} bytes and is not served",
-                path.display()
-            ),
-        ),
-        Ok(_) => {
-            let line = format!("release proofs: {} bytes at {}", bytes.len(), path.display());
-            (Some(bytes), line)
+    fn start_with(program: &str, arguments: &[&str]) -> Result<LocalNode, String> {
+        tokio::process::Command::new(program)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map(|child| LocalNode { child })
+            .map_err(|error| format!("cannot start {program}: {error}"))
+    }
+
+    /// Resolves when the process ended on its own, with how it ended.
+    pub async fn ended(&mut self) -> String {
+        match self.child.wait().await {
+            Ok(status) => describe_exit(status),
+            Err(error) => format!("its end cannot be read: {error}"),
         }
     }
+
+    /// Ends the process and waits for its end.
+    pub async fn end(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+fn describe_exit(status: ExitStatus) -> String {
+    format!("ended with {status}")
 }
 
 #[cfg(test)]
@@ -275,15 +228,15 @@ mod tests {
     }
 
     #[test]
-    fn the_enclave_starts_with_the_fixed_arguments_and_the_memory_of_the_environment() {
+    fn the_enclave_starts_with_the_size_of_the_environment_and_without_the_debug_mode() {
         assert_eq!(
-            run_enclave_arguments(DEFAULT_MEMORY_MIB).join(" "),
+            run_enclave_arguments(2, 4096).join(" "),
             "run-enclave --eif-path /opt/credential-enclave/enclave.eif --cpu-count 2 \
              --memory 4096 --enclave-cid 16"
         );
         assert_eq!(
-            run_enclave_arguments(8192).join(" "),
-            "run-enclave --eif-path /opt/credential-enclave/enclave.eif --cpu-count 2 \
+            run_enclave_arguments(4, 8192).join(" "),
+            "run-enclave --eif-path /opt/credential-enclave/enclave.eif --cpu-count 4 \
              --memory 8192 --enclave-cid 16"
         );
         assert_eq!(
@@ -291,39 +244,6 @@ mod tests {
             "terminate-enclave --all"
         );
         assert_eq!(describe_enclaves_arguments(), ["describe-enclaves"]);
-    }
-
-    #[test]
-    fn the_memory_is_the_variable_or_the_default_and_refuses_other_values() {
-        let environment = |value: Option<&'static str>| {
-            move |name: &str| {
-                assert_eq!(name, MEMORY_VARIABLE);
-                value.filter(|value| !value.is_empty()).map(str::to_string)
-            }
-        };
-        assert_eq!(memory_mib(&environment(None)), Ok(4096));
-        assert_eq!(memory_mib(&environment(Some(""))), Ok(4096));
-        assert_eq!(memory_mib(&environment(Some("4096"))), Ok(4096));
-        assert_eq!(memory_mib(&environment(Some("8192"))), Ok(8192));
-        assert_eq!(memory_mib(&environment(Some("1"))), Ok(1));
-        for value in [
-            "0",
-            "-1",
-            "4096.5",
-            "4 GiB",
-            "0x1000",
-            "04096",
-            "4294967296",
-            "abc",
-        ] {
-            assert_eq!(
-                memory_mib(&environment(Some(value))),
-                Err(format!(
-                    "CREDENTIAL_ENCLAVE_MEMORY_MIB is not a positive integer: {value:?}"
-                )),
-                "{value}"
-            );
-        }
     }
 
     #[test]
@@ -361,11 +281,6 @@ mod tests {
             failure.starts_with("false describe-enclaves ended with exit"),
             "{failure}"
         );
-        let missing = output_line("/nonexistent/nitro-cli", &[]).unwrap_err();
-        assert!(
-            missing.starts_with("cannot start /nonexistent/nitro-cli: "),
-            "{missing}"
-        );
         // A long output is cut at the limit of the line.
         let long = "x".repeat(DESCRIBE_LINE_BYTES + 100);
         let line = output_line("echo", &[long]).unwrap();
@@ -396,78 +311,17 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    #[test]
-    fn the_release_line_repeats_the_measurements_file() {
-        let directory = test_directory("measurements");
-        let path = directory.join("measurements.json");
-        std::fs::write(
-            &path,
-            r#"{"release":"v1.0.0","git_commit":"0123abc","pcr0":"aa","pcr1":"bb","pcr2":"cc","inputs":{}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            release_line(&path),
-            "enclave image: release v1.0.0, commit 0123abc, pcr0 aa, pcr1 bb, pcr2 cc"
-        );
-
-        std::fs::write(&path, r#"{"release":"v1\nforged line","pcr0":7}"#).unwrap();
-        assert_eq!(
-            release_line(&path),
-            "enclave image: release v1forgedline, commit ?, pcr0 ?, pcr1 ?, pcr2 ?"
-        );
-
-        let missing = directory.join("missing.json");
-        assert_eq!(
-            release_line(&missing),
-            format!("enclave image: no measurements at {}", missing.display())
-        );
-        std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
-    fn the_file_of_release_proofs_is_read_as_it_is_up_to_its_limit() {
-        let directory = test_directory("release-proofs");
-        let path = directory.join("release-proofs.json");
-        // The bytes are handed on as they are: the host program reads no JSON in them.
-        let proofs = b"{\"statement\":\"e30\",\"attestation\":{}}\n not read";
-        std::fs::write(&path, proofs).unwrap();
-        assert_eq!(
-            release_proofs(&path),
-            (
-                Some(proofs.to_vec()),
-                format!(
-                    "release proofs: {} bytes at {}",
-                    proofs.len(),
-                    path.display()
-                )
-            )
-        );
-        // A file of the limit is served, and a file of one byte more is not.
-        std::fs::write(&path, vec![b'x'; 131_072]).unwrap();
-        assert_eq!(
-            release_proofs(&path).0.map(|bytes| bytes.len()),
-            Some(131_072)
-        );
-        std::fs::write(&path, vec![b'x'; 131_073]).unwrap();
-        assert_eq!(
-            release_proofs(&path),
-            (
-                None,
-                format!(
-                    "release proofs: the file at {} is longer than 131072 bytes and is not served",
-                    path.display()
-                )
-            )
-        );
-        // An image built outside a release holds no file.
-        let missing = directory.join("missing.json");
-        assert_eq!(
-            release_proofs(&missing),
-            (
-                None,
-                format!("release proofs: none at {}", missing.display())
-            )
-        );
-        std::fs::remove_dir_all(&directory).unwrap();
+    #[tokio::test]
+    async fn a_development_node_is_a_child_process_that_ends_on_its_own_or_is_ended() {
+        // A program that ends at once: what `--platform local` means to it does not matter.
+        let mut ended = LocalNode::start("true").unwrap();
+        assert!(ended.ended().await.starts_with("ended with exit"));
+        // A program that stays until it is ended.
+        let mut running = LocalNode::start_with("sleep", &["600"]).unwrap();
+        let started = std::time::Instant::now();
+        running.end().await;
+        assert!(running.ended().await.starts_with("ended with signal"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        assert!(LocalNode::start("/nonexistent/credential-enclave").is_err());
     }
 }

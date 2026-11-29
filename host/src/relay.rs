@@ -1,6 +1,5 @@
 //! Byte pipes: the stream type of the host program, the vsock endpoints of the parent instance,
-//! the pipe of the two relays with its limits and its counts, and the inbound relay (enclave.md
-//! section 9).
+//! the pipe of the two relays with its limits and its counts, and the inbound relay.
 //!
 //! The inbound relay listens on TCP `0.0.0.0:8080`. For every connection it opens a vsock
 //! connection to the listener of the node (CID 16, port 8080) and moves the bytes in both
@@ -11,8 +10,8 @@
 //! [`PIPE_IDLE_LIMIT`] ends it, no byte for [`PIPE_HALF_CLOSED_LIMIT`] after one of its
 //! directions ended ends it, and a write a stream did not take is attempted again every
 //! [`BLOCKED_WRITE_RETRY`] without an event of the kernel. A relay holds a fixed number of
-//! connections and of large buffers ([`Pipes`]), so the memory of the host program has a bound
-//! (enclave.md 9.2).
+//! connections and of large buffers ([`Pipes`]), so the memory of the host program has a
+//! bound.
 //!
 //! A pipe has a side that asks and a side that answers: a caller and the node for the inbound
 //! relay, the node and a provider for the egress relay ([`Relay`]). The side that answers can
@@ -29,12 +28,12 @@
 //! had answered, closes the listener ([`close_listener`]), and holds its pipes until they end:
 //! a caller that connects from then on is refused by the kernel, which is a connection that
 //! did not open, and no connection the relay took is left without the node behind it
-//! (`crate::calls`).
+//! (`crate::shutdown`).
 //!
 //! One of the two streams of a pipe is the node, and the end of its bytes says more than the
 //! end of a direction: a node that closed its write side is done with the connection. It
 //! keeps the connection open only until its peer ended too, because the kernel of an enclave
-//! does not give back the bytes that reach a vsock socket it closed (enclave.md section 8).
+//! does not give back the bytes that reach a vsock socket it closed.
 //! So a pipe that read the end of the bytes of the node closes the write side of its
 //! connection to the node at once and moves nothing more to it.
 //!
@@ -61,6 +60,8 @@ use tokio::time::Instant;
 pub const ENCLAVE_CID: u32 = 16;
 /// The vsock port the node listens on for backend calls.
 pub const NODE_PORT: u32 = 8080;
+/// The TCP port of the loopback device a development node listens on.
+pub const LOCAL_NODE_PORT: u16 = 8081;
 
 /// Longest wait for a vsock connection to the node.
 const NODE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,9 +77,9 @@ pub const LARGE_BUFFERS: usize = 2_048;
 pub const LARGE_BUFFER_IDLE: Duration = Duration::from_secs(1);
 /// Longest time a pipe with both directions open stays open while no byte moves in either
 /// direction. It is above every silence of a connection in use: the relay allows one call 600
-/// seconds between two bytes, no time limit of the node is above that (enclave.md section 8:
-/// the longest is that of a `vault/send` call, at most 600 seconds), and the 300 seconds
-/// between the two numbers are the room for what a caller adds to the time limit of a call.
+/// seconds between two bytes, no time limit of the node is above that (the longest is that of
+/// a call that answers as a stream, at most 600 seconds), and the 300 seconds between the two
+/// numbers are the room for what a caller adds to the time limit of a call.
 pub const PIPE_IDLE_LIMIT: Duration = Duration::from_secs(900);
 /// Longest time a pipe stays open while no byte moves after one of its streams reported the
 /// end of its bytes: the time the side that is still open has to read what the pipe carried
@@ -86,25 +87,10 @@ pub const PIPE_IDLE_LIMIT: Duration = Duration::from_secs(900);
 pub const PIPE_HALF_CLOSED_LIMIT: Duration = Duration::from_secs(60);
 /// Pause between two attempts of a write that a stream did not take.
 pub const BLOCKED_WRITE_RETRY: Duration = Duration::from_secs(1);
-/// The most connections of callers the inbound relay holds at once: the most connections from
-/// the backend a node holds at once, whatever its memory (enclave.md section 8). The relay
-/// holds this many until the node says how many connections it holds ([`inbound_pipes_for`]).
+/// The most connections of callers the inbound relay holds at once. Every connection holds two
+/// descriptors of the host program and at most two large buffers, so this number bounds what
+/// the callers of a node take of the host program.
 pub const INBOUND_PIPES: usize = 16_384;
-/// Connections the node keeps for the calls the host program itself makes to it, past the
-/// inbound relay: the `health` calls of the probes of the pod, of the metrics and of the
-/// watch of the enclave. The inbound relay holds this many connections fewer than the node,
-/// so a node whose callers hold every place of the relay still answers the host program.
-pub const HOST_CALLS: usize = 8;
-
-/// The connections of callers the inbound relay holds at once in front of a node that holds
-/// `node_connections` connections from the backend at once (`inbound_limit` of `load` of its
-/// `health` call): that number less [`HOST_CALLS`], at least 1 and at most [`INBOUND_PIPES`].
-pub fn inbound_pipes_for(node_connections: u64) -> usize {
-    usize::try_from(node_connections)
-        .unwrap_or(INBOUND_PIPES)
-        .saturating_sub(HOST_CALLS)
-        .clamp(1, INBOUND_PIPES)
-}
 /// Connections of the node the egress relay holds at once.
 pub const EGRESS_PIPES: usize = 8_192;
 /// Reads a direction of a pipe makes before the task of the pipe lets other tasks run.
@@ -118,10 +104,9 @@ pub const LISTEN_BACKLOG: u32 = 1024;
 /// Length of the queue of connections that wait for accept on the TCP listener of the inbound
 /// relay: the most connections of callers the relay holds at once ([`INBOUND_PIPES`]). A
 /// connection the relay has a place for must not be turned away because the relay has not
-/// accepted it yet, so the relay asks for a queue as long as its places, in front of a node
-/// of any size. The kernel caps the queue of every listener at `net.core.somaxconn` of the
-/// network namespace of the pod, whose default is 4,096: more than the 1,494 places of a
-/// relay in front of a node in an enclave of 4,096 MiB (enclave.md section 8).
+/// accepted it yet, so the relay asks for a queue as long as its places. The kernel caps the
+/// queue of every listener at `net.core.somaxconn` of the network namespace of the pod, whose
+/// default is 4,096.
 pub const INBOUND_LISTEN_BACKLOG: u32 = INBOUND_PIPES as u32;
 
 /// The class of a failed accept. The class decides whether the next accept runs at once or
@@ -207,6 +192,25 @@ impl NodeConnector for VsockNode {
                 .await
             {
                 Ok(outcome) => outcome,
+                Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+            }
+        })
+    }
+}
+
+/// The development node of this pod (the env `local`): TCP `127.0.0.1:8081`.
+pub struct TcpNode;
+
+impl NodeConnector for TcpNode {
+    fn connect(&self) -> BoxFuture<'_, io::Result<Stream>> {
+        Box::pin(async {
+            let address = SocketAddr::from(([127, 0, 0, 1], LOCAL_NODE_PORT));
+            match tokio::time::timeout(NODE_CONNECT_TIMEOUT, TcpStream::connect(address)).await {
+                Ok(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    Ok(Box::new(stream) as Stream)
+                }
+                Ok(Err(error)) => Err(error),
                 Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
             }
         })
@@ -431,13 +435,12 @@ struct PipeTimes {
 
 /// The pipes of one relay: the connections the relay holds at this moment, at most `limit` of
 /// them, the large buffers their directions hold, at most `large_limit` of them, and how the
-/// pipes that ended did end. The relay writes it and the status surface reads it for
-/// `/metrics` (enclave.md section 9).
+/// pipes that ended did end. The relay writes it and the status server reads it for
+/// `/metrics`.
 #[derive(Debug)]
 pub struct Pipes {
-    /// The most connections the relay holds at once. The inbound relay sets it again when
-    /// the node says how many connections it holds ([`Pipes::set_limit`]).
-    limit: AtomicUsize,
+    /// The most connections the relay holds at once.
+    limit: usize,
     large_limit: usize,
     /// The instant the times of the pipes count from.
     started: Instant,
@@ -475,7 +478,7 @@ impl Pipes {
     /// buffers at once.
     pub fn with_large_buffers(limit: usize, large_limit: usize) -> Arc<Pipes> {
         Arc::new(Pipes {
-            limit: AtomicUsize::new(limit),
+            limit,
             large_limit,
             started: Instant::now(),
             open: Mutex::new(BTreeMap::new()),
@@ -536,13 +539,7 @@ impl Pipes {
 
     /// The most connections the relay holds at once.
     pub fn limit(&self) -> usize {
-        self.limit.load(Ordering::Relaxed)
-    }
-
-    /// Sets the most connections the relay holds at once. The connections it holds at that
-    /// moment stay: a lower limit is reached as they end.
-    pub fn set_limit(&self, limit: usize) {
-        self.limit.store(limit, Ordering::Relaxed);
+        self.limit
     }
 
     /// The connections the relay holds at this moment.
@@ -1085,8 +1082,7 @@ pub async fn pause_after_failed_accept(failure: AcceptFailure) {
 }
 
 /// The counts of the inbound relay since the host program started, and the connections it
-/// holds. The relay writes them and the status surface reads them for `/metrics` (enclave.md
-/// section 9).
+/// holds. The relay writes them and the status server reads them for `/metrics`.
 #[derive(Debug)]
 pub struct InboundCounters {
     /// Connections of callers for which the connection to the node could not be opened.
@@ -1139,7 +1135,7 @@ impl InboundCounters {
 /// without a response, and its caller could not tell whether the node had acted on its
 /// request. A connection the kernel refuses did not open, and its caller takes any call to
 /// another node. So the relay stops taking connections before the enclave ends, and the
-/// shutdown waits for the connections it holds (`crate::calls`).
+/// shutdown waits for the connections it holds (`crate::shutdown`).
 pub fn inbound_door() -> (InboundDoor, DoorOrder) {
     let (order, told) = watch::channel(false);
     (InboundDoor(order), DoorOrder(told))
@@ -1258,7 +1254,7 @@ pub const HANDSHAKE_GRACE: Duration = Duration::from_millis(50);
 /// 4. closes the listener.
 ///
 /// The node behind the connections it takes is alive (the shutdown ends the enclave only after
-/// the relay holds no connection, `crate::calls`) and answers each of them. What is left is a
+/// the relay holds no connection, `crate::shutdown`) and answers each of them. What is left is a
 /// handshake whose last segment arrives later than the wait (a segment the network lost and
 /// its sender repeats): its connection is reset at step 4. Where step 1 fails (a system that
 /// is not Linux, a kernel that does not take the binding), steps 1 and 3 are left out, and a
@@ -2420,46 +2416,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_inbound_relay_holds_the_connections_of_the_node_less_those_of_the_host_program() {
-        // A node in an enclave of 4,096 MiB holds 1,502 connections from the backend.
-        assert_eq!(inbound_pipes_for(1_502), 1_494);
-        assert_eq!(inbound_pipes_for(64), 56);
-        assert_eq!(inbound_pipes_for(16_384), 16_376);
-        // Never more than the relay has descriptors and memory for, and never none.
-        assert_eq!(inbound_pipes_for(1_000_000), INBOUND_PIPES);
-        assert_eq!(inbound_pipes_for(u64::MAX), INBOUND_PIPES);
-        assert_eq!(inbound_pipes_for(8), 1);
-        assert_eq!(inbound_pipes_for(0), 1);
-    }
-
-    #[tokio::test]
-    async fn a_relay_whose_limit_is_lowered_takes_no_connection_until_it_holds_fewer() {
-        let pipes = Pipes::new(4);
-        let first = pipes.admit().unwrap();
-        let second = pipes.admit().unwrap();
-        let third = pipes.admit().unwrap();
-
-        // The limit falls below what the relay holds: the connections it holds stay, and it
-        // takes no further one until it holds fewer than the new limit.
-        pipes.set_limit(2);
-        assert_eq!(pipes.limit(), 2);
-        assert_eq!(pipes.held(), 3);
-        assert!(pipes.admit().is_none());
-        drop(first);
-        assert!(pipes.admit().is_none());
-        drop(second);
-        let fourth = pipes.admit().unwrap();
-        assert!(pipes.admit().is_none());
-
-        // A higher limit takes effect at once.
-        pipes.set_limit(3);
-        let fifth = pipes.admit().unwrap();
-        assert!(pipes.admit().is_none());
-        drop((third, fourth, fifth));
-        assert_eq!(pipes.held(), 0);
-    }
-
     #[tokio::test]
     async fn the_inbound_relay_closes_a_connection_above_its_limit_without_a_byte() {
         let (address, counters) = relay_holding(EchoNode { reachable: true }, 1).await;
@@ -2517,7 +2473,7 @@ mod tests {
 
     /// A node stand-in that answers a request when it has read the head of the request,
     /// without reading the body: what a node does with a call it refuses before it reads the
-    /// request (enclave.md section 4). Like a node, it is done then: it closes its write side,
+    /// request. Like a node, it is done then: it closes its write side,
     /// reads and drops what still comes until its peer ends, and closes. It counts the bytes
     /// that reached it after its answer.
     struct EarlyNode {
