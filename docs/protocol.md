@@ -371,7 +371,7 @@ format number.
 
 A caller can state what a call is for in a text of at most 256 characters. The node cannot
 check that text, so it writes it into the one key `context` of the event. Every other value of
-an event is one the node verified itself, and the access log screen shows the two apart.
+an event is one the node verified itself, so a reader of the log can show the two apart.
 
 | `t` | Made by | Keys besides `t`, `time_ms`, `record_id` and `context` |
 | --- | --- | --- |
