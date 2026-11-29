@@ -34,18 +34,18 @@ async function started(world, env) {
 
 test("a served program of a higher version that verifies is handed over", async () => {
   const world = new World({ env: "dev" });
-  world.programs = [release(100, "dev"), release(104, "dev")];
+  world.programs = [release(RUNNING - 1, "dev"), release(RUNNING + 3, "dev")];
   const device = await started(world, "dev");
   assert.equal(device.accepted.length, 1);
-  assert.equal(device.accepted[0].version, 104);
+  assert.equal(device.accepted[0].version, RUNNING + 3);
   assert.equal(device.accepted[0].source, world.programs[1].source);
   assert.deepEqual(world.sent("/api/secure/v4/program")[0].query, { running: String(RUNNING) });
-  assert.deepEqual(world.sent("/api/secure/v4/program/").map((request) => request.path), ["/api/secure/v4/program/104"]);
+  assert.deepEqual(world.sent("/api/secure/v4/program/").map((request) => request.path), ["/api/secure/v4/program/" + (RUNNING + 3)]);
 });
 
 test("no higher version, no hand-over; and the check is not repeated within its interval", async () => {
   const world = new World({ env: "dev" });
-  world.programs = [release(99, "dev"), release(100, "dev")];
+  world.programs = [release(RUNNING - 2, "dev"), release(RUNNING - 1, "dev")];
   const device = await started(world, "dev");
   assert.equal(device.accepted.length, 0);
   assert.equal(world.sent("/api/secure/v4/program/").length, 0);
@@ -61,7 +61,7 @@ test("a source that does not verify is not handed over", async () => {
   const cases = {
     "another source": (served) => { served.source += "\n// changed"; },
     "a proof of another source": (served, statement) => { served.proof = party.proofOf(PARTIES, Object.assign({}, statement, { sha256: "00".repeat(32) })); },
-    "a proof of another version": (served) => { served.proof = release(105, "dev").proof; },
+    "a proof of another version": (served) => { served.proof = release(RUNNING + 4, "dev").proof; },
     "a proof of a node release": (served) => { served.proof = party.proofOf(PARTIES, party.nodeStatement("v3.0.0", party.randomMeasurement())); },
     "no operator signature": (served) => { served.operator_signature = null; },
     "an operator signature for another env": (served, statement) => { served.operator_signature = party.operatorSignature(PARTIES, statement, "prod"); },
@@ -77,7 +77,7 @@ test("a source that does not verify is not handed over", async () => {
   };
   for (const name of Object.keys(cases)) {
     const world = new World({ env: "dev" });
-    world.programs = [release(104, "dev", cases[name])];
+    world.programs = [release(RUNNING + 3, "dev", cases[name])];
     const device = await started(world, "dev");
     assert.equal(device.accepted.length, 0, name);
   }
@@ -86,13 +86,13 @@ test("a source that does not verify is not handed over", async () => {
 test("when the highest version does not verify the next one is received, three sources at most", async () => {
   const world = new World({ env: "dev" });
   const broken = (served) => { served.operator_signature = null; };
-  world.programs = [release(101, "dev"), release(102, "dev"), release(103, "dev", broken), release(104, "dev", broken)];
+  world.programs = [release(RUNNING, "dev"), release(RUNNING + 1, "dev"), release(RUNNING + 2, "dev", broken), release(RUNNING + 3, "dev", broken)];
   const device = await started(world, "dev");
   assert.deepEqual(world.sent("/api/secure/v4/program/").map((request) => request.path),
-    ["/api/secure/v4/program/104", "/api/secure/v4/program/103", "/api/secure/v4/program/102"]);
-  assert.deepEqual(device.accepted.map((entry) => entry.version), [102]);
+    ["/api/secure/v4/program/" + (RUNNING + 3), "/api/secure/v4/program/" + (RUNNING + 2), "/api/secure/v4/program/" + (RUNNING + 1)]);
+  assert.deepEqual(device.accepted.map((entry) => entry.version), [RUNNING + 1]);
   const more = new World({ env: "dev" });
-  more.programs = [release(101, "dev"), release(102, "dev", broken), release(103, "dev", broken), release(104, "dev", broken)];
+  more.programs = [release(RUNNING, "dev"), release(RUNNING + 1, "dev", broken), release(RUNNING + 2, "dev", broken), release(RUNNING + 3, "dev", broken)];
   const other = await started(more, "dev");
   assert.equal(more.sent("/api/secure/v4/program/").length, 3);
   assert.equal(other.accepted.length, 0);
@@ -100,13 +100,13 @@ test("when the highest version does not verify the next one is received, three s
 
 test("a list, a source or a request that fails ends the check and the program runs on", async () => {
   const world = new World({ env: "dev" });
-  world.programs = [release(104, "dev")];
+  world.programs = [release(RUNNING + 3, "dev")];
   world.fault({ path: "/api/secure/v4/program" }, { status: 503, detail: "unavailable" }, 1);
   const device = await started(world, "dev");
   assert.equal(device.accepted.length, 0);
   // The other work of the event went on.
   assert.equal(device.state.key_state, "absent");
-  world.fault({ path: "/api/secure/v4/program/104" }, { transport: true }, 1);
+  world.fault({ path: "/api/secure/v4/program/" + (RUNNING + 3) }, { transport: true }, 1);
   await world.clock.advance(11 * 60000);
   await device.event("foreground");
   assert.equal(device.accepted.length, 0);
@@ -134,7 +134,7 @@ test("a device whose env is local hands over a source with another SHA-256 witho
 
 test("an app build that replaces the program by itself is asked nothing", async () => {
   const world = new World();
-  world.programs = [release(104, "local")];
+  world.programs = [release(RUNNING + 3, "local")];
   const device = new EarlierDevice(world, { userId: "user-1" });
   device.load(SOURCE);
   await device.event("session_ready");

@@ -234,6 +234,7 @@ function eventItem(id, timeMs, event) {
   } else if (kind === "one_time_deposit") {
     item.kind = "one_time_kept";
     item.name = textOf(event.name);
+    item.merge = typeof event.one_time_id === "string" && event.one_time_id !== "" ? "deposit:" + event.one_time_id : "";
   } else if (kind === "one_time_discard") {
     item.kind = "one_time_discarded";
     item.name = textOf(event.name);
@@ -286,7 +287,9 @@ function settingRows(records) {
   return items;
 }
 
-/** Makes one item of the items that name the same merge, at the earliest of their times. */
+/** Makes one item of the items that name the same merge, at the earliest of their times: the
+ *  nodes of an account each record the deposit and the discard of a one-time value, and the user
+ *  deposited it once and it was discarded once. */
 function mergeDiscards(items) {
   const merged = new Map();
   const out = [];
