@@ -80,14 +80,15 @@ const CONTEXT_KINDS = new Map([
   ["browser:scrub_rebuild", "web_fill"], ["shell:request", "task"], ["tool:naver-mail-setup", "connect"],
 ]);
 
-/** The kind of a declared text: the value of the table; a text that begins with vault: has none;
- *  cli:* is task; everything else is memo (the definition shows the text as it is). An absent
- *  text has no kind. */
+/** The kind of a declared text: the value of the table; a text that begins with vault: or
+ *  phone: has none (the row of such a use says what was done by its own kind: a value shown in
+ *  the vault, a value pressed on the keypad of a call); cli:* is task; everything else is memo
+ *  (the definition shows the text as it is). An absent text has no kind. */
 function contextKind(context) {
   if (typeof context !== "string" || context === "") return "";
   const kind = CONTEXT_KINDS.get(context);
   if (kind !== undefined) return kind;
-  if (context.indexOf("vault:") === 0) return "";
+  if (context.indexOf("vault:") === 0 || context.indexOf("phone:") === 0) return "";
   return context.indexOf("cli:") === 0 ? "task" : "memo";
 }
 
