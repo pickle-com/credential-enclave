@@ -396,15 +396,21 @@ pub struct Bounds<'a> {
     /// True for the back part of a name that lies behind the end of the range: the reading
     /// ends in front of it.
     pub outside: &'a (dyn Fn(&str) -> bool + Sync),
+    /// False for the back part of a name the reading passes over: such a name is not among
+    /// the names read and takes nothing of the bounds of names and bytes.
+    pub keep: &'a (dyn Fn(&str) -> bool + Sync),
 }
 
 /// The back parts of the names of a range, in byte order, each once.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Names {
     pub names: Vec<String>,
-    /// True when the node read the range to its end. When false, every name up to the last
-    /// name of `names` was read.
+    /// True when the node read the range to its end.
     pub complete: bool,
+    /// The back part of the last name of the range the reading came to, whether it is among
+    /// `names` or was passed over; the `after` of the reading when it came to none. Every
+    /// name of the range up to it was read, and a reading that did not end goes on behind it.
+    pub scanned: String,
 }
 
 /// One page of ListObjectVersions.
@@ -413,8 +419,6 @@ struct Page {
     /// The `Key` of every `Version` and `DeleteMarker`, in the order of the page.
     keys: Vec<String>,
     truncated: bool,
-    next_key: Option<String>,
-    next_version: Option<String>,
 }
 
 /// Where a page begins.
@@ -423,8 +427,6 @@ enum Marker {
     Start,
     /// Behind every version of this name.
     Behind(String),
-    /// Where the page before it ended.
-    Next(String, Option<String>),
 }
 
 /// How one request to the store ended without what it was sent for.
@@ -661,6 +663,10 @@ impl Store {
     /// The reading ends at the end of the names, in front of the first name `bounds.outside`
     /// says lies behind the range, and, as an incomplete reading, at the bounds of pages,
     /// names and bytes.
+    ///
+    /// A page that does not end the names is followed by the page behind its last name, and
+    /// not by the page behind its last version: the versions of one name fill no second page.
+    /// Whoever can write to the bucket can put any number of versions under one name.
     pub async fn names(
         &self,
         link: &Link<'_>,
@@ -688,6 +694,7 @@ impl Store {
         let target = self.target.get()?;
         let mut names: Vec<String> = Vec::new();
         let mut bytes = 0usize;
+        let mut scanned = after.to_string();
         let mut marker = match after.is_empty() {
             true => Marker::Start,
             false => Marker::Behind(format!("{front}{after}")),
@@ -702,36 +709,46 @@ impl Store {
                 let Some(back) = key.strip_prefix(front) else {
                     continue;
                 };
-                // The versions of one name follow each other: a name is taken once.
-                if names.last().is_some_and(|last| back <= last.as_str()) {
+                // The versions of one name follow each other: a name is looked at once.
+                if back <= scanned.as_str() {
                     continue;
                 }
                 if (bounds.outside)(back) {
                     return Some(Names {
                         names,
                         complete: true,
+                        scanned,
                     });
+                }
+                if !(bounds.keep)(back) {
+                    scanned = back.to_string();
+                    continue;
                 }
                 if names.len() >= bounds.names || bytes > bounds.bytes {
                     return Some(Names {
                         names,
                         complete: false,
+                        scanned,
                     });
                 }
                 bytes = bytes.saturating_add(back.len());
                 names.push(back.to_string());
+                scanned = back.to_string();
             }
             if !page.truncated {
                 return Some(Names {
                     names,
                     complete: true,
+                    scanned,
                 });
             }
-            marker = Marker::Next(page.next_key?, page.next_version);
+            // The next page begins behind every version of the last name of this page.
+            marker = Marker::Behind(page.keys.last()?.clone());
         }
         Some(Names {
             names,
             complete: false,
+            scanned,
         })
     }
 }
@@ -794,7 +811,7 @@ fn list_request(
     let mut query = String::from("encoding-type=url");
     match marker {
         Marker::Start => {}
-        Marker::Behind(key) | Marker::Next(key, _) => {
+        Marker::Behind(key) => {
             query.push_str("&key-marker=");
             query.push_str(&uri_encoded(key, false));
         }
@@ -803,10 +820,6 @@ fn list_request(
         "&max-keys={PAGE_ENTRIES}&prefix={}",
         uri_encoded(front, false)
     ));
-    if let Marker::Next(_, Some(version)) = marker {
-        query.push_str("&version-id-marker=");
-        query.push_str(&uri_encoded(version, false));
-    }
     query.push_str("&versions=");
     let payload_sha256 = hex(&Sha256::digest(b""));
     let amz_date = amz_date(now_ms);
@@ -932,8 +945,8 @@ fn percent_decoded(text: &str) -> Option<String> {
 }
 
 /// Reads one page of ListObjectVersions: the `Key` of every `Version` and `DeleteMarker` in
-/// the order of the page, whether the page is the last one, and where the next page begins.
-/// `None` for a body that is not such a page.
+/// the order of the page, and whether the page is the last one. `None` for a body that is not
+/// such a page.
 fn parse_page(body: &[u8]) -> Option<Page> {
     let xml = std::str::from_utf8(body).ok()?;
     let truncated = match first_element(xml, "IsTruncated")?.trim() {
@@ -962,13 +975,7 @@ fn parse_page(body: &[u8]) -> Option<Page> {
         keys.push(percent_decoded(&unescaped(key)?)?);
         rest = behind;
     }
-    let next = |name: &str| first_element(xml, name).and_then(unescaped);
-    Some(Page {
-        keys,
-        truncated,
-        next_key: next("NextKeyMarker").and_then(|key| percent_decoded(&key)),
-        next_version: next("NextVersionIdMarker"),
-    })
+    Some(Page { keys, truncated })
 }
 
 /// What a node read of the setting of a key: every setting record of the key, and the node
@@ -1022,6 +1029,7 @@ pub async fn read_setting(
         names: usize::MAX,
         bytes: usize::MAX,
         outside: &|_| false,
+        keep: &|_| true,
     };
     let read = node
         .store
@@ -1227,8 +1235,6 @@ mod tests {
                     "28bd/e/8205.b~c".to_string()
                 ],
                 truncated: true,
-                next_key: Some("28bd/e/8205.b~c".to_string()),
-                next_version: Some("v.3&x".to_string()),
             })
         );
         let last = b"<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>";
@@ -1237,8 +1243,6 @@ mod tests {
             Some(Page {
                 keys: Vec::new(),
                 truncated: false,
-                next_key: None,
-                next_version: None
             })
         );
         // A body that is no page of names is not read as an empty one.
@@ -1332,14 +1336,6 @@ mod tests {
             uri(&Marker::Behind("28bd/s/82.a".to_string())),
             "/log-0001?encoding-type=url&key-marker=28bd%2Fs%2F82.a&max-keys=1000\
              &prefix=28bd%2Fs%2F&versions="
-        );
-        assert_eq!(
-            uri(&Marker::Next(
-                "28bd/s/82.a".to_string(),
-                Some("v 1".to_string())
-            )),
-            "/log-0001?encoding-type=url&key-marker=28bd%2Fs%2F82.a&max-keys=1000\
-             &prefix=28bd%2Fs%2F&version-id-marker=v%201&versions="
         );
     }
 }

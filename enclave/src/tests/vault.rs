@@ -315,6 +315,75 @@ async fn a_named_secret_is_released_only_for_an_origin_it_is_bound_to() {
     assert!(answer.json().get("sealed").is_none());
 }
 
+#[tokio::test]
+async fn a_value_is_released_for_the_keypad_of_a_call_to_a_number_it_is_bound_to() {
+    let (harness, device) = call_node().await;
+    let number = "tel:+8215881234";
+    let pressed = named_secret(
+        &device,
+        5,
+        "9001011234567",
+        json!([number]),
+        json!(["keypad"]),
+    );
+    let id = pressed["id"].as_str().unwrap();
+    // The number of the value: the record of the use names the call, and the value leaves
+    // under the seal of the caller.
+    let answer = harness
+        .post(
+            "/v4/vault/release",
+            release(&device, json!({"record": pressed}), "value", number),
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    assert_eq!(
+        opened(&answer.json(), &device, id, "value", number).as_deref(),
+        Some("9001011234567")
+    );
+    let events = device.events(&harness);
+    assert_eq!(events.last().unwrap().1[0]["t"], "secret_release");
+    assert_eq!(events.last().unwrap().1[0]["origin"], number);
+    // Another number and a web page: the record of the attempt is stored, and no value leaves.
+    for origin in ["tel:+8215881235", "https://shop.example"] {
+        let stored = device.events(&harness).len();
+        let answer = harness
+            .post(
+                "/v4/vault/release",
+                release(&device, json!({"record": pressed}), "value", origin),
+            )
+            .await;
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (403, "not_allowed"),
+            "{origin}"
+        );
+        assert!(answer.json().get("sealed").is_none());
+        let events = device.events(&harness);
+        assert_eq!(events.len(), stored + 1, "{origin}");
+        assert_eq!(events.last().unwrap().1[0]["origin"], origin);
+    }
+    // A value that is typed into pages is pressed on no keypad.
+    let page = named_secret(&device, 6, VALUE, json!(["shop.example"]), json!(["field"]));
+    let answer = harness
+        .post(
+            "/v4/vault/release",
+            release(&device, json!({"record": page}), "value", number),
+        )
+        .await;
+    assert_eq!(answer.code(), "not_allowed");
+    assert!(answer.json().get("sealed").is_none());
+    // A number in another form is no origin: nothing is recorded.
+    let stored = device.events(&harness).len();
+    let answer = harness
+        .post(
+            "/v4/vault/release",
+            release(&device, json!({"record": pressed}), "value", "tel:15881234"),
+        )
+        .await;
+    assert_eq!(answer.code(), "invalid_request");
+    assert_eq!(device.events(&harness).len(), stored);
+}
+
 fn bound_request(slot: &str, host: &str, body: &[u8]) -> Value {
     json!({
         "method": "POST", "host": host, "path": "/v1/chat", "query": "",

@@ -1803,10 +1803,11 @@
           "after": "",
           "until_ms": 0,
           "max_names": 1000,
-          "body_text": "{\"v\":4,\"type\":\"list_request\",\"nonce\":\"Vl_YEPVMx_j8JTzhMLU8jA\",\"sign_pk\":\"PLKrMQdx5_RfQcqkci7Gu8qt9sPLBUUKHv2_60wQBxI\",\"family\":\"s\",\"after\":\"\",\"until_ms\":0,\"max_names\":1000}",
+          "sift": true,
+          "body_text": "{\"v\":4,\"type\":\"list_request\",\"nonce\":\"Vl_YEPVMx_j8JTzhMLU8jA\",\"sign_pk\":\"PLKrMQdx5_RfQcqkci7Gu8qt9sPLBUUKHv2_60wQBxI\",\"family\":\"s\",\"after\":\"\",\"until_ms\":0,\"max_names\":1000,\"sift\":true}",
           "signed": {
-            "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJzIiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjoxMDAwfQ",
-            "sig": "2pmhQeIxrflTTEzp76BMKlyHn1TQk-iAXsQJmZBdDjsRCXLSMKO9RVVM_uqXYBnrZmSu-BCIH9kyNW6bOT2TDg"
+            "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJzIiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjoxMDAwLCJzaWZ0Ijp0cnVlfQ",
+            "sig": "WkBJWY-fsI9g9PapTQnbFL_1dPzKcUB5u-kPPFoX7oC1LynEkTMzZTjZNeYrFcOw0jZ3HdDvmRM0tQ1ukSXdBg"
           }
         },
         "statement": {
@@ -1815,11 +1816,13 @@
             "8206222074000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.VSxiQvNOcbCFV9W84arBaArFtV6z-CU9Y16wMF2TL04"
           ],
           "complete": true,
+          "scanned": "8206222074000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.VSxiQvNOcbCFV9W84arBaArFtV6z-CU9Y16wMF2TL04",
+          "sifted": true,
           "time_ms": 1794555525999,
-          "body_text": "{\"v\":4,\"type\":\"list\",\"node\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"nonce\":\"Vl_YEPVMx_j8JTzhMLU8jA\",\"key_id\":\"7d611cd02ac17c7e\",\"family\":\"s\",\"after\":\"\",\"until_ms\":0,\"names\":[\"8205617274000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.BdItnSVf6A-epEvCroQ80Whjr8woJmLWdHVipzT7Mhg\",\"8206222074000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.VSxiQvNOcbCFV9W84arBaArFtV6z-CU9Y16wMF2TL04\"],\"complete\":true,\"time_ms\":1794555525999}",
+          "body_text": "{\"v\":4,\"type\":\"list\",\"node\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"nonce\":\"Vl_YEPVMx_j8JTzhMLU8jA\",\"key_id\":\"7d611cd02ac17c7e\",\"family\":\"s\",\"after\":\"\",\"until_ms\":0,\"names\":[\"8205617274000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.BdItnSVf6A-epEvCroQ80Whjr8woJmLWdHVipzT7Mhg\",\"8206222074000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.VSxiQvNOcbCFV9W84arBaArFtV6z-CU9Y16wMF2TL04\"],\"complete\":true,\"scanned\":\"8206222074000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.VSxiQvNOcbCFV9W84arBaArFtV6z-CU9Y16wMF2TL04\",\"sifted\":true,\"time_ms\":1794555525999}",
           "signed": {
-            "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdCIsIm5vZGUiOiJTZmp1bC1sY2tpTkhkZmxCUTFjNExwM01mV2R0NTBwY053WGpYQ0xQU3R3Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwia2V5X2lkIjoiN2Q2MTFjZDAyYWMxN2M3ZSIsImZhbWlseSI6InMiLCJhZnRlciI6IiIsInVudGlsX21zIjowLCJuYW1lcyI6WyI4MjA1NjE3Mjc0MDAwLjQ1MDM1OTk2MjczNzAwMDEub24uMzAuSXcyRFdOeU9pSkMweFkzdXRpa1M3aThnTlhycEtseklZYm1PYVA0eHJMVS5CZEl0blNWZjZBLWVwRXZDcm9RODBXaGpyOHdvSm1MV2RIVmlwelQ3TWhnIiwiODIwNjIyMjA3NDAwMC40NTAzNTk5NjI3MzcwMDAxLm9uLjMwLkl3MkRXTnlPaUpDMHhZM3V0aWtTN2k4Z05YcnBLbHpJWWJtT2FQNHhyTFUuVlN4aVF2Tk9jYkNGVjlXODRhckJhQXJGdFY2ei1DVTlZMTZ3TUYyVEwwNCJdLCJjb21wbGV0ZSI6dHJ1ZSwidGltZV9tcyI6MTc5NDU1NTUyNTk5OX0",
-            "sig": "ef7VOVRLC8Hh97FjMnlVoRNu5LCDnf5n-4l3GP2xZRrzi3P4s4G4OqHfyzVred8wK6NKoAstUTnDZQmCKeaKAA"
+            "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdCIsIm5vZGUiOiJTZmp1bC1sY2tpTkhkZmxCUTFjNExwM01mV2R0NTBwY053WGpYQ0xQU3R3Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwia2V5X2lkIjoiN2Q2MTFjZDAyYWMxN2M3ZSIsImZhbWlseSI6InMiLCJhZnRlciI6IiIsInVudGlsX21zIjowLCJuYW1lcyI6WyI4MjA1NjE3Mjc0MDAwLjQ1MDM1OTk2MjczNzAwMDEub24uMzAuSXcyRFdOeU9pSkMweFkzdXRpa1M3aThnTlhycEtseklZYm1PYVA0eHJMVS5CZEl0blNWZjZBLWVwRXZDcm9RODBXaGpyOHdvSm1MV2RIVmlwelQ3TWhnIiwiODIwNjIyMjA3NDAwMC40NTAzNTk5NjI3MzcwMDAxLm9uLjMwLkl3MkRXTnlPaUpDMHhZM3V0aWtTN2k4Z05YcnBLbHpJWWJtT2FQNHhyTFUuVlN4aVF2Tk9jYkNGVjlXODRhckJhQXJGdFY2ei1DVTlZMTZ3TUYyVEwwNCJdLCJjb21wbGV0ZSI6dHJ1ZSwic2Nhbm5lZCI6IjgyMDYyMjIwNzQwMDAuNDUwMzU5OTYyNzM3MDAwMS5vbi4zMC5JdzJEV055T2lKQzB4WTN1dGlrUzdpOGdOWHJwS2x6SVlibU9hUDR4ckxVLlZTeGlRdk5PY2JDRlY5Vzg0YXJCYUFyRnRWNnotQ1U5WTE2d01GMlRMMDQiLCJzaWZ0ZWQiOnRydWUsInRpbWVfbXMiOjE3OTQ1NTU1MjU5OTl9",
+            "sig": "0CaLtZB3qhzREzUqL1xqbo-hHRW1qXS6V9Uk7Y4Z3Hsbrg8oyrC0UAq0gJy92CQm9KigVn-0cLr44j2hDzEMAA"
           }
         }
       },
@@ -1831,20 +1834,23 @@
           "after": "8206222074000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.VSxiQvNOcbCFV9W84arBaArFtV6z-CU9Y16wMF2TL04",
           "until_ms": 1791963525999,
           "max_names": 5000,
-          "body_text": "{\"v\":4,\"type\":\"list_request\",\"nonce\":\"f_s9RgylP-ZW_Z4aLggohQ\",\"sign_pk\":\"PLKrMQdx5_RfQcqkci7Gu8qt9sPLBUUKHv2_60wQBxI\",\"family\":\"e\",\"after\":\"8206222074000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.VSxiQvNOcbCFV9W84arBaArFtV6z-CU9Y16wMF2TL04\",\"until_ms\":1791963525999,\"max_names\":5000}",
+          "sift": false,
+          "body_text": "{\"v\":4,\"type\":\"list_request\",\"nonce\":\"f_s9RgylP-ZW_Z4aLggohQ\",\"sign_pk\":\"PLKrMQdx5_RfQcqkci7Gu8qt9sPLBUUKHv2_60wQBxI\",\"family\":\"e\",\"after\":\"8206222074000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.VSxiQvNOcbCFV9W84arBaArFtV6z-CU9Y16wMF2TL04\",\"until_ms\":1791963525999,\"max_names\":5000,\"sift\":false}",
           "signed": {
-            "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJmX3M5Umd5bFAtWldfWjRhTGdnb2hRIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJlIiwiYWZ0ZXIiOiI4MjA2MjIyMDc0MDAwLjQ1MDM1OTk2MjczNzAwMDEub24uMzAuSXcyRFdOeU9pSkMweFkzdXRpa1M3aThnTlhycEtseklZYm1PYVA0eHJMVS5WU3hpUXZOT2NiQ0ZWOVc4NGFyQmFBckZ0VjZ6LUNVOVkxNndNRjJUTDA0IiwidW50aWxfbXMiOjE3OTE5NjM1MjU5OTksIm1heF9uYW1lcyI6NTAwMH0",
-            "sig": "PFGB5N4ZBFooJi4ubHuv5AGBDtEKFwUwtiEabRcTvcu5N65P8B4Vopmwr-h734DrPiOj9WevytGpNWwMx9gLBw"
+            "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJmX3M5Umd5bFAtWldfWjRhTGdnb2hRIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJlIiwiYWZ0ZXIiOiI4MjA2MjIyMDc0MDAwLjQ1MDM1OTk2MjczNzAwMDEub24uMzAuSXcyRFdOeU9pSkMweFkzdXRpa1M3aThnTlhycEtseklZYm1PYVA0eHJMVS5WU3hpUXZOT2NiQ0ZWOVc4NGFyQmFBckZ0VjZ6LUNVOVkxNndNRjJUTDA0IiwidW50aWxfbXMiOjE3OTE5NjM1MjU5OTksIm1heF9uYW1lcyI6NTAwMCwic2lmdCI6ZmFsc2V9",
+            "sig": "Tt7VUXDdYJWAN56aBoi6xvRSgot3PzOERpYFCVnLVi4tFeqZeUj7ifZoDyMwLMtaBN9EKMtNKE3zgL6492nIBg"
           }
         },
         "statement": {
           "names": [],
           "complete": false,
+          "scanned": "9999999999999.not-a-record",
+          "sifted": false,
           "time_ms": 1794555525999,
-          "body_text": "{\"v\":4,\"type\":\"list\",\"node\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"nonce\":\"f_s9RgylP-ZW_Z4aLggohQ\",\"key_id\":\"7d611cd02ac17c7e\",\"family\":\"e\",\"after\":\"8206222074000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.VSxiQvNOcbCFV9W84arBaArFtV6z-CU9Y16wMF2TL04\",\"until_ms\":1791963525999,\"names\":[],\"complete\":false,\"time_ms\":1794555525999}",
+          "body_text": "{\"v\":4,\"type\":\"list\",\"node\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"nonce\":\"f_s9RgylP-ZW_Z4aLggohQ\",\"key_id\":\"7d611cd02ac17c7e\",\"family\":\"e\",\"after\":\"8206222074000.4503599627370001.on.30.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.VSxiQvNOcbCFV9W84arBaArFtV6z-CU9Y16wMF2TL04\",\"until_ms\":1791963525999,\"names\":[],\"complete\":false,\"scanned\":\"9999999999999.not-a-record\",\"sifted\":false,\"time_ms\":1794555525999}",
           "signed": {
-            "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdCIsIm5vZGUiOiJTZmp1bC1sY2tpTkhkZmxCUTFjNExwM01mV2R0NTBwY053WGpYQ0xQU3R3Iiwibm9uY2UiOiJmX3M5Umd5bFAtWldfWjRhTGdnb2hRIiwia2V5X2lkIjoiN2Q2MTFjZDAyYWMxN2M3ZSIsImZhbWlseSI6ImUiLCJhZnRlciI6IjgyMDYyMjIwNzQwMDAuNDUwMzU5OTYyNzM3MDAwMS5vbi4zMC5JdzJEV055T2lKQzB4WTN1dGlrUzdpOGdOWHJwS2x6SVlibU9hUDR4ckxVLlZTeGlRdk5PY2JDRlY5Vzg0YXJCYUFyRnRWNnotQ1U5WTE2d01GMlRMMDQiLCJ1bnRpbF9tcyI6MTc5MTk2MzUyNTk5OSwibmFtZXMiOltdLCJjb21wbGV0ZSI6ZmFsc2UsInRpbWVfbXMiOjE3OTQ1NTU1MjU5OTl9",
-            "sig": "sllHCKHBtt55NmkDAyetynFRSrGfAsK5oEWLza7RN0jQw4KDDJwo6upq2mAXqBCuBRf8GRstBvx5z1yu0INDBw"
+            "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdCIsIm5vZGUiOiJTZmp1bC1sY2tpTkhkZmxCUTFjNExwM01mV2R0NTBwY053WGpYQ0xQU3R3Iiwibm9uY2UiOiJmX3M5Umd5bFAtWldfWjRhTGdnb2hRIiwia2V5X2lkIjoiN2Q2MTFjZDAyYWMxN2M3ZSIsImZhbWlseSI6ImUiLCJhZnRlciI6IjgyMDYyMjIwNzQwMDAuNDUwMzU5OTYyNzM3MDAwMS5vbi4zMC5JdzJEV055T2lKQzB4WTN1dGlrUzdpOGdOWHJwS2x6SVlibU9hUDR4ckxVLlZTeGlRdk5PY2JDRlY5Vzg0YXJCYUFyRnRWNnotQ1U5WTE2d01GMlRMMDQiLCJ1bnRpbF9tcyI6MTc5MTk2MzUyNTk5OSwibmFtZXMiOltdLCJjb21wbGV0ZSI6ZmFsc2UsInNjYW5uZWQiOiI5OTk5OTk5OTk5OTk5Lm5vdC1hLXJlY29yZCIsInNpZnRlZCI6ZmFsc2UsInRpbWVfbXMiOjE3OTQ1NTU1MjU5OTl9",
+            "sig": "bYmdUxLkFg_Vgixvqk0yRCfbWNRUnUDjtd_KWNDAE3RWpIgsaKP6ZiWomys23H_gHcs0F1mE4DQq_BTk8oLYDA"
           }
         }
       }
@@ -1853,48 +1859,56 @@
       {
         "name": "a request signed by another key than its sign_pk",
         "request": {
-          "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJzIiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjoxMDAwfQ",
-          "sig": "MnxsCzqofszsMzsGGD1KFdZGtGRQUx3wiZxSCO7dbbGqImf7WbWcAPJ0DviH_4KlcRW04NkiC-YxwwUn9wC3AQ"
+          "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJzIiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjoxMDAwLCJzaWZ0Ijp0cnVlfQ",
+          "sig": "0N3wplhHiTZNyafT7IQ1GobCtLx3Y0534UfpD_ApZZmbt6xL5vNVjMxZd8kKbAw1dfTomoTiNLfyuPLoMY7TCQ"
         },
         "code": "bad_signature"
       },
       {
         "name": "another version",
         "request": {
-          "body": "eyJ2IjozLCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJzIiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjoxMDAwfQ",
-          "sig": "-VuJIzHOv4i3jdE5Y_r0dPmpE7i4a5R-lmgKUNi5Pk4EfV866XPk_yh87xSGFaZYePb5dJJNy5UnM5mxUmR4BA"
+          "body": "eyJ2IjozLCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJzIiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjoxMDAwLCJzaWZ0Ijp0cnVlfQ",
+          "sig": "Oi_qSyzY9BsZORHdbajuAs6fe_srDFDeSi3joUCT7ScsNiZ1liV6nLCyqwpRQjh2BhUl_GLO_V5sgc588vuwAA"
         },
         "code": "unsupported_version"
       },
       {
         "name": "a family that is none",
         "request": {
-          "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJ4IiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjoxMDAwfQ",
-          "sig": "Pg4FXbR8Ql9lJXmTouFR-4Tz4Wsb83sYuHk0KpqI2s6d1WlBzV76M-7LXm4kHaXO5EBgZCUMXO4Ppb7Lq7o9Aw"
+          "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJ4IiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjoxMDAwLCJzaWZ0Ijp0cnVlfQ",
+          "sig": "ShP_LOuClJenTnk5TU_T_rs5ybOwhxxM4-jU7vzUSn4eOq7JRc3BjZdRdonXolMx-dVdPDl9etScNwXqYmWRDg"
         },
         "code": "invalid_request"
       },
       {
         "name": "more than 5,000 names",
         "request": {
-          "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJzIiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjo1MDAxfQ",
-          "sig": "9l2QOpG4EKaXZ9mWkn_6KcZ44vXJBndIdbsn6LlizPxD_9n7yHTG-lGIF4veHERx6zTNkj0tKsZzMsNc2cwrAQ"
+          "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJzIiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjo1MDAxLCJzaWZ0Ijp0cnVlfQ",
+          "sig": "c992VpdpJKPZtIDZXcMC7jxMyZeJKotykvLNd5t4UQuOC50xIrrYCJOtqAkJtmthSefZLJVIuf_JxeHFlIAlAA"
         },
         "code": "invalid_request"
       },
       {
         "name": "no name",
         "request": {
-          "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJzIiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjowfQ",
-          "sig": "3b6fyG6fdaeJLMhIdZT8_tHzD7v2B3gWZQ4CBLJHJA52lw1X7bN80crwALjwC8oCsjEFyvtWUSFnJI7o_wRJBw"
+          "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJzIiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjowLCJzaWZ0Ijp0cnVlfQ",
+          "sig": "xpT1qh6r4xA2AX6MnyaV3EBOT-ihONNJ8Z68DZ50tMsdKIQHEyUNCBuitqWT9IsppHKEgb5Db0fNS3eZhV0pDg"
         },
         "code": "invalid_request"
       },
       {
         "name": "a nonce of 15 bytes",
         "request": {
-          "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJBUUVCQVFFQkFRRUJBUUVCQVFFQiIsInNpZ25fcGsiOiJQTEtyTVFkeDVfUmZRY3FrY2k3R3U4cXQ5c1BMQlVVS0h2Ml82MHdRQnhJIiwiZmFtaWx5IjoicyIsImFmdGVyIjoiIiwidW50aWxfbXMiOjAsIm1heF9uYW1lcyI6MTAwMH0",
-          "sig": "FeuKzNuY6DTpTATgb3dz-u_2TCaxuO0-vtKxl0BXxxOVcNQRHoWSUI-K0Au7kszaXD0bKiX9dPD5KtgoMSiXAA"
+          "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJBUUVCQVFFQkFRRUJBUUVCQVFFQiIsInNpZ25fcGsiOiJQTEtyTVFkeDVfUmZRY3FrY2k3R3U4cXQ5c1BMQlVVS0h2Ml82MHdRQnhJIiwiZmFtaWx5IjoicyIsImFmdGVyIjoiIiwidW50aWxfbXMiOjAsIm1heF9uYW1lcyI6MTAwMCwic2lmdCI6dHJ1ZX0",
+          "sig": "1C93mZCrJfc9yhy_ijXX1sVMcm1uQXmsh06chyQ0RbBThw_9QbkRVYtwLXe3b9mWDwvr85Uh-d26acJhanLZAQ"
+        },
+        "code": "invalid_request"
+      },
+      {
+        "name": "a sift that is no boolean",
+        "request": {
+          "body": "eyJ2Ijo0LCJ0eXBlIjoibGlzdF9yZXF1ZXN0Iiwibm9uY2UiOiJWbF9ZRVBWTXhfajhKVHpoTUxVOGpBIiwic2lnbl9wayI6IlBMS3JNUWR4NV9SZlFjcWtjaTdHdThxdDlzUExCVVVLSHYyXzYwd1FCeEkiLCJmYW1pbHkiOiJzIiwiYWZ0ZXIiOiIiLCJ1bnRpbF9tcyI6MCwibWF4X25hbWVzIjoxMDAwLCJzaWZ0IjoidHJ1ZSJ9",
+          "sig": "3QRB2MqzIzQWxpclUDU-YWfQfWR0Dkj8_CnqfTJyB7hx7plBdnN8qlsI6-T1M5o9Bblu5mhF0lZ04UwIf8haBQ"
         },
         "code": "invalid_request"
       }
@@ -5066,10 +5080,88 @@
         "valid": false
       }
     ],
+    "phones": [
+      {
+        "text": "tel:+8215881234",
+        "valid": true
+      },
+      {
+        "text": "tel:+6831234",
+        "valid": true
+      },
+      {
+        "text": "tel:+123456789012345",
+        "valid": true
+      },
+      {
+        "text": "tel:+1234567890123456",
+        "valid": false
+      },
+      {
+        "text": "tel:+123456",
+        "valid": false
+      },
+      {
+        "text": "tel:+0215881234",
+        "valid": false
+      },
+      {
+        "text": "tel:15881234",
+        "valid": false
+      },
+      {
+        "text": "tel:+82-1588-1234",
+        "valid": false
+      },
+      {
+        "text": "tel:+82 15881234",
+        "valid": false
+      },
+      {
+        "text": "tel:+82158812a4",
+        "valid": false
+      },
+      {
+        "text": "tel:+",
+        "valid": false
+      },
+      {
+        "text": "TEL:+8215881234",
+        "valid": false
+      },
+      {
+        "text": "+8215881234",
+        "valid": false
+      },
+      {
+        "text": "8215881234",
+        "valid": false
+      },
+      {
+        "text": "shop.example",
+        "valid": false
+      },
+      {
+        "text": "",
+        "valid": false
+      }
+    ],
     "slots": [
       {
         "text": "field",
         "valid": true
+      },
+      {
+        "text": "keypad",
+        "valid": true
+      },
+      {
+        "text": "Keypad",
+        "valid": false
+      },
+      {
+        "text": "keypad:1",
+        "valid": false
       },
       {
         "text": "path",
@@ -5381,6 +5473,183 @@
           "field"
         ],
         "valid": true,
+        "stored": false
+      },
+      {
+        "sites": [
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "keypad"
+        ],
+        "valid": true,
+        "stored": true
+      },
+      {
+        "sites": [
+          "shop.example",
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "field",
+          "keypad"
+        ],
+        "valid": true,
+        "stored": true
+      },
+      {
+        "sites": [
+          "tel:+8215881234",
+          "shop.example"
+        ],
+        "slots": [
+          "keypad",
+          "field"
+        ],
+        "valid": true,
+        "stored": true
+      },
+      {
+        "sites": "any",
+        "slots": [
+          "keypad"
+        ],
+        "valid": true,
+        "stored": false
+      },
+      {
+        "sites": "any",
+        "slots": [
+          "field",
+          "keypad"
+        ],
+        "valid": true,
+        "stored": false
+      },
+      {
+        "sites": [
+          "shop.example"
+        ],
+        "slots": [
+          "keypad"
+        ],
+        "valid": false,
+        "stored": false
+      },
+      {
+        "sites": [
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "field"
+        ],
+        "valid": false,
+        "stored": false
+      },
+      {
+        "sites": [
+          "shop.example"
+        ],
+        "slots": [
+          "field",
+          "keypad"
+        ],
+        "valid": false,
+        "stored": false
+      },
+      {
+        "sites": [
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "field",
+          "keypad"
+        ],
+        "valid": false,
+        "stored": false
+      },
+      {
+        "sites": [
+          "shop.example",
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "field"
+        ],
+        "valid": false,
+        "stored": false
+      },
+      {
+        "sites": [
+          "shop.example",
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "keypad"
+        ],
+        "valid": false,
+        "stored": false
+      },
+      {
+        "sites": [
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "path"
+        ],
+        "valid": false,
+        "stored": false
+      },
+      {
+        "sites": [
+          "api.example.com",
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "header:x-api-key"
+        ],
+        "valid": false,
+        "stored": false
+      },
+      {
+        "sites": [
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "keypad",
+          "path"
+        ],
+        "valid": false,
+        "stored": false
+      },
+      {
+        "sites": "any",
+        "slots": [
+          "keypad",
+          "path"
+        ],
+        "valid": false,
+        "stored": false
+      },
+      {
+        "sites": [
+          "tel:+8215881234",
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "keypad"
+        ],
+        "valid": false,
+        "stored": false
+      },
+      {
+        "sites": [
+          "tel:15881234"
+        ],
+        "slots": [
+          "keypad"
+        ],
+        "valid": false,
         "stored": false
       },
       {
@@ -5879,122 +6148,182 @@
       {
         "text": "https://shop.example",
         "valid": true,
-        "host": "shop.example"
+        "host": "shop.example",
+        "phone": null
       },
       {
         "text": "https://pay.shop.example:8443",
         "valid": true,
-        "host": "pay.shop.example"
+        "host": "pay.shop.example",
+        "phone": null
       },
       {
         "text": "https://shop.example:1",
         "valid": true,
-        "host": "shop.example"
+        "host": "shop.example",
+        "phone": null
       },
       {
         "text": "https://10.0.0.1",
         "valid": true,
-        "host": "10.0.0.1"
+        "host": "10.0.0.1",
+        "phone": null
       },
       {
         "text": "http://shop.example",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
       },
       {
         "text": "https://Shop.example",
         "valid": true,
-        "host": "Shop.example"
+        "host": "Shop.example",
+        "phone": null
       },
       {
         "text": "https://shop.example/",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
       },
       {
         "text": "https://shop.example/login",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
       },
       {
         "text": "https://shop.example:",
         "valid": true,
-        "host": ""
+        "host": "",
+        "phone": null
       },
       {
         "text": "https://shop.example:123456",
         "valid": true,
-        "host": ""
+        "host": "",
+        "phone": null
       },
       {
         "text": "https://shop.example:80a",
         "valid": true,
-        "host": ""
+        "host": "",
+        "phone": null
       },
       {
         "text": "https://user@shop.example",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
       },
       {
         "text": "https://",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
       },
       {
         "text": "shop.example",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
       },
       {
         "text": "",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
       },
       {
         "text": "https://some_name.example.com",
         "valid": true,
-        "host": "some_name.example.com"
+        "host": "some_name.example.com",
+        "phone": null
       },
       {
         "text": "https://localhost:3000",
         "valid": true,
-        "host": "localhost"
+        "host": "localhost",
+        "phone": null
       },
       {
         "text": "https://[2001:db8::1]",
         "valid": true,
-        "host": ""
+        "host": "",
+        "phone": null
       },
       {
         "text": "https://[2001:db8::1]:8443",
         "valid": true,
-        "host": ""
+        "host": "",
+        "phone": null
       },
       {
         "text": "https://shop.example?next",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
       },
       {
         "text": "https://shop.example#top",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
       },
       {
         "text": "https://shop.example\\",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
       },
       {
         "text": "https://shop .example",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
       },
       {
         "text": "https://shop.example\n",
         "valid": false,
-        "host": null
+        "host": null,
+        "phone": null
+      },
+      {
+        "text": "tel:+8215881234",
+        "valid": true,
+        "host": "",
+        "phone": "tel:+8215881234"
+      },
+      {
+        "text": "tel:+12025550123",
+        "valid": true,
+        "host": "",
+        "phone": "tel:+12025550123"
+      },
+      {
+        "text": "tel:15881234",
+        "valid": false,
+        "host": null,
+        "phone": null
+      },
+      {
+        "text": "tel:+82-1588-1234",
+        "valid": false,
+        "host": null,
+        "phone": null
+      },
+      {
+        "text": "tel:+8215881234/",
+        "valid": false,
+        "host": null,
+        "phone": null
+      },
+      {
+        "text": "tel://+8215881234",
+        "valid": false,
+        "host": null,
+        "phone": null
       }
     ],
     "field": [
@@ -6152,6 +6481,147 @@
         ],
         "origin": "https://[2001:db8::1]:8443",
         "admits": true
+      }
+    ],
+    "keypad": [
+      {
+        "sites": [
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "keypad"
+        ],
+        "origin": "tel:+8215881234",
+        "admits": true
+      },
+      {
+        "sites": [
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "keypad"
+        ],
+        "origin": "tel:+8215881235",
+        "admits": false
+      },
+      {
+        "sites": [
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "keypad"
+        ],
+        "origin": "tel:+821588123",
+        "admits": false
+      },
+      {
+        "sites": [
+          "tel:+8215881234",
+          "tel:+12025550123"
+        ],
+        "slots": [
+          "keypad"
+        ],
+        "origin": "tel:+12025550123",
+        "admits": true
+      },
+      {
+        "sites": [
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "keypad"
+        ],
+        "origin": "https://shop.example",
+        "admits": false
+      },
+      {
+        "sites": "any",
+        "slots": [
+          "keypad"
+        ],
+        "origin": "tel:+12025550123",
+        "admits": true
+      },
+      {
+        "sites": "any",
+        "slots": [
+          "keypad"
+        ],
+        "origin": "https://shop.example",
+        "admits": false
+      },
+      {
+        "sites": "any",
+        "slots": [
+          "field"
+        ],
+        "origin": "tel:+12025550123",
+        "admits": false
+      },
+      {
+        "sites": "any",
+        "slots": [
+          "field",
+          "keypad"
+        ],
+        "origin": "tel:+12025550123",
+        "admits": true
+      },
+      {
+        "sites": "any",
+        "slots": [
+          "field",
+          "keypad"
+        ],
+        "origin": "https://shop.example",
+        "admits": true
+      },
+      {
+        "sites": [
+          "shop.example"
+        ],
+        "slots": [
+          "field"
+        ],
+        "origin": "tel:+8215881234",
+        "admits": false
+      },
+      {
+        "sites": [
+          "shop.example",
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "field",
+          "keypad"
+        ],
+        "origin": "tel:+8215881234",
+        "admits": true
+      },
+      {
+        "sites": [
+          "shop.example",
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "field",
+          "keypad"
+        ],
+        "origin": "https://pay.shop.example",
+        "admits": true
+      },
+      {
+        "sites": [
+          "shop.example",
+          "tel:+8215881234"
+        ],
+        "slots": [
+          "field",
+          "keypad"
+        ],
+        "origin": "tel:+8215881235",
+        "admits": false
       }
     ],
     "request": [
