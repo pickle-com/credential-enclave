@@ -134,7 +134,8 @@ function currentSetting(records, nowMs) {
  *  and finds the setting of the delegation of the key. Returns {read, setting, names, time_ms,
  *  followed, moved, failure}: read is whether the setting was found (a list that was not read to
  *  its end finds none), names the records, followed whether the kept setting followed the setting,
- *  moved whether the read found no record on a device that never kept a setting (keepNoRecord). A
+ *  moved whether the read was that of a device that never kept a setting and went through the
+ *  move of the setting before the rebuild (keepNoRecord, or settleEarlier with a command). A
  *  read that a command of the key overlapped is not followed: its list may be older than the
  *  record that command stored. */
 async function readSetting(key, turn) {
@@ -176,6 +177,17 @@ async function readSetting(key, turn) {
       await keepNoRecord(key, timeMs);
       const kept = keptDelegation(key.keyId);
       if (kept !== null && kept.setting !== null) setting = kept.setting;
+    } else if (keptDelegation(key.keyId) === null) {
+      // Another device moved what the user set before the rebuild. What this device knows of that
+      // setting is moved before the device follows the records (settleEarlier).
+      const outcome = await settleEarlier(key, records, setting, timeMs);
+      if (outcome === "none") {
+        follow(key.keyId, setting);
+      } else {
+        moved = true;
+        const kept = keptDelegation(key.keyId);
+        if (kept !== null && kept.setting !== null) setting = kept.setting;
+      }
     } else {
       follow(key.keyId, setting);
     }

@@ -254,7 +254,11 @@ test("the setting is changed on the access log screen, and the screen follows wh
   const screen = device.screen;
   await arm(device);
   assert.equal(await failureOf(act(device, "set_days", { days: 31 })), "invalid_input");
-  await act(device, "set_days", { days: 3 });
+  // A screen definition sends the period as the decimal digits of the number.
+  for (const refused of ["31", "0", "03", "3.0", " 3", ""]) {
+    assert.equal(await failureOf(act(device, "set_days", { days: refused })), "invalid_input");
+  }
+  await act(device, "set_days", { days: "3" });
   assert.deepEqual(screen.values.setting, { state: "on", days: 3 });
   assert.equal(screen.values.setting_read, true);
   assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(42, "on", 3));

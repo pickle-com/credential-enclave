@@ -46,10 +46,12 @@ function signedAuthorization(begin, key) {
   }
 }
 
-/** The answer an app build without webAuthCapability takes back from its authentication window:
- *  such a build takes an address of the host oauth only, and the backend is told so. */
+/** Where the backend sends the authentication window back. An app build without
+ *  webAuthCapability takes an address of the host oauth only; an app build with it takes the
+ *  address the program reads the outcome from. The backend is told which, in every request that
+ *  ends in the authentication window. */
 function returnPlace(body) {
-  if (!has("webAuthCapability")) body["return"] = "oauth";
+  body["return"] = has("webAuthCapability") ? "secure" : "oauth";
   return body;
 }
 

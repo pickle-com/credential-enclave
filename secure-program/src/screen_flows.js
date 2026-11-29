@@ -13,6 +13,14 @@ function shownSetting(setting, kept) {
   return { state: "off", days: kept === null ? FIRST_PERIOD_DAYS : kept.period_days };
 }
 
+/** The delegation period an action of a screen gave, or null: an integer from 1 to 30, or the
+ *  decimal digits of one. The arguments a screen definition sends are templates and booleans, so a
+ *  period chosen on a screen arrives as a string. */
+function givenPeriod(value) {
+  const days = typeof value === "string" && /^[1-9][0-9]?$/.test(value) ? Number(value) : value;
+  return isPeriod(days) ? days : null;
+}
+
 /** The values of the access log screen for one key, from what the device keeps: nothing is read
  *  yet. */
 function keptLogValues(view) {
@@ -177,11 +185,12 @@ async function openAccessLogProcedure(args, turn) {
       return logOperation(view, async function () { return (await turnOff(key, actionTurn)).confirmed; });
     } },
     set_days: { confirm: true, run: async function (given, actionTurn) {
-      if (!isPeriod(given.days)) throw fail("invalid_input", "days");
+      const days = givenPeriod(given.days);
+      if (days === null) throw fail("invalid_input", "days");
       const key = currentLogKey(view);
       if (view.session.values.setting.state !== "on") throw fail("invalid_state", "the delegation is off");
       const seen = view.seen;
-      return logOperation(view, async function () { return (await changeSetting(key, given.days, seen, actionTurn)).changed; });
+      return logOperation(view, async function () { return (await changeSetting(key, days, seen, actionTurn)).changed; });
     } },
   };
   let session = null;

@@ -1,7 +1,7 @@
 // Pickle secure program. Source: https://github.com/pickle-com/credential-enclave (secure-program/).
 (function () {
   "use strict";
-  const VERSION = 102;
+  const VERSION = 103;
   // ---- bytes.js ----
   // Bytes and their written forms. The bridge speaks base64url without padding; this module parses
   // and writes formats only (base64, UTF-8, hexadecimal, JSON).
@@ -1847,6 +1847,20 @@
     return state.settling;
   }
 
+  /** For a device that never kept a setting of a key and read setting records of it: what this
+   *  device knows of the setting before the rebuild may still have to be moved (compatReconcile).
+   *  One such work, or one work of keepNoRecord, runs at a time for a key. Resolves to "none",
+   *  "followed" or "pending". */
+  function settleEarlier(key, records, setting, timeMs) {
+    const state = commandState(key.keyId);
+    const outcomeOf = function () { return keptDelegation(key.keyId) === null ? "pending" : "followed"; };
+    if (state.settling !== null) return state.settling.then(outcomeOf);
+    let outcome = "pending";
+    const work = (async function () { outcome = await compatReconcile(key, records, setting, timeMs); })();
+    state.settling = work.then(noop, noop).then(function () { state.settling = null; });
+    return state.settling.then(function () { return outcome; });
+  }
+
   // ---- The commands ----
 
   /** A random first_gen: an integer of at least 1 and below 2^52. */
@@ -2024,7 +2038,9 @@
 
   /** The renewal of the delegation of the key the account uses, at an app that came to the screen.
    *  A device on which a turning off waits for its confirmation sends the off command once, every
-   *  time. A device that does not know that the delegation is on reads the setting from the list of
+   *  time. A device that knows that the delegation is not on revokes the delegations of the nodes
+   *  before the rebuild once more (compatKeepRevoked). A device that does not know that the
+   *  delegation is on reads the setting from the list of
    *  the setting records first, with a request that carries no user key, and ends unless that
    *  setting is on. Then the renew command goes to every verified node of the assignment. A renewal
    *  after which a node holds the delegation is not repeated within RENEW_INTERVAL_MS, and neither
@@ -2035,6 +2051,7 @@
     if (appState().foreground !== true) return;
     const state = commandState(key.keyId);
     const kept = keptDelegation(key.keyId);
+    if (kept !== null && !knowsOn(kept)) compatKeepRevoked(key);
     if (kept !== null && kept.off_pending) {
       await sendOff(key);
       return;
@@ -2288,7 +2305,8 @@
    *  and finds the setting of the delegation of the key. Returns {read, setting, names, time_ms,
    *  followed, moved, failure}: read is whether the setting was found (a list that was not read to
    *  its end finds none), names the records, followed whether the kept setting followed the setting,
-   *  moved whether the read found no record on a device that never kept a setting (keepNoRecord). A
+   *  moved whether the read was that of a device that never kept a setting and went through the
+   *  move of the setting before the rebuild (keepNoRecord, or settleEarlier with a command). A
    *  read that a command of the key overlapped is not followed: its list may be older than the
    *  record that command stored. */
   async function readSetting(key, turn) {
@@ -2330,6 +2348,17 @@
         await keepNoRecord(key, timeMs);
         const kept = keptDelegation(key.keyId);
         if (kept !== null && kept.setting !== null) setting = kept.setting;
+      } else if (keptDelegation(key.keyId) === null) {
+        // Another device moved what the user set before the rebuild. What this device knows of that
+        // setting is moved before the device follows the records (settleEarlier).
+        const outcome = await settleEarlier(key, records, setting, timeMs);
+        if (outcome === "none") {
+          follow(key.keyId, setting);
+        } else {
+          moved = true;
+          const kept = keptDelegation(key.keyId);
+          if (kept !== null && kept.setting !== null) setting = kept.setting;
+        }
       } else {
         follow(key.keyId, setting);
       }
@@ -3014,10 +3043,12 @@
     }
   }
 
-  /** The answer an app build without webAuthCapability takes back from its authentication window:
-   *  such a build takes an address of the host oauth only, and the backend is told so. */
+  /** Where the backend sends the authentication window back. An app build without
+   *  webAuthCapability takes an address of the host oauth only; an app build with it takes the
+   *  address the program reads the outcome from. The backend is told which, in every request that
+   *  ends in the authentication window. */
   function returnPlace(body) {
-    if (!has("webAuthCapability")) body["return"] = "oauth";
+    body["return"] = has("webAuthCapability") ? "secure" : "oauth";
     return body;
   }
 
@@ -3789,6 +3820,14 @@
     return { state: "off", days: kept === null ? FIRST_PERIOD_DAYS : kept.period_days };
   }
 
+  /** The delegation period an action of a screen gave, or null: an integer from 1 to 30, or the
+   *  decimal digits of one. The arguments a screen definition sends are templates and booleans, so a
+   *  period chosen on a screen arrives as a string. */
+  function givenPeriod(value) {
+    const days = typeof value === "string" && /^[1-9][0-9]?$/.test(value) ? Number(value) : value;
+    return isPeriod(days) ? days : null;
+  }
+
   /** The values of the access log screen for one key, from what the device keeps: nothing is read
    *  yet. */
   function keptLogValues(view) {
@@ -3953,11 +3992,12 @@
         return logOperation(view, async function () { return (await turnOff(key, actionTurn)).confirmed; });
       } },
       set_days: { confirm: true, run: async function (given, actionTurn) {
-        if (!isPeriod(given.days)) throw fail("invalid_input", "days");
+        const days = givenPeriod(given.days);
+        if (days === null) throw fail("invalid_input", "days");
         const key = currentLogKey(view);
         if (view.session.values.setting.state !== "on") throw fail("invalid_state", "the delegation is off");
         const seen = view.seen;
-        return logOperation(view, async function () { return (await changeSetting(key, given.days, seen, actionTurn)).changed; });
+        return logOperation(view, async function () { return (await changeSetting(key, days, seen, actionTurn)).changed; });
       } },
     };
     let session = null;
@@ -5104,6 +5144,60 @@
     return null;
   }
 
+  /** A device that never kept a setting of the key the account uses read setting records of it:
+   *  another device of the account moved what the user set before the rebuild. A turning off, or a
+   *  shorter period, that this device knows from its own ledger may not have reached the shared
+   *  ledger when that device moved, and the move then left the user key at the nodes for longer
+   *  than the user set. This device moves the setting that way, once: an off command when the
+   *  ledgers say off, and a set command that shows the setting read and sets the shorter period
+   *  when the user had set one. It never turns a delegation on and never sets a longer period.
+   *
+   *  It does so only while every setting record of the key is the on of one gen (no one changed
+   *  the setting since the move) and the time of the node (timeMs) is not after MIGRATE_UNTIL_MS:
+   *  an old ledger must not undo what the user set in the rebuilt structure.
+   *
+   *  Returns "none" when there is nothing to move (the caller follows the setting read), "followed"
+   *  when a command was answered and the answer was followed, and "pending" when the shared ledger
+   *  was not answered with 200 or 404, the app is not on the screen or no node confirmed the
+   *  command: the device keeps nothing then, sends no user key, and does this again at its next
+   *  read. */
+  async function compatReconcile(key, records, setting, timeMs) {
+    if (setting === null || setting.state !== "on" || timeMs > MIGRATE_UNTIL_MS) return "none";
+    for (const record of records) {
+      if (record.gen !== setting.gen || record.state !== "on") return "none";
+    }
+    const judged = judgedKey();
+    if (judged === null || judged.keyId !== key.keyId) return "none";
+    if (appState().foreground !== true) return "pending";
+    const answered = await settled(api("GET", "/api/secure/ledger"));
+    let merged = null;
+    if (answered.ok) merged = compatOpenLedger(key, judged.userId, answered.value.ledger);
+    else if (answered.error === null || typeof answered.error !== "object" || answered.error.status !== 404) return "pending";
+    for (const ledger of compatLocalLedgers()) merged = merged === null ? ledger : compatMergeLedger(merged, ledger);
+    if (merged === null) return "none";
+    const off = merged.revoked_ms > merged.resumed_ms;
+    const shorter = merged.ttl_set_ms > 0 && merged.ttl_days < setting.days;
+    if (!off && !shorter) return "none";
+    const firstGen = randomGen();
+    const guard = function () {
+      return keptDelegation(key.keyId) === null && appState().foreground === true ? null : "invalid_state";
+    };
+    if (off) {
+      compatRevokeEarlier(key).then(noop, noop);
+      await sendCommands(key, function (base) { return offCommand(key, base, firstGen); }, null, guard);
+      const kept = keptDelegation(key.keyId);
+      if (kept !== null && !knowsOn(kept) && kept.period_days !== merged.ttl_days) {
+        writeStored("delegation." + key.keyId, { setting: kept.setting, off_pending: kept.off_pending, period_days: merged.ttl_days });
+        publishState();
+      }
+    } else {
+      await sendCommands(key, function (base) {
+        return setCommand(key, base, setting, merged.ttl_days, firstGen);
+      }, null, guard);
+    }
+    return keptDelegation(key.keyId) === null ? "pending" : "followed";
+  }
+
   /** The node and the sealing public key of a node of the structure before the rebuild, read from
    *  its attestation response without verifying it. null when they cannot be read. */
   function compatEarlierBinding(response) {
@@ -5138,6 +5232,18 @@
     if (compatRevokeAt !== null && now >= compatRevokeAt && now - compatRevokeAt < COMPAT_REVOKE_AGAIN_MS) return;
     const key = deviceKey(keyId);
     if (key !== null) compatRevokeEarlier(key).then(noop, noop);
+  }
+
+  /** At an app that came to the screen, on a device that knows that the delegation of the key the
+   *  account uses is not on (off, an off that waits for its confirmation, or no record of a
+   *  setting): the delegations the nodes before the rebuild hold for the account are revoked once
+   *  more. The revoke command of an earlier turning off may not have reached one of those nodes,
+   *  and another device that still runs a program before the rebuild hands them a delegation again
+   *  at each of its events. */
+  function compatKeepRevoked(key) {
+    const now = native.nowMs();
+    if (compatRevokeAt !== null && now >= compatRevokeAt && now - compatRevokeAt < COMPAT_REVOKE_AGAIN_MS) return;
+    compatRevokeEarlier(key).then(noop, noop);
   }
 
   /** Sends the revoke command of the structure before the rebuild to every node of its pool, for the

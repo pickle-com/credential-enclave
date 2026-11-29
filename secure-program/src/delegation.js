@@ -95,6 +95,20 @@ function keepNoRecord(key, timeMs) {
   return state.settling;
 }
 
+/** For a device that never kept a setting of a key and read setting records of it: what this
+ *  device knows of the setting before the rebuild may still have to be moved (compatReconcile).
+ *  One such work, or one work of keepNoRecord, runs at a time for a key. Resolves to "none",
+ *  "followed" or "pending". */
+function settleEarlier(key, records, setting, timeMs) {
+  const state = commandState(key.keyId);
+  const outcomeOf = function () { return keptDelegation(key.keyId) === null ? "pending" : "followed"; };
+  if (state.settling !== null) return state.settling.then(outcomeOf);
+  let outcome = "pending";
+  const work = (async function () { outcome = await compatReconcile(key, records, setting, timeMs); })();
+  state.settling = work.then(noop, noop).then(function () { state.settling = null; });
+  return state.settling.then(function () { return outcome; });
+}
+
 // ---- The commands ----
 
 /** A random first_gen: an integer of at least 1 and below 2^52. */
@@ -272,7 +286,9 @@ function delegationPlaced(sent) {
 
 /** The renewal of the delegation of the key the account uses, at an app that came to the screen.
  *  A device on which a turning off waits for its confirmation sends the off command once, every
- *  time. A device that does not know that the delegation is on reads the setting from the list of
+ *  time. A device that knows that the delegation is not on revokes the delegations of the nodes
+ *  before the rebuild once more (compatKeepRevoked). A device that does not know that the
+ *  delegation is on reads the setting from the list of
  *  the setting records first, with a request that carries no user key, and ends unless that
  *  setting is on. Then the renew command goes to every verified node of the assignment. A renewal
  *  after which a node holds the delegation is not repeated within RENEW_INTERVAL_MS, and neither
@@ -283,6 +299,7 @@ async function renew(key) {
   if (appState().foreground !== true) return;
   const state = commandState(key.keyId);
   const kept = keptDelegation(key.keyId);
+  if (kept !== null && !knowsOn(kept)) compatKeepRevoked(key);
   if (kept !== null && kept.off_pending) {
     await sendOff(key);
     return;

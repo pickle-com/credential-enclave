@@ -30,7 +30,7 @@ test("connect opens the signed address and reads the result from the address the
   device.webAuth = returning(world, "status=connected&provider=slack&connection_id=c-9");
   assert.deepEqual(await device.run("connect", { target: "slack", new_account: true }), { connection_id: "c-9", provider: "slack" });
   const begun = world.sent("/api/secure/v4/connections/begin")[0].body;
-  assert.deepEqual(begun, { target: "slack", new_account: true });
+  assert.deepEqual(begun, { target: "slack", new_account: true, return: "secure" });
   assert.equal(device.webAuths[0].ephemeral, true);
   assert.equal(await failureOf(device.run("connect", { target: "  " })), "invalid_input");
 });
@@ -136,7 +136,8 @@ test("the write switch and the setting up of the mail", async () => {
   assert.deepEqual(world.sent("/api/integrations/github/installation-url").length, 0);
   device.webAuth = () => null;
   assert.deepEqual(await device.run("manage_repositories", { provider: "github" }), {});
-  assert.deepEqual(world.sent("/api/integrations/github/installation-url")[0].body, {});
+  // An app build with webAuthCapability reads the outcome from the address of the host secure.
+  assert.deepEqual(world.sent("/api/integrations/github/installation-url")[0].body, { return: "secure" });
 });
 
 test("the time the user spends in the authentication window is not counted in the time of a procedure", async () => {

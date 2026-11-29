@@ -246,6 +246,112 @@ test("nothing is moved and nothing is kept while the app is not on the screen", 
   assert.equal(keptSetting(device, keys), null);
 });
 
+/** Another device of the account of earlierUser, which holds the same master key and its own
+ *  ledger of before the rebuild. */
+function otherDevice(world, keys, ledger) {
+  const device = new EarlierDevice(world, { userId: "user-1" });
+  device.keychain.set("com.pickle.client.secure.master-key\nuser-1", { value: Buffer.from(keys.masterKey).toString("base64url"), synchronizable: true });
+  device.keepLedger(ledger);
+  device.load(SOURCE);
+  return device;
+}
+
+test("a turning off that had not reached the shared ledger is moved by the device that knows it, after another device moved on", async () => {
+  const world = new World();
+  world.earlier.nodes.push(new EarlierNode("nitro"));
+  const moved = earlierUser(world, { ledger: earlierLedger({ ttl_days: 7, ttl_set_ms: 5 }) });
+  await moved.device.event("session_ready");
+  assert.equal(world.received("set").length, 3);
+  // The user turned the delegation off on this device before the rebuild, and that never reached
+  // the shared ledger. The device sends the off command, and no command that carries the user key.
+  const knowing = otherDevice(world, moved.keys, earlierLedger({ ttl_days: 7, ttl_set_ms: 5, revoked_ms: 900 }));
+  await knowing.event("session_ready");
+  await world.clock.flush();
+  assert.equal(world.received("off").length, 3);
+  assert.equal(world.received("renew").length, 0);
+  assert.equal(world.received("set").length, 3);
+  assert.equal(keptSetting(knowing, moved.keys).setting.state, "off");
+  assert.equal(knowing.state.grant.state, "off");
+  // The device that moved still knows on: its renewal at the next opening is answered with the
+  // setting of off, which it follows.
+  await world.clock.advance(11 * 60000);
+  await moved.device.event("foreground");
+  assert.equal(keptSetting(moved.device, moved.keys).setting.state, "off");
+  assert.equal(moved.device.state.grant.state, "off");
+});
+
+test("a shorter period that had not reached the shared ledger is set by the device that knows it, and a longer one is not", async () => {
+  const world = new World();
+  const moved = earlierUser(world, { ledger: earlierLedger({ ttl_days: 30 }) });
+  await moved.device.event("session_ready");
+  const gen = keptSetting(moved.device, moved.keys).setting.gen;
+  const knowing = otherDevice(world, moved.keys, earlierLedger({ ttl_days: 7, ttl_set_ms: 50 }));
+  await knowing.event("session_ready");
+  const sets = world.received("set").slice(3);
+  assert.equal(sets.length, 3);
+  for (const entry of sets) {
+    assert.deepEqual(entry.command.seen, { gen: gen, state: "on", days: 30 });
+    assert.equal(entry.command.days, 7);
+  }
+  assert.deepEqual(keptSetting(knowing, moved.keys).setting, { gen: gen + 1, state: "on", days: 7 });
+  // The setting was changed since the move, so a third device follows the records whatever its
+  // ledger says: an old ledger does not undo a setting of the rebuilt structure.
+  const late = otherDevice(world, moved.keys, earlierLedger({ ttl_days: 3, ttl_set_ms: 70, revoked_ms: 900 }));
+  await late.event("session_ready");
+  await world.clock.flush();
+  assert.equal(world.received("set").length, 6);
+  assert.equal(world.received("off").length, 0);
+  assert.deepEqual(keptSetting(late, moved.keys).setting, { gen: gen + 1, state: "on", days: 7 });
+});
+
+test("a device that knows of a turning off keeps nothing and sends no user key while the shared ledger is not answered", async () => {
+  const world = new World();
+  const moved = earlierUser(world, { ledger: earlierLedger({}) });
+  await moved.device.event("session_ready");
+  const knowing = otherDevice(world, moved.keys, earlierLedger({ revoked_ms: 900 }));
+  world.earlier.status = 503;
+  await knowing.event("session_ready");
+  assert.equal(keptSetting(knowing, moved.keys), null);
+  assert.equal(world.received("off").length + world.received("renew").length, 0);
+  assert.equal(await failureOf(knowing.run("connect", { target: "gmail" })), "unavailable");
+  // A later turning on that reached the shared ledger leads: the device follows the records.
+  world.earlier.status = 200;
+  world.earlier.ledgers.set("user-1", sealLedger(moved.keys, "user-1", earlierLedger({ revoked_ms: 900, resumed_ms: 950 })));
+  await world.clock.advance(11 * 60000);
+  await knowing.event("foreground");
+  assert.equal(world.received("off").length, 0);
+  assert.equal(keptSetting(knowing, moved.keys).setting.state, "on");
+  assert.equal(world.received("renew").length, 3);
+});
+
+test("a device that knows that the delegation is off revokes the delegations of the earlier pool at each opening", async () => {
+  const world = new World();
+  world.earlier.nodes.push(new EarlierNode("nitro"));
+  const { device } = earlierUser(world, { ledger: earlierLedger({}) });
+  await device.event("session_ready");
+  await device.run("set_delegation", { enabled: false });
+  await world.clock.flush();
+  const revoked = world.earlier.revokes.length;
+  // Another device that still runs a program before the rebuild may hand the earlier pool a
+  // delegation again, so the revoke command goes out at every opening while the setting is off.
+  await world.clock.advance(11 * 60000);
+  await device.event("foreground");
+  await world.clock.flush();
+  assert.equal(world.earlier.revokes.length, revoked + 1);
+  await world.clock.advance(11 * 60000);
+  await device.event("foreground");
+  await world.clock.flush();
+  assert.equal(world.earlier.revokes.length, revoked + 2);
+  // A delegation that is on revokes nothing.
+  await device.run("set_delegation", { enabled: true });
+  await world.clock.flush();
+  const on = world.earlier.revokes.length;
+  await world.clock.advance(11 * 60000);
+  await device.event("foreground");
+  await world.clock.flush();
+  assert.equal(world.earlier.revokes.length, on);
+});
+
 test("an app build with protected screens moves the setting from the shared ledger alone", async () => {
   const world = new World();
   const device = new Device(world, { userId: "user-1" });
@@ -282,7 +388,7 @@ test("turning the delegation off revokes the delegations of the earlier pool", a
   assert.equal(world.earlier.revokes.length, 4);
 });
 
-test("a device that learns from a node that the delegation is off revokes the delegations of the earlier pool once", async () => {
+test("a device that learns from a node that the delegation is off revokes the delegations of the earlier pool", async () => {
   const world = new World();
   world.earlier.nodes.push(new EarlierNode("nitro"));
   const first = earlierUser(world, { ledger: earlierLedger({}) });
@@ -298,10 +404,13 @@ test("a device that learns from a node that the delegation is off revokes the de
   await world.clock.flush();
   assert.equal(keptSetting(first.device, first.keys).setting.state, "off");
   assert.equal(world.earlier.revokes.length, 2);
-  // What the device already knows as off revokes nothing more.
+  // While the device knows that the delegation is off, each opening revokes once more
+  // (compatKeepRevoked). A read of the access log revokes nothing.
   await world.clock.advance(11 * 60000);
   await first.device.event("foreground");
+  await world.clock.flush();
+  assert.equal(world.earlier.revokes.length, 3);
   await first.device.run("read_log", { limit: 50 });
   await world.clock.flush();
-  assert.equal(world.earlier.revokes.length, 2);
+  assert.equal(world.earlier.revokes.length, 3);
 });
