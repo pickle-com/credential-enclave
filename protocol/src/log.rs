@@ -1,1832 +1,1178 @@
-//! The credential log (protocol.md section 7): signed entries that only the account can read,
-//! and the objects of the log store that hold them.
+//! The credential log: the name and the content of a record, the setting of a delegation as
+//! the records of a key state it, and the list of names a node signs for a device.
 //!
-//! The log has three formats. Format 3 ([`EntryBody`] with `v` 3, [`append_v3`],
-//! [`object_key_v3`]) is the format of the releases from v2.4.0 on: one entry holds the events
-//! of one or more acts of one account, the key of its object carries the time of the entry,
-//! the node that created it and the hash of its body, and the keys of one account sort from the
-//! latest entry to the earliest. A node of that format also writes its own attestation document
-//! to the store ([`NodeDocument`]). Format 2 ([`EntryBody`] with `v` 2, [`append_batch`],
-//! [`object_key_v2`]) is the format of the releases from v2.0.0 to v2.3.0: the entries of one
-//! (node, account) pair form a chain, the key of an object carries the hash of the body and the
-//! hash of the chain, and the node signed the end of the chain ([`signed_head`]). Format 1
-//! ([`EntryBodyV1`], [`append`], [`object_key`]) is the format of the releases before v2.0.0:
-//! one entry holds one event and the key carries the chain hash of the body. A node writes
-//! format 3 and a reader reads all three; the shape of a key tells the format
-//! ([`parse_object_key_v3`], [`parse_object_key`]).
+//! A record is one object of the log store. A record of the family `s` states the setting of
+//! the delegation of a key, and a record of the family `e` states what a node did: one call
+//! and the events of that call.
+//!
+//! ```text
+//! P              = the first 32 characters of hex(SHA-256(UTF-8("pickle.secure.v4.log-prefix\n" + key_id)))
+//!
+//! setting record = P + "/s/" + rtime + "." + gen + "." + state + "." + days + "." + body_hash + "." + tag
+//! event record   = P + "/e/" + rtime + "." + kinds + "." + body_hash + "." + tag
+//!
+//! rtime     = 9999999999999 - time_ms, in 13 decimal digits with leading zeros
+//! gen       = the generation in decimal, without a leading zero, from 1 to 2^53 - 1
+//! state     = "on" or "off"
+//! days      = the delegation period in decimal (1 to 30, no leading zero) when state is "on", and "0" when it is "off"
+//! kinds     = (kind + "-" + count) joined by "~", in the byte order of the kinds, each kind once
+//! kind      = the name of the kind of an event: 1 to 32 characters of a-z, 0-9 and "_"
+//! count     = how many events of that kind the record states, in decimal (1 to 128, no leading zero)
+//! body_hash = b64u(SHA-256(the bytes of the content of the record))                     (43 characters)
+//! front     = the name without its last "." and the tag
+//! tag       = b64u(HMAC-SHA256(NK, UTF-8("pickle.secure.v4.log-name\n" + front)))       (43 characters)
+//! ```
+//!
+//! `NK` is the log name key of the key, which is computed from the user key. The user key is
+//! held by the devices of the user and by verified nodes only, so an object whose name has the
+//! right tag was written by a verified node. A node and a device take no object for a record
+//! whose name does not have this form or whose tag does not match, and they do not treat such
+//! an object as a problem either.
+//!
+//! `rtime` stands at the front of a name, so the names of one family of one key, in byte
+//! order, begin with the record that was made last. The log store lists names in byte order.
+//!
+//! A record has no signature of the node that wrote it, no number of that node and no value
+//! that points at an earlier record. So a device reads a record after the node that wrote it
+//! is gone.
 
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use x25519_dalek::StaticSecret;
 
-use crate::encoding::{b64u, b64u_decode_array, to_json, Signed};
-use crate::envelope::hpke_seal;
-use crate::keys::NodeKeys;
+use crate::encoding::{
+    b64u, b64u_decode, b64u_decode_array, hex, to_json, verify_detached, Signed,
+};
+use crate::keys::{key_id, AccountKeys, NodeKeys};
+use crate::seal::{hpke_open, hpke_seal};
 use crate::secret::Secret;
-use crate::{limits, purpose};
+use crate::{limits, purpose, ProtocolError, VERSION};
 
-/// The end of a (node, account) chain: the `seq` and `entry_hash` of its last entry. A chain
-/// without entries has `seq` 0 and 32 zero bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Head {
-    pub seq: u64,
-    pub hash: [u8; 32],
-}
-
-impl Head {
-    /// The head of a chain without entries.
-    pub const EMPTY: Head = Head {
-        seq: 0,
-        hash: [0u8; 32],
-    };
-}
-
-/// The body of a log entry of format 2 and of format 3 (7.1): `v` is 2 or 3. `kind` is the
-/// letter of the kind of the entry (`c` or `u`) and `count` the number of events in the
-/// plaintext. `prev` is the `entry_hash` of the entry before in format 2 and the `body_hash` of
-/// the entry before in format 3.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EntryBody {
-    pub v: u8,
-    pub node: String,
-    pub user_id: String,
-    pub key_id: String,
-    pub seq: u64,
-    pub prev: String,
-    pub time_ms: u64,
-    pub kind: String,
-    pub count: u32,
-    pub enc: String,
-    pub ct: String,
-}
-
-/// The body of a log entry of format 1 (7.1, "Format 1"): what the releases before v2.0.0
-/// wrote. A reader opens it with [`crate::app::open_entry`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EntryBodyV1 {
-    pub v: u8,
-    pub node: String,
-    pub user_id: String,
-    pub key_id: String,
-    pub seq: u64,
-    pub prev: String,
-    pub time_ms: u64,
-    pub enc: String,
-    pub ct: String,
-}
-
-/// The body of a head (7.3).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeadBody {
-    pub v: u8,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub node: String,
-    pub user_id: String,
-    pub seq: u64,
-    pub hash: String,
-    pub nonce: String,
-    pub time_ms: u64,
-    #[serde(rename = "final")]
-    pub is_final: bool,
-}
-
-/// The two kinds of entry of format 2 and of format 3 (7.1). A control entry holds one control
-/// event (the life of a grant or of a connection) and is never merged with another event. A use
-/// entry holds the use events that arrived while the write before it ran.
+/// The family of a record: `s` for the records of the setting, `e` for the records of events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum EntryKind {
-    Control,
-    Use,
+pub enum Family {
+    Settings,
+    Events,
 }
 
-/// The event types of a control entry (7.1).
-pub const CONTROL_EVENTS: [&str; 6] = [
-    "grant_accepted",
-    "grant_revoked",
-    "connection_created",
-    "connection_removed",
-    "grant_transferred_out",
-    "grant_transferred_in",
-];
-
-/// The event types of a use entry (7.1).
-pub const USE_EVENTS: [&str; 5] = [
-    "provider_request",
-    "credential_refreshed",
-    "mail_request",
-    "secret_released",
-    "totp_issued",
-];
-
-impl EntryKind {
-    /// The letter of the kind in a key of format 2: `c` or `u`.
-    pub fn letter(self) -> char {
+impl Family {
+    /// The letter of the family in a name and in a list: `s` or `e`.
+    pub const fn as_str(self) -> &'static str {
         match self {
-            EntryKind::Control => 'c',
-            EntryKind::Use => 'u',
+            Family::Settings => "s",
+            Family::Events => "e",
         }
     }
 
-    /// The kind of a letter of a key, `None` for another character.
-    pub fn parse(letter: char) -> Option<EntryKind> {
-        match letter {
-            'c' => Some(EntryKind::Control),
-            'u' => Some(EntryKind::Use),
+    /// Reads the letter of a family. Any other string is `None`.
+    pub fn parse(text: &str) -> Option<Family> {
+        match text {
+            "s" => Some(Family::Settings),
+            "e" => Some(Family::Events),
             _ => None,
         }
     }
+}
 
-    /// The kind of the entry that holds an event of type `t` (7.1). `None` for a type that is
-    /// not an event of the log.
-    pub fn of_event(t: &str) -> Option<EntryKind> {
-        if CONTROL_EVENTS.contains(&t) {
-            Some(EntryKind::Control)
-        } else if USE_EVENTS.contains(&t) {
-            Some(EntryKind::Use)
-        } else {
-            None
+/// The setting of the delegation of a key: its generation, whether the delegation is on, and
+/// the delegation period in days. The period of a setting that is off is 0.
+///
+/// Two settings are the same when their three values are the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Setting {
+    pub gen: u64,
+    pub on: bool,
+    pub days: u8,
+}
+
+impl Setting {
+    /// The setting `on` of generation `gen` with a period of `days` days.
+    pub const fn on(gen: u64, days: u8) -> Setting {
+        Setting {
+            gen,
+            on: true,
+            days,
+        }
+    }
+
+    /// The setting `off` of generation `gen`.
+    pub const fn off(gen: u64) -> Setting {
+        Setting {
+            gen,
+            on: false,
+            days: 0,
+        }
+    }
+
+    /// The word of the state: `on` or `off`.
+    pub const fn state(&self) -> &'static str {
+        match self.on {
+            true => "on",
+            false => "off",
+        }
+    }
+
+    /// True for a setting a record can state: the generation is from 1 to 2^53 - 1, and the
+    /// period is from 1 to 30 days when the setting is on and 0 when it is off.
+    pub fn is_valid(&self) -> bool {
+        (1..=limits::INTEGER_MAX).contains(&self.gen)
+            && match self.on {
+                true => (1..=limits::PERIOD_DAYS_MAX).contains(&u64::from(self.days)),
+                false => self.days == 0,
+            }
+    }
+
+    /// The setting as a command and a reply carry it: `{"gen":n,"state":"on"|"off","days":n}`.
+    pub fn to_value(&self) -> Value {
+        serde_json::json!({"gen": self.gen, "state": self.state(), "days": self.days})
+    }
+
+    /// Reads a setting from `{"gen":n,"state":"on"|"off","days":n}`. `None` for every other
+    /// value and for a setting that is not valid ([`Setting::is_valid`]).
+    pub fn from_value(value: &Value) -> Option<Setting> {
+        let setting = Setting {
+            gen: value.get("gen")?.as_u64()?,
+            on: match value.get("state")?.as_str()? {
+                "on" => true,
+                "off" => false,
+                _ => return None,
+            },
+            days: u8::try_from(value.get("days")?.as_u64()?).ok()?,
+        };
+        setting.is_valid().then_some(setting)
+    }
+
+    /// True when `self` comes before `other` among the settings of a key: its generation is
+    /// higher. Of two settings of one generation the one that leaves the user key at a node
+    /// for less comes first: off before on, and of two that are on the one with the shorter
+    /// period.
+    fn comes_before(&self, other: &Setting) -> bool {
+        if self.gen != other.gen {
+            return self.gen > other.gen;
+        }
+        match (self.on, other.on) {
+            (false, true) => true,
+            (true, false) => false,
+            (false, false) => false,
+            (true, true) => self.days < other.days,
         }
     }
 }
 
-/// What the key of an entry of format 2 carries (7.6): the fields a reader verifies the chain
-/// with before it reads any object.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EntryParts {
-    pub seq: u64,
+/// What the name of a record of the family `s` states: a setting, and the node time at which
+/// the record was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SettingRecord {
+    pub setting: Setting,
     pub time_ms: u64,
-    pub kind: EntryKind,
-    pub count: u32,
-    pub key_id: String,
-    pub body_hash: [u8; 32],
-    pub entry_hash: [u8; 32],
 }
 
-/// A key under the prefix of a (node, account) chain, read back by its shape.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ParsedKey {
-    /// `{seq}-{hash}`: the format of the releases before v2.0.0.
-    V1 { seq: u64, hash: [u8; 32] },
-    /// `{seq}-{time_ms}-{kind}-{count}-{key_id}-{body_hash}-{entry_hash}`.
-    V2(EntryParts),
+/// The setting of the delegation of a key at a time, as its records state it: the result of
+/// [`current_setting`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Current {
+    pub setting: Setting,
+    /// The latest `time_ms` of the records that state the setting that comes first.
+    pub last_ms: u64,
 }
 
-/// The HPKE AAD of an entry: `UTF-8(node + "\n" + user_id + "\n" + key_id + "\n" + decimal seq)`.
-pub fn entry_aad(node: &str, user_id: &str, key_id: &str, seq: u64) -> Vec<u8> {
-    format!("{node}\n{user_id}\n{key_id}\n{seq}").into_bytes()
-}
-
-/// Format 1: `entry_hash` = `SHA-256("pickle.secure.v1.log-chain\n" || body)`.
-pub fn entry_hash(body: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(purpose::LOG_CHAIN.as_bytes());
-    hasher.update(body);
-    hasher.finalize().into()
-}
-
-/// Format 2: `body_hash` = `SHA-256(body)`.
-pub fn body_hash(body: &[u8]) -> [u8; 32] {
-    Sha256::digest(body).into()
-}
-
-/// Format 2: `entry_hash` = `SHA-256("pickle.secure.v2.log-chain\n" || prev || body_hash ||
-/// UTF-8(fields))`. `prev` is the `entry_hash` of the entry before (32 zero bytes for the first
-/// entry) and `fields` the first five parts of the key of the entry ([`key_fields`]). Every input
-/// is a part of the key of the entry or of the key before it, so a reader computes the chain from
-/// a listing, and a key whose `entry_hash` satisfies the equation carries the `seq`, `time_ms`,
-/// `kind`, `count` and `key_id` the node wrote: no key of other parts has the same hash.
-pub fn entry_hash_v2(prev: &[u8; 32], body_hash: &[u8; 32], fields: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(purpose::LOG_CHAIN_V2.as_bytes());
-    hasher.update(prev);
-    hasher.update(body_hash);
-    hasher.update(fields.as_bytes());
-    hasher.finalize().into()
-}
-
-/// The first five parts of the key of an entry of format 2, as the key writes them:
-/// `{seq}-{time_ms}-{kind}-{count}-{key_id}` with `seq` as 20 decimal digits, `time_ms` as 13,
-/// `kind` the letter of the kind, `count` as 3 digits and `key_id` as 16 hexadecimal characters
-/// (57 characters). They are an input of [`entry_hash_v2`].
-pub fn key_fields(seq: u64, time_ms: u64, kind: EntryKind, count: u32, key_id: &str) -> String {
-    format!(
-        "{seq:020}-{time_ms:013}-{}-{count:03}-{key_id}",
-        kind.letter()
-    )
-}
-
-impl EntryParts {
-    /// The first five parts of the key of this entry ([`key_fields`]).
-    pub fn fields(&self) -> String {
-        key_fields(self.seq, self.time_ms, self.kind, self.count, &self.key_id)
+impl Current {
+    /// True when a node that handles a renew command writes the setting again: the setting is
+    /// on and its latest record is older than 7 days. The records of a setting that is on are
+    /// kept young while the user opens the app, so the setting stays on.
+    pub fn is_due_for_renewal(&self, now_ms: u64) -> bool {
+        self.setting.on
+            && now_ms.saturating_sub(self.last_ms) > limits::SETTING_RENEW_DAYS * limits::DAY_MS
     }
 }
 
-/// The prefix of the keys of one (node, account) chain: `v1/accounts/{user_id}/{node}/`.
-pub fn chain_prefix(user_id: &str, node: &str) -> String {
-    format!("v1/accounts/{user_id}/{node}/")
+/// `P`: the front of the names of the records of a key. It is computed from the `key_id`
+/// alone: the id of the account is not part of a name.
+pub fn prefix(key_id: &str) -> String {
+    let mut hashed = Sha256::new();
+    hashed.update(purpose::LOG_PREFIX.as_bytes());
+    hashed.update(key_id.as_bytes());
+    let mut text = hex(&hashed.finalize());
+    text.truncate(32);
+    text
 }
 
-/// The key of the object of an entry of format 1 in the log store (7.6):
-/// `v1/accounts/{user_id}/{node}/{seq}-{hash}`, with `seq` as 20 decimal digits and `hash` as
-/// `b64u(entry_hash)`. The hash is that of the bytes of the entry body, so the key names one
-/// entry: a reader takes an object of this key for the entry when its body has this hash and
-/// verifies under the signing key of `node`.
-pub fn object_key(user_id: &str, node: &str, seq: u64, entry_hash: &[u8; 32]) -> String {
-    format!(
-        "{}{seq:020}-{}",
-        chain_prefix(user_id, node),
-        b64u(entry_hash)
-    )
+/// The front of the names of one family of a key: `P + "/" + family + "/"`. A node lists the
+/// objects of the log store that begin with it.
+pub fn family_prefix(key_id: &str, family: Family) -> String {
+    format!("{}/{}/", prefix(key_id), family.as_str())
 }
 
-/// The key of the object of an entry of format 2 in the log store (7.6):
-/// `v1/accounts/{user_id}/{node}/{seq}-{time_ms}-{kind}-{count}-{key_id}-{body_hash}-{entry_hash}`:
-/// the five parts of [`key_fields`] and the two hashes as b64u. Every part has a fixed width, so
-/// the key is read by position ([`parse_object_key`]).
-pub fn object_key_v2(user_id: &str, node: &str, parts: &EntryParts) -> String {
-    format!(
-        "{}{}-{}-{}",
-        chain_prefix(user_id, node),
-        parts.fields(),
-        b64u(&parts.body_hash),
-        b64u(&parts.entry_hash)
-    )
+/// `rtime` of a time: `9999999999999 - time_ms` in 13 decimal digits. `None` for a time above
+/// 9999999999999.
+pub fn rtime(time_ms: u64) -> Option<String> {
+    limits::RTIME_MAX
+        .checked_sub(time_ms)
+        .map(|reversed| format!("{reversed:013}"))
 }
 
-/// Width of the fields of a key: `seq`, `time_ms`, `count`, `key_id`, a b64u hash.
-const SEQ_DIGITS: usize = 20;
-const TIME_DIGITS: usize = 13;
-const COUNT_DIGITS: usize = 3;
-const KEY_ID_CHARS: usize = 16;
-const HASH_CHARS: usize = 43;
-/// Length of the part of a key of format 1 after the prefix.
-const V1_LENGTH: usize = SEQ_DIGITS + 1 + HASH_CHARS;
-/// Length of the part of a key of format 2 after the prefix.
-const V2_LENGTH: usize = SEQ_DIGITS
-    + 1
-    + TIME_DIGITS
-    + 1
-    + 1
-    + 1
-    + COUNT_DIGITS
-    + 1
-    + KEY_ID_CHARS
-    + 1
-    + HASH_CHARS
-    + 1
-    + HASH_CHARS;
-
-fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
+/// `body_hash` of the content of a record: `b64u(SHA-256(content))`.
+pub fn body_hash(body: &[u8]) -> String {
+    b64u(&Sha256::digest(body))
 }
 
-/// Reads a key of the log store under `prefix` (the chain prefix of [`chain_prefix`]). A key
-/// of format 2 has seven parts of fixed width, a key of format 1 two. Any other shape, a
-/// `seq` of 0, a `count` outside 1 to [`limits::ENTRY_EVENTS`], a `key_id` that is not 16
-/// lower-case hexadecimal characters and a hash that is not the b64u of 32 bytes are `None`:
-/// such a key is not an entry of the chain and a reader leaves it out.
-pub fn parse_object_key(key: &str, prefix: &str) -> Option<ParsedKey> {
-    let rest = key.strip_prefix(prefix)?;
-    if !rest.is_ascii() {
-        return None;
-    }
-    match rest.len() {
-        V1_LENGTH => {
-            let (seq, hash) = (rest.get(..SEQ_DIGITS)?, rest.get(SEQ_DIGITS + 1..)?);
-            if rest.get(SEQ_DIGITS..SEQ_DIGITS + 1)? != "-" {
-                return None;
-            }
-            let seq: u64 = digits(seq)?;
-            if seq == 0 {
-                return None;
-            }
-            let hash = b64u_decode_array::<32>(hash).ok()?;
-            Some(ParsedKey::V1 { seq, hash })
-        }
-        V2_LENGTH => {
-            let mut fields = Vec::with_capacity(7);
-            let mut at = 0;
-            for width in [
-                SEQ_DIGITS,
-                TIME_DIGITS,
-                1,
-                COUNT_DIGITS,
-                KEY_ID_CHARS,
-                HASH_CHARS,
-                HASH_CHARS,
-            ] {
-                fields.push(rest.get(at..at + width)?);
-                at += width;
-                if at < rest.len() {
-                    if rest.get(at..at + 1)? != "-" {
-                        return None;
-                    }
-                    at += 1;
-                }
-            }
-            let [seq, time_ms, kind, count, key_id, body_hash, entry_hash] = fields.as_slice()
-            else {
-                return None;
-            };
-            let seq: u64 = digits(seq)?;
-            let time_ms: u64 = digits(time_ms)?;
-            let kind = EntryKind::parse(kind.chars().next()?)?;
-            let count: u32 = digits(count)?;
-            if seq == 0
-                || count == 0
-                || count as usize > limits::ENTRY_EVENTS
-                || !key_id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            {
-                return None;
-            }
-            Some(ParsedKey::V2(EntryParts {
-                seq,
-                time_ms,
-                kind,
-                count,
-                key_id: (*key_id).to_string(),
-                body_hash: b64u_decode_array::<32>(body_hash).ok()?,
-                entry_hash: b64u_decode_array::<32>(entry_hash).ok()?,
-            }))
-        }
-        _ => None,
-    }
+/// The HMAC of a name without its tag.
+fn name_mac(name_key: &Secret<[u8; 32]>, front: &str) -> Option<Hmac<Sha256>> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(name_key.expose_secret()).ok()?;
+    mac.update(purpose::LOG_NAME_TAG.as_bytes());
+    mac.update(front.as_bytes());
+    Some(mac)
 }
 
-/// Format 1: creates the entry that follows `head` and returns it with the new end of the
-/// chain. The releases before v2.0.0 wrote entries this way; the vector `log_v1` and the tests
-/// of a reader of format 1 use it.
-///
-/// The event is sealed to `log_pk` (the log public key of the grant in force) with single-shot
-/// HPKE: info `pickle.secure.v1.log-entry`, AAD [`entry_aad`]. `hpke_seed` is the input keying
-/// material of the ephemeral key pair (`DeriveKeyPair(hpke_seed)`, RFC 9180 section 7.1.3): a
-/// node passes 32 fresh random bytes and the vector generator passes fixed bytes. `event` is a
-/// JSON object whose key order is the order of protocol.md 7.2. An event holds no secret: it is
-/// built from the public parts of a call (identifiers, addresses, a body hash, the caller's
-/// context).
-///
-/// # Panics
-///
-/// Panics when HPKE cannot seal to `log_pk` (a small-order X25519 point).
-/// [`crate::envelope::open_command`] rejects a grant with such a key, so a `log_pk` taken from
-/// an accepted grant never panics here.
-#[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::expect_used,
-    reason = "no call of a node reaches this function: a node writes format 3 (`append_v3`). \
-              The generator of the test vectors and the tests of a reader call it, with a log \
-              public key they made"
-)]
-pub fn append(
-    keys: &NodeKeys,
-    head: &Head,
-    user_id: &str,
-    key_id: &str,
-    log_pk: &[u8; 32],
-    time_ms: u64,
-    event: &serde_json::Value,
-    hpke_seed: &Secret<[u8; 32]>,
-) -> (Signed, Head) {
-    let node = keys.node();
-    let seq = head.seq + 1;
-    let plaintext = Zeroizing::new(to_json(event));
-    let (enc, ct) = hpke_seal(
-        log_pk,
-        purpose::LOG_ENTRY_SEAL.as_bytes(),
-        &entry_aad(&node, user_id, key_id, seq),
-        &plaintext,
-        hpke_seed.expose_secret(),
-    )
-    .expect("the log public key of an accepted grant can be sealed to");
-    let body = to_json(&EntryBodyV1 {
-        v: 1,
-        node,
-        user_id: user_id.to_string(),
-        key_id: key_id.to_string(),
-        seq,
-        prev: b64u(&head.hash),
-        time_ms,
-        enc: b64u(&enc),
-        ct: b64u(&ct),
-    });
-    let next = Head {
-        seq,
-        hash: entry_hash(&body),
+/// `tag` of a name: `b64u(HMAC-SHA256(NK, UTF-8("pickle.secure.v4.log-name\n" + front)))`,
+/// where `front` is the whole name without its last `.` and the tag.
+pub fn tag(name_key: &Secret<[u8; 32]>, front: &str) -> String {
+    name_mac(name_key, front)
+        .map(|mac| b64u(&mac.finalize().into_bytes()))
+        .unwrap_or_default()
+}
+
+/// True when `tag_text` is the tag of `front` under `name_key`.
+fn tag_matches(name_key: &Secret<[u8; 32]>, front: &str, tag_text: &str) -> bool {
+    let Ok(stated) = b64u_decode_array::<32>(tag_text) else {
+        return false;
     };
-    (keys.sign(purpose::LOG_ENTRY, &body), next)
+    name_mac(name_key, front).is_some_and(|mac| mac.verify_slice(&stated).is_ok())
 }
 
-/// Format 2: creates the entry that follows `head` from the events of an open batch (a use
-/// entry) or from one control event (a control entry), and returns it with the new end of the
-/// chain and the parts of its key.
-///
-/// The plaintext is the JSON array of `events` in the order given, sealed to `log_pk` with
-/// single-shot HPKE: info `pickle.secure.v2.log-entry`, AAD [`entry_aad`]. `time_ms` is the
-/// time the batch was closed. `hpke_seed` is as in [`append`]. The signature context is
-/// `pickle.secure.v2.log-entry\n`, and the end of the chain is
-/// [`entry_hash_v2`]`(head.hash, body_hash(body), key_fields(..))`.
-///
-/// # Panics
-///
-/// Panics when `events` is empty or longer than [`limits::ENTRY_EVENTS`], when the plaintext is
-/// longer than [`limits::ENTRY_PLAINTEXT_BYTES`], when a control entry is given more than one
-/// event, and when HPKE cannot seal to `log_pk`. A node checks the first three before it closes
-/// a batch, and a `log_pk` of an accepted grant can be sealed to.
-#[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::expect_used,
-    reason = "no call of a node reaches this function: a node writes format 3 (`append_v3`). \
-              The generator of the test vectors and the tests of a reader call it, with a log \
-              public key they made"
-)]
-pub fn append_batch(
-    keys: &NodeKeys,
-    head: &Head,
-    user_id: &str,
-    key_id: &str,
-    log_pk: &[u8; 32],
-    time_ms: u64,
-    kind: EntryKind,
-    events: &[serde_json::Value],
-    hpke_seed: &Secret<[u8; 32]>,
-) -> (Signed, Head, EntryParts) {
-    assert!(
-        !events.is_empty() && events.len() <= limits::ENTRY_EVENTS,
-        "an entry holds 1 to {} events",
-        limits::ENTRY_EVENTS
-    );
-    assert!(
-        kind == EntryKind::Use || events.len() == 1,
-        "a control entry holds one event"
-    );
-    let node = keys.node();
-    let seq = head.seq + 1;
-    let plaintext = Zeroizing::new(to_json(&serde_json::Value::Array(events.to_vec())));
-    assert!(
-        plaintext.len() <= limits::ENTRY_PLAINTEXT_BYTES,
-        "the plaintext of an entry holds at most {} bytes",
-        limits::ENTRY_PLAINTEXT_BYTES
-    );
-    let (enc, ct) = hpke_seal(
-        log_pk,
-        purpose::LOG_ENTRY_SEAL_V2.as_bytes(),
-        &entry_aad(&node, user_id, key_id, seq),
-        &plaintext,
-        hpke_seed.expose_secret(),
-    )
-    .expect("the log public key of an accepted grant can be sealed to");
-    let count = events.len() as u32;
-    let body = to_json(&EntryBody {
-        v: 2,
-        node,
-        user_id: user_id.to_string(),
-        key_id: key_id.to_string(),
-        seq,
-        prev: b64u(&head.hash),
-        time_ms,
-        kind: kind.letter().to_string(),
-        count,
-        enc: b64u(&enc),
-        ct: b64u(&ct),
-    });
-    let body_hash = body_hash(&body);
-    let fields = key_fields(seq, time_ms, kind, count, key_id);
-    let hash = entry_hash_v2(&head.hash, &body_hash, &fields);
-    let parts = EntryParts {
-        seq,
-        time_ms,
-        kind,
-        count,
-        key_id: key_id.to_string(),
-        body_hash,
-        entry_hash: hash,
-    };
-    (
-        keys.sign(purpose::LOG_ENTRY_V2, &body),
-        Head { seq, hash },
-        parts,
-    )
-}
-
-/// The last entry a node created for an account in format 3: its `seq` and the hash of its
-/// body. The next entry carries that hash as `prev`. Before the first entry the `seq` is 0 and
-/// the hash is 32 zero bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Last {
-    pub seq: u64,
-    pub body_hash: [u8; 32],
-}
-
-impl Last {
-    /// The state of a (node, account) pair without an entry.
-    pub const NONE: Last = Last {
-        seq: 0,
-        body_hash: [0u8; 32],
-    };
-}
-
-/// What the key of an entry of format 3 says about the content of the entry (7.6): the name of
-/// the one event of a control entry, or the number of events of a use entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EntryLabel {
-    Control(String),
-    Use(u32),
-}
-
-/// What the key of an entry of format 3 carries after the prefix of its account (7.6). A reader
-/// that holds the key knows the time, the node and the kind of the entry before it reads the
-/// object, and verifies the object it reads against `body_hash`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EntryKey {
-    /// The `time_ms` of the body of the entry.
-    pub time_ms: u64,
-    /// The identifier of the node that created the entry.
-    pub node: String,
-    /// The `seq` of the entry among the entries of that node for the account.
-    pub seq: u64,
-    pub label: EntryLabel,
-    pub key_id: String,
-    pub body_hash: [u8; 32],
-}
-
-impl EntryKey {
-    /// The kind of the entry.
-    pub fn kind(&self) -> EntryKind {
-        match self.label {
-            EntryLabel::Control(_) => EntryKind::Control,
-            EntryLabel::Use(_) => EntryKind::Use,
-        }
-    }
-
-    /// The number of events of the entry: 1 for a control entry.
-    pub fn count(&self) -> u32 {
-        match self.label {
-            EntryLabel::Control(_) => 1,
-            EntryLabel::Use(count) => count,
-        }
-    }
-}
-
-/// The largest `time_ms` a key of format 3 writes: 13 decimal digits.
-pub const RTIME_MAX: u64 = 9_999_999_999_999;
-
-/// The first part of the name of an entry of format 3: `9999999999999 − time_ms`, written as 13
-/// decimal digits. A listing of a prefix returns its keys in the order of their bytes, so with
-/// this part in front the first page of a listing holds the latest entries.
-pub fn rtime(time_ms: u64) -> u64 {
-    RTIME_MAX.saturating_sub(time_ms)
-}
-
-/// The prefix of the entries of format 3 of one account and one kind (7.6): `a3/{user_id}/c/`
-/// for the control entries, `a3/{user_id}/u/` for the use entries.
-pub fn entry_prefix_v3(user_id: &str, kind: EntryKind) -> String {
-    format!("a3/{user_id}/{}/", kind.letter())
-}
-
-/// The key of the object of an entry of format 3 in the log store (7.6):
-///
-/// ```text
-/// a3/{user_id}/c/{rtime}.{node}.{seq}.{event}.{key_id}.{body_hash}     a control entry
-/// a3/{user_id}/u/{rtime}.{node}.{seq}.{count}.{key_id}.{body_hash}     a use entry
-/// ```
-///
-/// `rtime` is [`rtime`] of the `time_ms` of the entry as 13 decimal digits, `seq` and `count`
-/// are decimal without zeros in front, `event` is the `t` of the one event of a control entry
-/// and `body_hash` the b64u of the SHA-256 of the body. The parts are joined by `.`, which is no
-/// character of a b64u value, of a `key_id`, of a number or of an event name.
-pub fn object_key_v3(user_id: &str, key: &EntryKey) -> String {
-    let label = match &key.label {
-        EntryLabel::Control(event) => event.clone(),
-        EntryLabel::Use(count) => count.to_string(),
-    };
-    format!(
-        "{}{:013}.{}.{}.{label}.{}.{}",
-        entry_prefix_v3(user_id, key.kind()),
-        rtime(key.time_ms),
-        key.node,
-        key.seq,
-        key.key_id,
-        b64u(&key.body_hash)
-    )
-}
-
-/// True for the name of an event as a key of format 3 writes it: 1 to 64 lower-case letters,
-/// digits and `_`.
-fn is_event_name(text: &str) -> bool {
-    (1..=64).contains(&text.len())
+/// True for the name of the kind of an event: 1 to 32 characters of `a` to `z`, `0` to `9`
+/// and `_`.
+pub fn is_event_kind(text: &str) -> bool {
+    (1..=limits::EVENT_KIND_CHARS).contains(&text.len())
         && text
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-/// A decimal number as a key of format 3 writes it: digits without a zero in front.
-fn plain_number(text: &str) -> Option<u64> {
-    if text.starts_with('0') {
-        return None;
+/// The name of a record of the family `s` that states `setting`, made at `time_ms`, with the
+/// content `body`. A setting that is not valid ([`Setting::is_valid`]) and a time above
+/// 9999999999999 are `internal`: a node does not write such a record.
+pub fn setting_name(
+    key_id: &str,
+    name_key: &Secret<[u8; 32]>,
+    time_ms: u64,
+    setting: &Setting,
+    body: &[u8],
+) -> Result<String, ProtocolError> {
+    let rtime = rtime(time_ms).ok_or(ProtocolError::Internal)?;
+    if !setting.is_valid() {
+        return Err(ProtocolError::Internal);
     }
-    digits(text)
+    let front = format!(
+        "{}{rtime}.{}.{}.{}.{}",
+        family_prefix(key_id, Family::Settings),
+        setting.gen,
+        setting.state(),
+        setting.days,
+        body_hash(body)
+    );
+    let tag = tag(name_key, &front);
+    Ok(format!("{front}.{tag}"))
 }
 
-/// The 32 bytes of a b64u part of a key, when the part is the one way to write them.
-fn key_bytes(text: &str) -> Option<[u8; 32]> {
-    let bytes = b64u_decode_array::<32>(text).ok()?;
-    (b64u(&bytes) == text).then_some(bytes)
+/// The name of a record of the family `e`, made at `time_ms`, with the content `body`.
+/// `kinds` states, for each kind of event of the record, how many events of that kind the
+/// record states. The function writes the kinds in their byte order.
+///
+/// `internal` for a kind that is no kind name ([`is_event_kind`]), a kind that occurs twice, a
+/// count of 0, no event or more than 128 events in all, and a time above 9999999999999: a node
+/// does not write such a record.
+pub fn event_name(
+    key_id: &str,
+    name_key: &Secret<[u8; 32]>,
+    time_ms: u64,
+    kinds: &[(&str, usize)],
+    body: &[u8],
+) -> Result<String, ProtocolError> {
+    let rtime = rtime(time_ms).ok_or(ProtocolError::Internal)?;
+    let mut sorted: Vec<(&str, usize)> = kinds.to_vec();
+    sorted.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    let distinct = sorted.windows(2).all(|pair| match pair {
+        [left, right] => left.0 != right.0,
+        _ => true,
+    });
+    let events: usize = sorted.iter().map(|(_, count)| *count).sum();
+    if !distinct
+        || !(1..=limits::RECORD_EVENTS).contains(&events)
+        || sorted
+            .iter()
+            .any(|(kind, count)| !is_event_kind(kind) || *count == 0)
+    {
+        return Err(ProtocolError::Internal);
+    }
+    let kinds: Vec<String> = sorted
+        .iter()
+        .map(|(kind, count)| format!("{kind}-{count}"))
+        .collect();
+    let front = format!(
+        "{}{rtime}.{}.{}",
+        family_prefix(key_id, Family::Events),
+        kinds.join("~"),
+        body_hash(body)
+    );
+    let tag = tag(name_key, &front);
+    Ok(format!("{front}.{tag}"))
 }
 
-/// Reads a key of the log store as the key of an entry of format 3 of the account `user_id`
-/// (7.6). Any other shape is `None`: a key of another account, a first part that is not 13
-/// digits, a `node` or a `body_hash` that is not the b64u of 32 bytes, a `seq` of 0 or with a
-/// zero in front, a `count` outside 1 to [`limits::ENTRY_EVENTS`], an event name of another
-/// form than 1 to 64 lower-case letters, digits and `_`, and a `key_id` that is not 16
-/// lower-case hexadecimal characters. Such a key is not an entry, and a reader leaves it out.
-pub fn parse_object_key_v3(key: &str, user_id: &str) -> Option<EntryKey> {
-    let rest = key
-        .strip_prefix("a3/")?
-        .strip_prefix(user_id)?
-        .strip_prefix('/')?;
-    let (kind, rest) = match (rest.strip_prefix("c/"), rest.strip_prefix("u/")) {
-        (Some(rest), _) => (EntryKind::Control, rest),
-        (_, Some(rest)) => (EntryKind::Use, rest),
-        _ => return None,
-    };
-    let parts: Vec<&str> = rest.split('.').collect();
-    let [time, node, seq, label, key_id, hash] = parts.as_slice() else {
-        return None;
-    };
-    if time.len() != TIME_DIGITS {
+/// Reads a decimal number without a leading zero (a lone `0` is one).
+fn decimal(text: &str) -> Option<u64> {
+    let digits = text.as_bytes();
+    let plain = (1..=16).contains(&digits.len())
+        && digits.iter().all(u8::is_ascii_digit)
+        && (digits.len() == 1 || digits.first() != Some(&b'0'));
+    if !plain {
         return None;
     }
-    let time: u64 = digits(time)?;
-    let seq = plain_number(seq).filter(|seq| *seq > 0)?;
-    let label = match kind {
-        EntryKind::Control => {
-            if !is_event_name(label) {
-                return None;
-            }
-            EntryLabel::Control((*label).to_string())
-        }
-        EntryKind::Use => {
-            let count = plain_number(label)
-                .filter(|count| (1..=limits::ENTRY_EVENTS as u64).contains(count))?;
-            EntryLabel::Use(u32::try_from(count).ok()?)
-        }
-    };
-    let hexadecimal = key_id.len() == KEY_ID_CHARS
-        && key_id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    if !hexadecimal {
+    text.parse::<u64>().ok()
+}
+
+/// Reads `rtime` (13 decimal digits) as the time it states.
+fn time_of_rtime(text: &str) -> Option<u64> {
+    if text.len() != 13 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    key_bytes(node)?;
-    Some(EntryKey {
-        time_ms: RTIME_MAX.checked_sub(time)?,
-        node: (*node).to_string(),
-        seq,
-        label,
-        key_id: (*key_id).to_string(),
-        body_hash: key_bytes(hash)?,
+    limits::RTIME_MAX.checked_sub(text.parse::<u64>().ok()?)
+}
+
+/// True for the text of a `body_hash`: the base64url of 32 bytes.
+fn is_body_hash(text: &str) -> bool {
+    b64u_decode_array::<32>(text).is_ok()
+}
+
+/// The part of a name behind `P + "/" + family + "/"`. `None` for a name that does not begin
+/// with the front of that family of that key.
+pub fn name_tail<'a>(key_id: &str, family: Family, name: &'a str) -> Option<&'a str> {
+    name.strip_prefix(family_prefix(key_id, family).as_str())
+}
+
+/// Reads the name of a record of the family `s` of a key: the name has the form of such a
+/// name and its tag matches. Every other name is `None`: it is the name of no record.
+pub fn read_setting_name(
+    key_id: &str,
+    name_key: &Secret<[u8; 32]>,
+    name: &str,
+) -> Option<SettingRecord> {
+    let tail = name_tail(key_id, Family::Settings, name)?;
+    let (front, tag_text) = name.rsplit_once('.')?;
+    let parts: Vec<&str> = tail.split('.').collect();
+    let [rtime, gen, state, days, hash, _] = parts.as_slice() else {
+        return None;
+    };
+    let time_ms = time_of_rtime(rtime)?;
+    let setting = Setting {
+        gen: decimal(gen)?,
+        on: match *state {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        },
+        days: u8::try_from(decimal(days)?).ok()?,
+    };
+    if !setting.is_valid() || !is_body_hash(hash) || !tag_matches(name_key, front, tag_text) {
+        return None;
+    }
+    Some(SettingRecord { setting, time_ms })
+}
+
+/// The records of the family `s` of a key among `names`: for every name that is the name of
+/// such a record ([`read_setting_name`]), what it states. A name that occurs twice counts
+/// once.
+pub fn setting_records<'a>(
+    key_id: &str,
+    name_key: &Secret<[u8; 32]>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Vec<SettingRecord> {
+    let mut seen = std::collections::BTreeSet::new();
+    names
+        .into_iter()
+        .filter(|name| seen.insert(*name))
+        .filter_map(|name| read_setting_name(key_id, name_key, name))
+        .collect()
+}
+
+/// The setting that comes first among `records`: the one of the highest generation, and of
+/// several of that generation the one that leaves the user key at a node for less (off before
+/// on, and of two that are on the one with the shorter period). `None` without a record.
+pub fn top_setting(records: &[SettingRecord]) -> Option<Setting> {
+    let mut top: Option<Setting> = None;
+    for record in records {
+        if top.is_none_or(|top| record.setting.comes_before(&top)) {
+            top = Some(record.setting);
+        }
+    }
+    top
+}
+
+/// The setting of the delegation of a key at the time `now_ms`, from the records of its family
+/// `s`. `records` is every such record of the key: the names were read to their end.
+///
+/// 1. Without a record the result is `None`: the key has no setting, and its delegation is
+///    treated as off.
+/// 2. `top` is the setting that comes first ([`top_setting`]).
+/// 3. `last_ms` is the latest `time_ms` of the records whose setting is `top`.
+/// 4. When `top` is on and `now_ms - last_ms` is 364 days or more, the result is the setting
+///    off of the generation of `top`: a record of `on` no longer counts as `on` from one day
+///    before its retention ends. A record of `off` counts until its retention ends.
+/// 5. Otherwise the result is `top`.
+///
+/// `now_ms` is the node time for a node. For a device it is the time the node that signed the
+/// list wrote into it: the clock of a device is not used.
+pub fn current_setting(records: &[SettingRecord], now_ms: u64) -> Option<Current> {
+    let top = top_setting(records)?;
+    let last_ms = records
+        .iter()
+        .filter(|record| record.setting == top)
+        .map(|record| record.time_ms)
+        .max()?;
+    let lapsed =
+        top.on && now_ms.saturating_sub(last_ms) >= limits::SETTING_ON_DAYS * limits::DAY_MS;
+    Some(Current {
+        setting: match lapsed {
+            true => Setting::off(top.gen),
+            false => top,
+        },
+        last_ms,
     })
 }
 
-/// Format 3: creates the entry that follows `last` from the events of an open batch (a use
-/// entry) or from one control event (a control entry), and returns it with the new last entry
-/// and the parts of its key.
+/// What the name of a record of the family `e` states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventRecord {
+    /// The node time at which the record was made.
+    pub time_ms: u64,
+    /// The kinds of the events of the record, in their byte order, with the number of events
+    /// of each.
+    pub kinds: Vec<(String, u32)>,
+    /// `b64u(SHA-256(content))`.
+    pub body_hash: String,
+}
+
+/// Reads the name of a record of the family `e` of a key: the name has the form of such a
+/// name and its tag matches. Every other name is `None`: it is the name of no record.
 ///
-/// The body is that of format 2 with `"v":3`, and its `prev` is the hash of the body of the
-/// entry before (32 zero bytes for the first entry of the node for the account). The plaintext
-/// is the JSON array of `events` in the order given, sealed to `log_pk` with single-shot HPKE:
-/// info `pickle.secure.v3.log-entry`, AAD [`entry_aad`]. `time_ms` is the time the batch was
-/// closed and `hpke_seed` is as in [`append`]. The signature context is
-/// `pickle.secure.v3.log-entry\n`.
-///
-/// `None` when `events` is empty or longer than [`limits::ENTRY_EVENTS`], when the plaintext is
-/// longer than [`limits::ENTRY_PLAINTEXT_BYTES`], when `time_ms` is beyond [`RTIME_MAX`], when a
-/// control entry is given another number of events than one or an event whose `t` is not an
-/// event name, and when HPKE cannot seal to `log_pk` (a point of small order): no entry exists
-/// then, and the act that waits for it does not take place.
-#[allow(clippy::too_many_arguments)]
-pub fn append_v3(
-    keys: &NodeKeys,
-    last: &Last,
-    user_id: &str,
+/// A device reads the names with this function and knows from a name alone when how many
+/// events of which kind took place, whether or not it receives the content.
+pub fn read_event_name(
     key_id: &str,
-    log_pk: &[u8; 32],
-    time_ms: u64,
-    kind: EntryKind,
-    events: &[serde_json::Value],
-    hpke_seed: &Secret<[u8; 32]>,
-) -> Option<(Signed, Last, EntryKey)> {
-    if events.is_empty() || events.len() > limits::ENTRY_EVENTS || time_ms > RTIME_MAX {
+    name_key: &Secret<[u8; 32]>,
+    name: &str,
+) -> Option<EventRecord> {
+    let tail = name_tail(key_id, Family::Events, name)?;
+    let (front, tag_text) = name.rsplit_once('.')?;
+    let parts: Vec<&str> = tail.split('.').collect();
+    let [rtime, kinds_text, hash, _] = parts.as_slice() else {
         return None;
-    }
-    let count = u32::try_from(events.len()).ok()?;
-    let label = match (kind, events) {
-        (EntryKind::Use, _) => EntryLabel::Use(count),
-        (EntryKind::Control, [event]) => {
-            let name = event.get("t")?.as_str()?;
-            if !is_event_name(name) {
-                return None;
-            }
-            EntryLabel::Control(name.to_string())
-        }
-        (EntryKind::Control, _) => return None,
     };
-    let node = keys.node();
-    let seq = last.seq.checked_add(1)?;
-    let plaintext = Zeroizing::new(to_json(&serde_json::Value::Array(events.to_vec())));
-    if plaintext.len() > limits::ENTRY_PLAINTEXT_BYTES {
+    let time_ms = time_of_rtime(rtime)?;
+    let mut kinds: Vec<(String, u32)> = Vec::new();
+    let mut events = 0u64;
+    for item in kinds_text.split('~') {
+        let (kind, count) = item.rsplit_once('-')?;
+        let count = decimal(count).filter(|count| (1..=128).contains(count))?;
+        let in_order = kinds
+            .last()
+            .is_none_or(|(last, _)| last.as_bytes() < kind.as_bytes());
+        if !is_event_kind(kind) || !in_order {
+            return None;
+        }
+        events += count;
+        kinds.push((kind.to_string(), count as u32));
+    }
+    if events > limits::RECORD_EVENTS as u64
+        || !is_body_hash(hash)
+        || !tag_matches(name_key, front, tag_text)
+    {
         return None;
     }
+    Some(EventRecord {
+        time_ms,
+        kinds,
+        body_hash: (*hash).to_string(),
+    })
+}
+
+/// The time the tail of a name states with its `rtime`, when the tail begins with 13 decimal
+/// digits and a `.`. A node that lists names for a device ends the range of a request with
+/// `until_ms` at the first name whose time is earlier than `until_ms`. A tail whose `rtime`
+/// cannot be read ends no range.
+pub fn tail_time_ms(tail: &str) -> Option<u64> {
+    let (rtime, _) = tail.split_once('.')?;
+    time_of_rtime(rtime)
+}
+
+/// True when the tail of a name lies behind the end of the range of a list request with
+/// `until_ms`: `until_ms` is not 0, and the tail states a time earlier than it.
+pub fn is_past_until(tail: &str, until_ms: u64) -> bool {
+    until_ms != 0 && tail_time_ms(tail).is_some_and(|time_ms| time_ms < until_ms)
+}
+
+/// The content of a record: the events, encrypted for the log decryption key of the key.
+///
+/// ```text
+/// plaintext = UTF-8(JSON {"v":4,"events":[event, ...]})
+/// content   = enc (32 bytes) || ct
+///             HPKE seal: recipient = the log decryption public key log_pk,
+///                        info = UTF-8("pickle.secure.v4.log-body"), aad = no bytes
+/// ```
+///
+/// An event is a JSON object with `t` (the name of its kind) and `time_ms`. `random` is 32
+/// fresh random bytes. No event, more than 128 events and a `log_pk` HPKE cannot seal to are
+/// `internal`, and a content of more than 1,048,576 bytes is `too_large`: a node does not
+/// write such a record.
+pub fn seal_body(
+    log_pk: &[u8; 32],
+    events: &[Value],
+    random: &[u8; 32],
+) -> Result<Vec<u8>, ProtocolError> {
+    if !(1..=limits::RECORD_EVENTS).contains(&events.len()) {
+        return Err(ProtocolError::Internal);
+    }
+    let plaintext = to_json(&serde_json::json!({"v": VERSION, "events": events}));
     let (enc, ct) = hpke_seal(
         log_pk,
-        purpose::LOG_ENTRY_SEAL_V3.as_bytes(),
-        &entry_aad(&node, user_id, key_id, seq),
+        purpose::LOG_BODY.as_bytes(),
+        &[],
         &plaintext,
-        hpke_seed.expose_secret(),
+        random,
     )
-    .ok()?;
-    let body = to_json(&EntryBody {
-        v: 3,
-        node: node.clone(),
-        user_id: user_id.to_string(),
-        key_id: key_id.to_string(),
-        seq,
-        prev: b64u(&last.body_hash),
-        time_ms,
-        kind: kind.letter().to_string(),
-        count,
-        enc: b64u(&enc),
-        ct: b64u(&ct),
+    .map_err(|_| ProtocolError::Internal)?;
+    let mut body = Vec::with_capacity(enc.len() + ct.len());
+    body.extend_from_slice(&enc);
+    body.extend_from_slice(&ct);
+    if body.len() > limits::RECORD_BODY_BYTES {
+        return Err(ProtocolError::TooLarge);
+    }
+    Ok(body)
+}
+
+/// Opens the content of a record with the log decryption private key and returns its events.
+/// A device does this after it compared the SHA-256 of the content with the `body_hash` of the
+/// name. A content that does not open is `open_failed`, a plaintext of another `v` is
+/// `unsupported_version`, and a plaintext without an array `events` of objects is
+/// `invalid_request`.
+///
+/// A reader passes over the keys of an event it does not know, and shows an event of a kind it
+/// does not know by the name of its kind and its time.
+pub fn open_body(log_private: &StaticSecret, body: &[u8]) -> Result<Vec<Value>, ProtocolError> {
+    if body.len() > limits::RECORD_BODY_BYTES {
+        return Err(ProtocolError::OpenFailed);
+    }
+    let (enc, ct) = body.split_at_checked(32).ok_or(ProtocolError::OpenFailed)?;
+    let plaintext = hpke_open(log_private, enc, purpose::LOG_BODY.as_bytes(), &[], ct)?;
+    let value: Value =
+        serde_json::from_slice(&plaintext).map_err(|_| ProtocolError::InvalidRequest)?;
+    if !value.is_object() {
+        return Err(ProtocolError::InvalidRequest);
+    }
+    if value.get("v").and_then(Value::as_u64) != Some(VERSION) {
+        return Err(ProtocolError::UnsupportedVersion);
+    }
+    let events = value
+        .get("events")
+        .and_then(Value::as_array)
+        .filter(|events| events.iter().all(Value::is_object))
+        .ok_or(ProtocolError::InvalidRequest)?;
+    Ok(events.clone())
+}
+
+/// The request of a device to list the names of the records of a key, as a node verified it.
+///
+/// ```text
+/// body = UTF-8(JSON {"v":4,"type":"list_request","nonce":"<b64u of 16 to 64 random bytes>",
+///                    "sign_pk":"...","family":"s"|"e","after":"...","until_ms":n,"max_names":n})
+/// sig  = Ed25519(account signing key, "pickle.secure.v4.list-request\n" || body)
+/// ```
+///
+/// The request is one for a `key_id`, not for an account: the node computes the bucket and the
+/// front of the names from `sign_pk`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListRequest {
+    /// The nonce of the device, as the request carries it. The node writes it into the list.
+    pub nonce: String,
+    /// The account signing public key that signed the request.
+    pub sign_pk: [u8; 32],
+    pub family: Family,
+    /// The tail of the name behind which the range begins, or the empty string.
+    pub after: String,
+    /// When not 0, the range ends in front of the first record that was made before this
+    /// time.
+    pub until_ms: u64,
+    /// Most names the device asks for: 1 to 5,000.
+    pub max_names: u64,
+}
+
+impl ListRequest {
+    /// The `key_id` of the key that signed the request.
+    pub fn key_id(&self) -> String {
+        key_id(&self.sign_pk)
+    }
+}
+
+#[derive(Serialize)]
+struct ListRequestBody<'a> {
+    v: u64,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    nonce: &'a str,
+    sign_pk: String,
+    family: &'static str,
+    after: &'a str,
+    until_ms: u64,
+    max_names: u64,
+}
+
+/// Signs a list request with the account signing key, as the secure program does on the
+/// device.
+pub fn list_request(
+    account: &AccountKeys,
+    nonce: &[u8],
+    family: Family,
+    after: &str,
+    until_ms: u64,
+    max_names: u64,
+) -> Signed {
+    let body = to_json(&ListRequestBody {
+        v: VERSION,
+        kind: "list_request",
+        nonce: &b64u(nonce),
+        sign_pk: b64u(&account.sign_pk()),
+        family: family.as_str(),
+        after,
+        until_ms,
+        max_names,
     });
-    let body_hash = body_hash(&body);
-    let key = EntryKey {
-        time_ms,
-        node,
-        seq,
-        label,
-        key_id: key_id.to_string(),
-        body_hash,
+    account.sign(purpose::LIST_REQUEST, &body)
+}
+
+/// Longest `after` of a list request, in bytes: the longest name of an object of Amazon S3.
+const AFTER_BYTES: usize = 1_024;
+
+/// Verifies a list request (`{"body": "...", "sig": "..."}`) and reads it.
+///
+/// | Check | Failure |
+/// | --- | --- |
+/// | the value is an object with the base64url texts `body` and `sig`, and `body` is a JSON object with a `sign_pk` of 32 bytes | `invalid_request` |
+/// | `sig` is the signature of `sign_pk` over the body bytes as carried | `bad_signature` |
+/// | `v` is 4 | `unsupported_version` |
+/// | `type` is `list_request`, `nonce` is the base64url of 16 to 64 bytes, `family` is `s` or `e`, `after` is a text of at most 1,024 bytes without a control character, `until_ms` is an integer, `max_names` is an integer from 1 to 5,000 | `invalid_request` |
+pub fn open_list_request(request: &Value) -> Result<ListRequest, ProtocolError> {
+    const INVALID: ProtocolError = ProtocolError::InvalidRequest;
+    let signed = Signed::from_value(request)?;
+    let body_bytes = b64u_decode(&signed.body)?;
+    let signature = b64u_decode(&signed.sig)?;
+    let body: Value = serde_json::from_slice(&body_bytes).map_err(|_| INVALID)?;
+    let text = |key: &str| body.get(key).and_then(Value::as_str).ok_or(INVALID);
+    let number = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_u64)
+            .filter(|number| *number <= limits::INTEGER_MAX)
+            .ok_or(INVALID)
     };
-    Some((
-        keys.sign(purpose::LOG_ENTRY_V3, &body),
-        Last { seq, body_hash },
-        key,
-    ))
-}
-
-/// The node document (7.7): the attestation document of a node as the node itself wrote it to
-/// its log store. It has the keys of an attestation response (4.2) without the challenge. A
-/// reader of the store verifies with it that the signing key of the entries of `node` was
-/// created inside an enclave of the measurement the document states.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeDocument {
-    pub v: u8,
-    pub platform: String,
-    /// b64u of the document of the platform: a Nitro attestation document, or a local document.
-    pub document: String,
-    pub node: String,
-    pub release: String,
-}
-
-/// The key of the node document of `node` in the log store (7.7): `n3/{node}`. Its bucket is
-/// the bucket of the hash of the node identifier ([`crate::keys::shard_hash`]).
-pub fn node_document_key(node: &str) -> String {
-    format!("n3/{node}")
-}
-
-/// The nonce of the document of the platform inside a node document (7.7):
-/// `SHA-256("pickle.secure.v3.node-document\n" || the 32 bytes of the node signing public
-/// key)`. No requester chose it: a reader computes it from the node identifier, and a document
-/// with this nonce was made by the node for its node document.
-pub fn node_document_nonce(sign_public: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(purpose::NODE_DOCUMENT.as_bytes());
-    hasher.update(sign_public);
-    hasher.finalize().into()
-}
-
-/// The bytes of the node document of a node: the JSON of [`NodeDocument`] with the keys in
-/// the order `v`, `platform`, `document`, `node`, `release`. `document` is the document of the
-/// platform over the binding of the node and the nonce [`node_document_nonce`].
-pub fn node_document(platform: &str, document: &[u8], node: &str, release: &str) -> Vec<u8> {
-    to_json(&NodeDocument {
-        v: 1,
-        platform: platform.to_string(),
-        document: b64u(document),
-        node: node.to_string(),
-        release: release.to_string(),
+    if !body.is_object() {
+        return Err(INVALID);
+    }
+    let sign_pk: [u8; 32] = b64u_decode_array(text("sign_pk")?)?;
+    verify_detached(&sign_pk, purpose::LIST_REQUEST, &body_bytes, &signature)?;
+    if body.get("v").and_then(Value::as_u64) != Some(VERSION) {
+        return Err(ProtocolError::UnsupportedVersion);
+    }
+    let nonce = text("nonce")?;
+    let nonce_bytes = b64u_decode(nonce)?.len();
+    let after = text("after")?;
+    let max_names = number("max_names")?;
+    if text("type")? != "list_request"
+        || !(limits::NONCE_BYTES_MIN..=limits::NONCE_BYTES_MAX).contains(&nonce_bytes)
+        || after.len() > AFTER_BYTES
+        || after.chars().any(|character| character <= '\u{1f}')
+        || !(1..=limits::LIST_NAMES_MAX).contains(&max_names)
+    {
+        return Err(INVALID);
+    }
+    Ok(ListRequest {
+        nonce: nonce.to_string(),
+        sign_pk,
+        family: Family::parse(text("family")?).ok_or(INVALID)?,
+        after: after.to_string(),
+        until_ms: number("until_ms")?,
+        max_names,
     })
 }
 
-/// Signs the head of a chain of format 1 or 2 of `user_id` (7.3), as a node of a release
-/// before v2.4.0 did. A node of format 3 signs no head: the vectors and the tests of a reader
-/// of the earlier formats use this function. `nonce` is the value the requester gave. A head
-/// with `is_final` true carries the empty string as its nonce: a node of those releases created
-/// one per account in its orderly shutdown.
-pub fn signed_head(
+/// The body of the list a node signs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListBody {
+    pub v: u64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The identifier of the node that read the names.
+    pub node: String,
+    /// The nonce of the request.
+    pub nonce: String,
+    pub key_id: String,
+    pub family: String,
+    pub after: String,
+    pub until_ms: u64,
+    /// The tails of the names the node read in the range, in byte order, each once.
+    pub names: Vec<String>,
+    /// Whether the node read to the end of the range. When it is false, the names up to the
+    /// last one are all there is up to that name, and a device reads on behind it.
+    pub complete: bool,
+    /// The node time at which the node finished reading.
+    pub time_ms: u64,
+}
+
+/// Signs the list of the names a node read from the log store for `request`.
+///
+/// ```text
+/// body      = UTF-8(JSON {"v":4,"type":"list","node":"<node>","nonce":"<the nonce of the device>",
+///                         "key_id":"...","family":"s"|"e","after":"...","until_ms":n,
+///                         "names":["<tail of a name>", ...],"complete":true|false,"time_ms":n})
+/// statement = {"body": b64u(body), "sig": b64u(Ed25519(node signing key, "pickle.secure.v4.statement\n" || body))}
+/// ```
+///
+/// `names` are the tails of the names the node read in the range. The function writes them in
+/// byte order and each once. The node judges neither the form nor the tag of a name: it writes
+/// every name it read, and the device tells the records from the other objects. A node
+/// without the delegation of the key signs this list as well, and such a node has no log name
+/// key.
+pub fn list_statement(
     keys: &NodeKeys,
-    user_id: &str,
-    head: &Head,
-    nonce: &str,
+    request: &ListRequest,
+    names: &[String],
+    complete: bool,
     time_ms: u64,
-    is_final: bool,
 ) -> Signed {
-    let body = to_json(&HeadBody {
-        v: 1,
-        kind: "head".to_string(),
+    let mut names: Vec<String> = names.to_vec();
+    names.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    names.dedup();
+    let body = to_json(&ListBody {
+        v: VERSION,
+        kind: "list".to_string(),
         node: keys.node(),
-        user_id: user_id.to_string(),
-        seq: head.seq,
-        hash: b64u(&head.hash),
-        nonce: nonce.to_string(),
+        nonce: request.nonce.clone(),
+        key_id: request.key_id(),
+        family: request.family.as_str().to_string(),
+        after: request.after.clone(),
+        until_ms: request.until_ms,
+        names,
+        complete,
         time_ms,
-        is_final,
     });
-    keys.sign(purpose::HEAD, &body)
+    keys.sign(purpose::STATEMENT, &body)
+}
+
+/// Verifies the list a node signed, as the secure program does on the device: the signature is
+/// the one of the node signing key `node_sign_public` of a node the device verified, and the
+/// body is a list. The device then compares `nonce` with the nonce it sent, and `key_id`,
+/// `family`, `after` and `until_ms` with what it asked for. A signature that does not verify is
+/// `bad_signature`, a body of another `v` is `unsupported_version`, and every other body is
+/// `invalid_request`.
+pub fn open_list_statement(
+    node_sign_public: &[u8; 32],
+    statement: &Signed,
+) -> Result<ListBody, ProtocolError> {
+    let body = crate::encoding::verify(node_sign_public, purpose::STATEMENT, statement)?;
+    let value: Value = serde_json::from_slice(&body).map_err(|_| ProtocolError::InvalidRequest)?;
+    if value.get("v").and_then(Value::as_u64) != Some(VERSION) {
+        return Err(ProtocolError::UnsupportedVersion);
+    }
+    let list: ListBody =
+        serde_json::from_value(value).map_err(|_| ProtocolError::InvalidRequest)?;
+    if list.kind != "list" || list.node != b64u(node_sign_public) {
+        return Err(ProtocolError::InvalidRequest);
+    }
+    Ok(list)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{self, ChainError, IndexError};
-    use crate::encoding::{b64u_decode, verify};
-    use serde_json::json;
+    use crate::encoding::b64u_decode_array;
 
-    fn node() -> NodeKeys {
-        NodeKeys::from_random(&[0x11; 32], &[0x22; 32])
+    const KEY_ID: &str = "7d611cd02ac17c7e";
+    const DAY: u64 = limits::DAY_MS;
+
+    fn name_key() -> Secret<[u8; 32]> {
+        Secret::new(b64u_decode_array("KcCw6llWmt0jFEUf7HrySB2PTPUgj2sJhWkvG01bcM0").unwrap())
     }
 
     #[test]
-    fn the_key_of_an_entry_of_format_1_names_the_account_the_node_the_seq_and_the_hash() {
+    fn the_names_of_the_reference_computation() {
+        // The values of the design, computed by its Python reference for this key.
+        assert_eq!(prefix(KEY_ID), "28bdf776427b93df873984a6eaf647e6");
         assert_eq!(
-            object_key("user-1", "NODE", 7, &[0xfb; 32]),
-            "v1/accounts/user-1/NODE/00000000000000000007--_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s"
+            setting_name(
+                KEY_ID,
+                &name_key(),
+                1_794_555_525_999,
+                &Setting::on(4_503_599_627_370_001, 30),
+                b"body"
+            )
+            .unwrap(),
+            concat!(
+                "28bdf776427b93df873984a6eaf647e6/s/8205444474000.4503599627370001.on.30.",
+                "Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.",
+                "E3DdDzxrziUpC3rKuVHk-eDIxrTJvLflcQzB8-_QVvQ"
+            )
         );
-        // The longest `seq` has the 20 digits of the key, so the keys of one chain sort in
-        // the order of their entries.
         assert_eq!(
-            object_key("u", "N", u64::MAX, &[0; 32]),
-            format!("v1/accounts/u/N/18446744073709551615-{}", "A".repeat(43))
-        );
-        // The key of an entry a node created: the hash of its body.
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        let (entry, head) = append(
-            &keys,
-            &Head::EMPTY,
-            "user-1",
-            &account.key_id(),
-            &account.log_pk(),
-            1_000,
-            &json!({"t": "grant_revoked"}),
-            &Secret::new([0x44; 32]),
-        );
-        let body = b64u_decode(&entry.body).unwrap();
-        assert_eq!(
-            object_key("user-1", &keys.node(), head.seq, &head.hash),
-            format!(
-                "v1/accounts/user-1/{}/00000000000000000001-{}",
-                keys.node(),
-                b64u(&entry_hash(&body))
+            event_name(
+                KEY_ID,
+                &name_key(),
+                1_794_555_527_999,
+                &[("token_refresh", 1), ("provider_request", 3)],
+                b"body"
+            )
+            .unwrap(),
+            concat!(
+                "28bdf776427b93df873984a6eaf647e6/e/8205444472000.provider_request-3~token_refresh-1.",
+                "Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.",
+                "8kVyDFT_rU7LN-D3KCy08sYVYQdpn76WjInz-jQwYkU"
             )
         );
     }
 
     #[test]
-    fn the_first_entry_of_format_1_has_seq_1_and_a_zero_prev() {
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        let (entry, head) = append(
-            &keys,
-            &Head::EMPTY,
-            "user-1",
-            &account.key_id(),
-            &account.log_pk(),
-            1_000,
-            &json!({"t": "grant_accepted", "not_after_ms": 5_000, "custody": "enclave"}),
-            &Secret::new([0x44; 32]),
-        );
-        let body_bytes = verify(&keys.sign_public(), purpose::LOG_ENTRY, &entry).unwrap();
-        let body: EntryBodyV1 = serde_json::from_slice(&body_bytes).unwrap();
-        assert_eq!(body.v, 1);
-        assert_eq!(body.node, keys.node());
-        assert_eq!(body.user_id, "user-1");
-        assert_eq!(body.key_id, account.key_id());
-        assert_eq!(body.seq, 1);
-        assert_eq!(body.prev, b64u(&[0u8; 32]));
-        assert_eq!(body.time_ms, 1_000);
-        assert_eq!(b64u_decode(&body.enc).unwrap().len(), 32);
-        assert_eq!(head.seq, 1);
-        assert_eq!(head.hash, entry_hash(&body_bytes));
-        // The body keys are in the order of section 7.1.
-        let text = String::from_utf8(body_bytes).unwrap();
-        let mut last = 0;
-        for key in [
-            "\"v\"",
-            "\"node\"",
-            "\"user_id\"",
-            "\"key_id\"",
-            "\"seq\"",
-            "\"prev\"",
-            "\"time_ms\"",
-            "\"enc\"",
-            "\"ct\"",
-        ] {
-            let position = text.find(key).unwrap();
-            assert!(position >= last, "{key}");
-            last = position;
-        }
-    }
-
-    #[test]
-    fn only_the_log_key_of_the_grant_opens_an_entry_of_format_1() {
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        let event = json!({"t": "secret_released", "record_id": "r", "kind": "vault_card",
-            "field": "card_cvc", "origin": "https://shop.example", "context": "browser:fill"});
-        let (entry, _) = append(
-            &keys,
-            &Head::EMPTY,
-            "user-1",
-            &account.key_id(),
-            &account.log_pk(),
-            1,
-            &event,
-            &Secret::new([0x44; 32]),
-        );
-        let body = verify(&keys.sign_public(), purpose::LOG_ENTRY, &entry).unwrap();
-        let plaintext = app::open_entry(&account.log, &body).unwrap();
-        assert_eq!(plaintext, to_json(&event));
-        let other = app::derive_account_keys(&[0x34; 32]);
-        assert!(app::open_entry(&other.log, &body).is_err());
-    }
-
-    #[test]
-    fn the_same_seed_gives_the_same_entry_and_another_seed_another_entry() {
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        let build = |seed: &[u8; 32]| {
-            append_batch(
-                &keys,
-                &Head::EMPTY,
-                "user-1",
-                &account.key_id(),
-                &account.log_pk(),
-                1,
-                EntryKind::Control,
-                &[json!({"t": "grant_revoked", "time_ms": 1})],
-                &Secret::new(*seed),
-            )
-        };
-        assert_eq!(build(&[1; 32]), build(&[1; 32]));
-        assert_ne!(build(&[1; 32]).0, build(&[2; 32]).0);
-    }
-
-    #[test]
-    fn a_chain_of_format_1_verifies_and_a_missing_middle_entry_is_detected() {
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        let mut head = Head::EMPTY;
-        let mut entries = Vec::new();
-        for (index, event) in [
-            json!({"t": "grant_accepted", "not_after_ms": 9, "custody": "enclave"}),
-            json!({"t": "totp_issued", "record_id": "r", "origin": "https://a.example",
-                "context": "browser:fill"}),
-            json!({"t": "grant_revoked"}),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let (entry, next) = append(
-                &keys,
-                &head,
-                "user-1",
-                &account.key_id(),
-                &account.log_pk(),
-                100 + index as u64,
-                event,
-                &Secret::new([index as u8 + 1; 32]),
-            );
-            entries.push(entry);
-            head = next;
-        }
-        let signed = signed_head(&keys, "user-1", &head, "bm9uY2U", 200, false);
-        let verified = app::verify_chain(
-            &keys.sign_public(),
-            "user-1",
-            &Head::EMPTY,
-            &entries,
-            &signed,
-            Some("bm9uY2U"),
-        )
-        .unwrap();
-        assert_eq!(verified, head);
-
-        let without_middle = vec![entries[0].clone(), entries[2].clone()];
+    fn a_name_is_read_back_and_a_name_of_another_form_or_tag_is_no_record() {
+        let key = name_key();
+        let setting = Setting::on(7, 30);
+        let name = setting_name(KEY_ID, &key, 1_800_000_000_000, &setting, b"x").unwrap();
         assert_eq!(
-            app::verify_chain(
-                &keys.sign_public(),
-                "user-1",
-                &Head::EMPTY,
-                &without_middle,
-                &signed,
-                Some("bm9uY2U"),
-            ),
-            Err(ChainError::Broken)
-        );
-        assert_eq!(
-            app::verify_chain(
-                &keys.sign_public(),
-                "user-1",
-                &Head::EMPTY,
-                &entries[..2],
-                &signed,
-                Some("bm9uY2U"),
-            ),
-            Err(ChainError::Incomplete)
-        );
-        assert_eq!(
-            app::verify_chain(
-                &keys.sign_public(),
-                "user-1",
-                &Head::EMPTY,
-                &entries,
-                &signed,
-                Some("b3RoZXI"),
-            ),
-            Err(ChainError::Head)
-        );
-    }
-
-    #[test]
-    fn a_head_has_the_key_order_of_section_7_3() {
-        let keys = node();
-        let live = signed_head(&keys, "user-1", &Head::EMPTY, "bm9uY2U", 5, false);
-        let bytes = verify(&keys.sign_public(), purpose::HEAD, &live).unwrap();
-        assert_eq!(
-            String::from_utf8(bytes).unwrap(),
-            format!(
-                concat!(
-                    "{{\"v\":1,\"type\":\"head\",\"node\":\"{}\",\"user_id\":\"user-1\",\"seq\":0,",
-                    "\"hash\":\"{}\",\"nonce\":\"bm9uY2U\",\"time_ms\":5,\"final\":false}}"
-                ),
-                keys.node(),
-                b64u(&[0u8; 32])
-            )
-        );
-        let last = signed_head(&keys, "user-1", &Head::EMPTY, "", 6, true);
-        let body: HeadBody =
-            serde_json::from_slice(&verify(&keys.sign_public(), purpose::HEAD, &last).unwrap())
-                .unwrap();
-        assert!(body.is_final);
-        assert_eq!(body.nonce, "");
-        // A head is not accepted as an entry: the signature contexts differ.
-        assert!(verify(&keys.sign_public(), purpose::LOG_ENTRY, &live).is_err());
-        assert!(verify(&keys.sign_public(), purpose::LOG_ENTRY_V2, &live).is_err());
-    }
-
-    /// Three entries of format 2 on one chain: a control entry, a use entry of three events,
-    /// a use entry of one event.
-    fn chain_v2(
-        keys: &NodeKeys,
-        account: &app::AccountKeys,
-    ) -> (Vec<Signed>, Vec<EntryParts>, Head) {
-        let batches = [
-            (
-                EntryKind::Control,
-                vec![json!({"t": "grant_accepted", "time_ms": 100, "not_after_ms": 9_000_000, "custody": "enclave"})],
-            ),
-            (
-                EntryKind::Use,
-                (0..3)
-                    .map(|index| {
-                        json!({"t": "provider_request", "time_ms": 200 + index, "record_id": "r",
-                            "provider": "google_workspace", "method": "GET", "host": "gmail.googleapis.com",
-                            "path": format!("/gmail/v1/users/me/threads/{index}"), "query": "format=metadata",
-                            "body_bytes": 0, "body_sha256": "", "context": "cli:gog", "window_s": 300})
-                    })
-                    .collect(),
-            ),
-            (
-                EntryKind::Use,
-                vec![json!({"t": "secret_released", "time_ms": 300, "record_id": "v", "kind": "vault_card",
-                    "field": "card_cvc", "origin": "https://shop.example", "context": "browser:fill"})],
-            ),
-        ];
-        let mut head = Head::EMPTY;
-        let mut entries = Vec::new();
-        let mut parts = Vec::new();
-        for (index, (kind, events)) in batches.iter().enumerate() {
-            let (entry, next, key) = append_batch(
-                keys,
-                &head,
-                "user-1",
-                &account.key_id(),
-                &account.log_pk(),
-                100 * (index as u64 + 1),
-                *kind,
-                events,
-                &Secret::new([index as u8 + 1; 32]),
-            );
-            entries.push(entry);
-            parts.push(key);
-            head = next;
-        }
-        (entries, parts, head)
-    }
-
-    #[test]
-    fn an_entry_of_format_2_carries_its_kind_count_and_the_hashes_of_its_key() {
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        let (entries, parts, head) = chain_v2(&keys, &account);
-        assert_eq!(head.seq, 3);
-        let body_bytes = verify(&keys.sign_public(), purpose::LOG_ENTRY_V2, &entries[1]).unwrap();
-        let body: EntryBody = serde_json::from_slice(&body_bytes).unwrap();
-        assert_eq!(body.v, 2);
-        assert_eq!(body.node, keys.node());
-        assert_eq!(body.user_id, "user-1");
-        assert_eq!(body.key_id, account.key_id());
-        assert_eq!(body.seq, 2);
-        assert_eq!(body.prev, b64u(&parts[0].entry_hash));
-        assert_eq!(body.time_ms, 200);
-        assert_eq!(body.kind, "u");
-        assert_eq!(body.count, 3);
-        assert_eq!(parts[1].body_hash, body_hash(&body_bytes));
-        assert_eq!(
-            parts[1].fields(),
-            format!(
-                "00000000000000000002-0000000000200-u-003-{}",
-                account.key_id()
-            )
-        );
-        assert_eq!(
-            parts[1].entry_hash,
-            entry_hash_v2(
-                &parts[0].entry_hash,
-                &parts[1].body_hash,
-                &parts[1].fields()
-            )
-        );
-        assert_eq!(parts[0].kind, EntryKind::Control);
-        assert_eq!(parts[0].count, 1);
-        assert_eq!(parts[2].seq, 3);
-        assert_eq!(head.hash, parts[2].entry_hash);
-        // The body keys are in the order of section 7.1.
-        let text = String::from_utf8(body_bytes.clone()).unwrap();
-        let mut last = 0;
-        for key in [
-            "\"v\"",
-            "\"node\"",
-            "\"user_id\"",
-            "\"key_id\"",
-            "\"seq\"",
-            "\"prev\"",
-            "\"time_ms\"",
-            "\"kind\"",
-            "\"count\"",
-            "\"enc\"",
-            "\"ct\"",
-        ] {
-            let position = text.find(key).unwrap();
-            assert!(position >= last, "{key}");
-            last = position;
-        }
-        // An entry of format 2 is not accepted under the context of format 1, and the reverse.
-        assert!(verify(&keys.sign_public(), purpose::LOG_ENTRY, &entries[1]).is_err());
-        // The plaintext opens to the events in their order, and only with the log key.
-        let events = app::open_entry_v2(&account.log, &body_bytes).unwrap();
-        assert_eq!(events.len(), 3);
-        assert_eq!(events[2]["path"], "/gmail/v1/users/me/threads/2");
-        let other = app::derive_account_keys(&[0x34; 32]);
-        assert!(app::open_entry_v2(&other.log, &body_bytes).is_err());
-    }
-
-    #[test]
-    fn the_key_of_format_2_has_seven_parts_of_fixed_width_and_is_read_back() {
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        let (_, parts, _) = chain_v2(&keys, &account);
-        let prefix = chain_prefix("user-1", &keys.node());
-        let key = object_key_v2("user-1", &keys.node(), &parts[1]);
-        assert!(key.starts_with(&prefix));
-        assert_eq!(key.len(), prefix.len() + V2_LENGTH);
-        assert_eq!(
-            &key[prefix.len()..prefix.len() + 40],
-            "00000000000000000002-0000000000200-u-003"
-        );
-        assert_eq!(&key[prefix.len() + 41..prefix.len() + 57], account.key_id());
-        assert_eq!(
-            parse_object_key(&key, &prefix),
-            Some(ParsedKey::V2(parts[1].clone()))
-        );
-        // A key of format 1 is read by its shape.
-        let v1 = object_key("user-1", &keys.node(), 7, &[0xfb; 32]);
-        assert_eq!(
-            parse_object_key(&v1, &prefix),
-            Some(ParsedKey::V1 {
-                seq: 7,
-                hash: [0xfb; 32]
+            read_setting_name(KEY_ID, &key, &name),
+            Some(SettingRecord {
+                setting,
+                time_ms: 1_800_000_000_000
             })
         );
-        // Keys of another shape, another prefix, a seq of 0, a count outside the limit, a key
-        // id that is not hexadecimal and a hash that is not 32 bytes are left out.
-        assert_eq!(parse_object_key(&key, "v1/accounts/user-2/N/"), None);
-        assert_eq!(parse_object_key(&format!("{key}x"), &prefix), None);
-        assert_eq!(parse_object_key(&format!("{prefix}probe"), &prefix), None);
-        let zero = key.replacen("00000000000000000002", "00000000000000000000", 1);
-        assert_eq!(parse_object_key(&zero, &prefix), None);
-        let big = key.replacen("-u-003-", "-u-129-", 1);
-        assert_eq!(parse_object_key(&big, &prefix), None);
-        let none = key.replacen("-u-003-", "-u-000-", 1);
-        assert_eq!(parse_object_key(&none, &prefix), None);
-        let kind = key.replacen("-u-003-", "-x-003-", 1);
-        assert_eq!(parse_object_key(&kind, &prefix), None);
-        let hex = key.replacen(&account.key_id(), "0123456789ABCDEF", 1);
-        assert_eq!(parse_object_key(&hex, &prefix), None);
-        let mut padded = key.clone();
-        padded.replace_range(key.len() - 43.., &"=".repeat(43));
-        assert_eq!(parse_object_key(&padded, &prefix), None);
-        let v1_zero = object_key("user-1", &keys.node(), 0, &[0xfb; 32]);
-        assert_eq!(parse_object_key(&v1_zero, &prefix), None);
+        let off = setting_name(KEY_ID, &key, 5, &Setting::off(8), b"x").unwrap();
+        assert_eq!(
+            read_setting_name(KEY_ID, &key, &off).map(|record| record.setting),
+            Some(Setting::off(8))
+        );
+        // Another key, another tag, and a name of another family or key.
+        assert_eq!(
+            read_setting_name(KEY_ID, &Secret::new([1u8; 32]), &name),
+            None
+        );
+        let mut other_tag = name.clone();
+        other_tag.pop();
+        other_tag.push('A');
+        assert_eq!(read_setting_name(KEY_ID, &key, &other_tag), None);
+        assert_eq!(read_setting_name("0000000000000000", &key, &name), None);
+        assert_eq!(read_event_name(KEY_ID, &key, &name), None);
+        // A name with a valid tag over a front of another form is no record either.
+        let forged = |tail: &str| {
+            let front = format!("{}{tail}", family_prefix(KEY_ID, Family::Settings));
+            format!("{front}.{}", tag(&key, &front))
+        };
+        let hash = body_hash(b"x");
+        for tail in [
+            format!("8199999999999.7.on.31.{hash}"),
+            format!("8199999999999.7.on.0.{hash}"),
+            format!("8199999999999.7.off.1.{hash}"),
+            format!("8199999999999.07.on.30.{hash}"),
+            format!("8199999999999.0.on.30.{hash}"),
+            format!("8199999999999.9007199254740992.on.30.{hash}"),
+            format!("819999999999.7.on.30.{hash}"),
+            format!("8199999999999.7.maybe.30.{hash}"),
+            format!("8199999999999.7.on.30.{}", &hash[..42]),
+            format!("8199999999999.7.on.30.{hash}.extra"),
+        ] {
+            assert_eq!(
+                read_setting_name(KEY_ID, &key, &forged(&tail)),
+                None,
+                "{tail}"
+            );
+        }
+        assert!(read_setting_name(
+            KEY_ID,
+            &key,
+            &forged(&format!("8199999999999.9007199254740991.on.1.{hash}"))
+        )
+        .is_some());
+
+        let events = event_name(KEY_ID, &key, 9, &[("b", 2), ("a_1", 126)], b"y").unwrap();
+        assert_eq!(
+            read_event_name(KEY_ID, &key, &events),
+            Some(EventRecord {
+                time_ms: 9,
+                kinds: vec![("a_1".to_string(), 126), ("b".to_string(), 2)],
+                body_hash: body_hash(b"y"),
+            })
+        );
+        let refused: [&[(&str, usize)]; 7] = [
+            &[("a", 129)],
+            &[("a", 100), ("b", 29)],
+            &[("a", 0)],
+            &[("A", 1)],
+            &[("a-b", 1)],
+            &[("a", 1), ("a", 1)],
+            &[],
+        ];
+        for kinds in refused {
+            assert_eq!(
+                event_name(KEY_ID, &key, 9, kinds, b"y"),
+                Err(ProtocolError::Internal)
+            );
+        }
+        let forged_event = |tail: &str| {
+            let front = format!("{}{tail}", family_prefix(KEY_ID, Family::Events));
+            format!("{front}.{}", tag(&key, &front))
+        };
+        for tail in [
+            format!("9999999999990.b-1~a-1.{hash}"),
+            format!("9999999999990.a-1~a-1.{hash}"),
+            format!("9999999999990.a-01.{hash}"),
+            format!("9999999999990.a-129.{hash}"),
+            format!("9999999999990.a-100~b-29.{hash}"),
+            format!("9999999999990.a.{hash}"),
+        ] {
+            assert_eq!(
+                read_event_name(KEY_ID, &key, &forged_event(&tail)),
+                None,
+                "{tail}"
+            );
+        }
+    }
+
+    fn record(gen: u64, on: bool, days: u8, time_ms: u64) -> SettingRecord {
+        SettingRecord {
+            setting: Setting { gen, on, days },
+            time_ms,
+        }
     }
 
     #[test]
-    fn the_keys_of_a_chain_of_format_2_verify_it_without_its_objects() {
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        let (entries, parts, head) = chain_v2(&keys, &account);
-        let signed = signed_head(&keys, "user-1", &head, "bm9uY2U", 400, false);
-        let public = keys.sign_public();
-        assert_eq!(
-            app::verify_index(
-                &public,
-                "user-1",
-                &Head::EMPTY,
-                &parts,
-                &signed,
-                Some("bm9uY2U")
-            ),
-            Ok(head)
-        );
-        // From a later checkpoint.
-        let checkpoint = Head {
-            seq: 1,
-            hash: parts[0].entry_hash,
-        };
-        assert_eq!(
-            app::verify_index(
-                &public,
-                "user-1",
-                &checkpoint,
-                &parts[1..],
-                &signed,
-                Some("bm9uY2U")
-            ),
-            Ok(head)
-        );
-        // A gap in the middle, a listing that ends early, a key whose hash does not follow,
-        // and a second key of the same seq that satisfies the equation.
-        let without_middle = [parts[0].clone(), parts[2].clone()];
-        assert_eq!(
-            app::verify_index(
-                &public,
-                "user-1",
-                &Head::EMPTY,
-                &without_middle,
-                &signed,
-                Some("bm9uY2U")
-            ),
-            Err(IndexError::Gap { seq: 2 })
-        );
-        assert_eq!(
-            app::verify_index(
-                &public,
-                "user-1",
-                &Head::EMPTY,
-                &parts[..2],
-                &signed,
-                Some("bm9uY2U")
-            ),
-            Err(IndexError::Incomplete)
-        );
-        let mut altered = parts.clone();
-        altered[1].body_hash = [0x55; 32];
-        assert_eq!(
-            app::verify_index(
-                &public,
-                "user-1",
-                &Head::EMPTY,
-                &altered,
-                &signed,
-                Some("bm9uY2U")
-            ),
-            Err(IndexError::Broken { seq: 2 })
-        );
-        let mut forged = parts[1].clone();
-        forged.body_hash = body_hash(b"forged body");
-        forged.entry_hash =
-            entry_hash_v2(&parts[0].entry_hash, &forged.body_hash, &forged.fields());
-        let with_forged = [
-            parts[0].clone(),
-            parts[1].clone(),
-            forged.clone(),
-            parts[2].clone(),
+    fn the_setting_of_a_key_is_the_one_that_leaves_the_key_at_a_node_for_less() {
+        let now = 1_000 * DAY;
+        assert_eq!(current_setting(&[], now), None);
+        // The highest generation comes first.
+        let records = [
+            record(3, true, 30, now - 5 * DAY),
+            record(4, false, 0, now - DAY),
         ];
         assert_eq!(
-            app::verify_index(
-                &public,
-                "user-1",
-                &Head::EMPTY,
-                &with_forged,
-                &signed,
-                Some("bm9uY2U")
-            ),
-            Err(IndexError::Ambiguous { seq: 2 })
+            current_setting(&records, now),
+            Some(Current {
+                setting: Setting::off(4),
+                last_ms: now - DAY
+            })
         );
-        // A key with the hashes of the genuine one and other parts (another time, kind, count or
-        // key id) does not satisfy the equation: the parts are an input of the hash. The genuine
-        // key beside it is the one candidate, and the chain verifies.
-        for alter in [
-            |parts: &mut EntryParts| parts.time_ms += 1,
-            |parts: &mut EntryParts| parts.kind = EntryKind::Control,
-            |parts: &mut EntryParts| parts.count = 1,
-            |parts: &mut EntryParts| parts.key_id = "0123456789abcdef".to_string(),
-        ] {
-            let mut swapped = parts[1].clone();
-            alter(&mut swapped);
-            let with_swapped = [
-                parts[0].clone(),
-                swapped.clone(),
-                parts[1].clone(),
-                parts[2].clone(),
-            ];
-            assert_eq!(
-                app::verify_index(
-                    &public,
-                    "user-1",
-                    &Head::EMPTY,
-                    &with_swapped,
-                    &signed,
-                    Some("bm9uY2U")
-                ),
-                Ok(head)
-            );
-            let swapped_alone = [parts[0].clone(), swapped, parts[2].clone()];
-            assert_eq!(
-                app::verify_index(
-                    &public,
-                    "user-1",
-                    &Head::EMPTY,
-                    &swapped_alone,
-                    &signed,
-                    Some("bm9uY2U")
-                ),
-                Err(IndexError::Broken { seq: 2 })
-            );
-        }
-        // The objects decide an ambiguous seq: the genuine key has an object that verifies,
-        // the forged key has none that does.
-        let cursor = Head {
-            seq: 1,
-            hash: parts[0].entry_hash,
-        };
-        assert!(
-            app::verify_entry_v2(&public, "user-1", &parts[1], Some(&cursor), &entries[1]).is_ok()
+        // Of one generation: off before on.
+        let records = [record(5, true, 30, now), record(5, false, 0, now - DAY)];
+        assert_eq!(
+            current_setting(&records, now).unwrap().setting,
+            Setting::off(5)
+        );
+        // Of one generation, both on: the shorter period.
+        let records = [record(5, true, 30, now), record(5, true, 7, now - DAY)];
+        assert_eq!(
+            current_setting(&records, now),
+            Some(Current {
+                setting: Setting::on(5, 7),
+                last_ms: now - DAY
+            })
+        );
+        // The latest record of the same setting gives last_ms.
+        let records = [
+            record(5, true, 7, now - 400 * DAY),
+            record(5, true, 7, now - 3 * DAY),
+            record(5, true, 30, now),
+        ];
+        assert_eq!(
+            current_setting(&records, now),
+            Some(Current {
+                setting: Setting::on(5, 7),
+                last_ms: now - 3 * DAY
+            })
+        );
+        assert_eq!(top_setting(&records), Some(Setting::on(5, 7)));
+    }
+
+    #[test]
+    fn a_record_of_on_counts_for_364_days_and_a_record_of_off_until_it_is_gone() {
+        let made = 10 * DAY;
+        let on = [record(9, true, 30, made)];
+        assert_eq!(
+            current_setting(&on, made + 364 * DAY - 1).unwrap().setting,
+            Setting::on(9, 30)
         );
         assert_eq!(
-            app::verify_entry_v2(&public, "user-1", &forged, Some(&cursor), &entries[1]),
-            Err(ChainError::Broken)
+            current_setting(&on, made + 364 * DAY),
+            Some(Current {
+                setting: Setting::off(9),
+                last_ms: made
+            })
         );
-        // A chain that does not reach the head, and a head of another nonce.
-        let other_head = signed_head(
-            &keys,
-            "user-1",
-            &Head {
-                seq: 3,
-                hash: [9; 32],
-            },
-            "bm9uY2U",
-            400,
-            false,
+        let off = [record(9, false, 0, made)];
+        assert_eq!(
+            current_setting(&off, made + 365 * DAY).unwrap().setting,
+            Setting::off(9)
+        );
+        // A clock of a reader behind the time of the record does not lapse a setting.
+        assert_eq!(
+            current_setting(&on, made - DAY).unwrap().setting,
+            Setting::on(9, 30)
+        );
+        // Renewal: on, and the latest record older than 7 days.
+        let current = current_setting(&on, made + 7 * DAY).unwrap();
+        assert!(!current.is_due_for_renewal(made + 7 * DAY));
+        assert!(current.is_due_for_renewal(made + 7 * DAY + 1));
+        assert!(!current_setting(&off, made + 30 * DAY)
+            .unwrap()
+            .is_due_for_renewal(made + 30 * DAY));
+    }
+
+    #[test]
+    fn the_setting_records_of_a_key_are_the_names_with_its_form_and_its_tag() {
+        let key = name_key();
+        let names = [
+            setting_name(KEY_ID, &key, 100, &Setting::on(2, 30), b"a").unwrap(),
+            setting_name(KEY_ID, &key, 200, &Setting::off(3), b"b").unwrap(),
+            // Written by whoever can write to the bucket: no tag of this key.
+            setting_name(
+                KEY_ID,
+                &Secret::new([7u8; 32]),
+                300,
+                &Setting::on(9, 30),
+                b"c",
+            )
+            .unwrap(),
+            format!("{}garbage", family_prefix(KEY_ID, Family::Settings)),
+            event_name(KEY_ID, &key, 100, &[("a", 1)], b"a").unwrap(),
+        ];
+        let mut listed: Vec<&str> = names.iter().map(String::as_str).collect();
+        listed.push(names[0].as_str());
+        let records = setting_records(KEY_ID, &key, listed);
+        assert_eq!(
+            records,
+            vec![record(2, true, 30, 100), record(3, false, 0, 200)]
         );
         assert_eq!(
-            app::verify_index(
-                &public,
-                "user-1",
-                &Head::EMPTY,
-                &parts,
-                &other_head,
-                Some("bm9uY2U")
-            ),
-            Err(IndexError::Broken { seq: 3 })
-        );
-        assert_eq!(
-            app::verify_index(
-                &public,
-                "user-1",
-                &Head::EMPTY,
-                &parts,
-                &signed,
-                Some("b3RoZXI")
-            ),
-            Err(IndexError::Head)
+            current_setting(&records, 300).unwrap().setting,
+            Setting::off(3)
         );
     }
 
     #[test]
-    fn an_entry_of_format_2_is_verified_against_its_key_and_its_predecessor() {
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        let (entries, parts, _) = chain_v2(&keys, &account);
-        let public = keys.sign_public();
-        let cursor = Head {
-            seq: 1,
-            hash: parts[0].entry_hash,
+    fn the_content_of_a_record_opens_with_the_log_decryption_key_only() {
+        let account = AccountKeys::derive(&[0x33; 32]);
+        let events = vec![
+            serde_json::json!({"t": "provider_request", "time_ms": 5, "host": "h"}),
+            serde_json::json!({"t": "later_kind", "time_ms": 6}),
+        ];
+        let body = seal_body(&account.log_pk(), &events, &[9u8; 32]).unwrap();
+        assert_eq!(open_body(account.log_private(), &body).unwrap(), events);
+        let other = AccountKeys::derive(&[0x34; 32]);
+        assert_eq!(
+            open_body(other.log_private(), &body),
+            Err(ProtocolError::OpenFailed)
+        );
+        assert_eq!(
+            seal_body(&account.log_pk(), &[], &[9u8; 32]),
+            Err(ProtocolError::Internal)
+        );
+        let many = vec![serde_json::json!({"t": "a", "time_ms": 1}); 129];
+        assert_eq!(
+            seal_body(&account.log_pk(), &many, &[9u8; 32]),
+            Err(ProtocolError::Internal)
+        );
+        let long = vec![serde_json::json!({"t": "a", "time_ms": 1, "x": "y".repeat(1_048_576)})];
+        assert_eq!(
+            seal_body(&account.log_pk(), &long, &[9u8; 32]),
+            Err(ProtocolError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn a_list_request_is_verified_with_the_key_it_names() {
+        let account = AccountKeys::derive(&[0x33; 32]);
+        let signed = list_request(&account, &[5u8; 16], Family::Events, "", 0, 200);
+        let value = serde_json::to_value(&signed).unwrap();
+        let request = open_list_request(&value).unwrap();
+        assert_eq!(request.sign_pk, account.sign_pk());
+        assert_eq!(request.key_id(), account.key_id());
+        assert_eq!(request.family, Family::Events);
+        assert_eq!(request.max_names, 200);
+
+        // Signed by another key than the one the body names.
+        let other = AccountKeys::derive(&[0x34; 32]);
+        let mut forged = signed.clone();
+        forged.sig = other
+            .sign(purpose::LIST_REQUEST, &b64u_decode(&signed.body).unwrap())
+            .sig;
+        assert_eq!(
+            open_list_request(&serde_json::to_value(&forged).unwrap()),
+            Err(ProtocolError::BadSignature)
+        );
+        // A body of another form, signed by its key.
+        let resign = |change: fn(&mut Value)| {
+            let mut body: Value =
+                serde_json::from_slice(&b64u_decode(&signed.body).unwrap()).unwrap();
+            change(&mut body);
+            let signed = account.sign(purpose::LIST_REQUEST, &to_json(&body));
+            open_list_request(&serde_json::to_value(&signed).unwrap())
         };
-        let body =
-            app::verify_entry_v2(&public, "user-1", &parts[1], Some(&cursor), &entries[1]).unwrap();
-        assert_eq!((body.seq, body.count, body.kind.as_str()), (2, 3, "u"));
-        // Without a predecessor the link is not checked (the screen reads one entry).
-        assert!(app::verify_entry_v2(&public, "user-1", &parts[1], None, &entries[1]).is_ok());
-        // The key names another kind, count, key id or time than the body: not this entry.
-        for alter in [
-            |parts: &mut EntryParts| parts.kind = EntryKind::Control,
-            |parts: &mut EntryParts| parts.count = 2,
-            |parts: &mut EntryParts| parts.key_id = "0123456789abcdef".to_string(),
-            |parts: &mut EntryParts| parts.time_ms += 1,
-            |parts: &mut EntryParts| parts.seq = 3,
+        assert_eq!(
+            resign(|body| body["v"] = serde_json::json!(3)),
+            Err(ProtocolError::UnsupportedVersion)
+        );
+        for change in [
+            (|body: &mut Value| body["max_names"] = serde_json::json!(0)) as fn(&mut Value),
+            |body| body["max_names"] = serde_json::json!(5_001),
+            |body| body["family"] = serde_json::json!("x"),
+            |body| body["type"] = serde_json::json!("list"),
+            |body| body["nonce"] = serde_json::json!("AQID"),
+            |body| body["after"] = serde_json::json!("a\nb"),
+            |body| body["until_ms"] = serde_json::json!(-1),
         ] {
-            let mut altered = parts[1].clone();
-            alter(&mut altered);
-            assert_eq!(
-                app::verify_entry_v2(&public, "user-1", &altered, Some(&cursor), &entries[1]),
-                Err(ChainError::Broken)
-            );
+            assert_eq!(resign(change), Err(ProtocolError::InvalidRequest));
         }
-        // Another predecessor, another account, another node, an entry of format 1.
         assert_eq!(
-            app::verify_entry_v2(
-                &public,
-                "user-1",
-                &parts[1],
-                Some(&Head::EMPTY),
-                &entries[1]
-            ),
-            Err(ChainError::Broken)
+            open_list_request(&serde_json::json!({"body": "e30"})),
+            Err(ProtocolError::InvalidRequest)
         );
-        assert_eq!(
-            app::verify_entry_v2(&public, "user-2", &parts[1], Some(&cursor), &entries[1]),
-            Err(ChainError::Broken)
-        );
+    }
+
+    #[test]
+    fn a_node_signs_the_names_it_read_in_byte_order_and_each_once() {
+        let account = AccountKeys::derive(&[0x33; 32]);
+        let node = NodeKeys::from_random(&[0x11; 32], &[0x22; 32]);
+        let signed = list_request(&account, &[5u8; 16], Family::Settings, "", 0, 100);
+        let request = open_list_request(&serde_json::to_value(&signed).unwrap()).unwrap();
+        let names = vec!["b".to_string(), "a".to_string(), "b".to_string()];
+        let statement = list_statement(&node, &request, &names, true, 77);
+        let list = open_list_statement(&node.sign_public(), &statement).unwrap();
+        assert_eq!(list.names, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(list.nonce, b64u(&[5u8; 16]));
+        assert_eq!(list.key_id, account.key_id());
+        assert_eq!(list.family, "s");
+        assert!(list.complete);
+        assert_eq!(list.time_ms, 77);
         let other = NodeKeys::from_random(&[0x12; 32], &[0x22; 32]);
         assert_eq!(
-            app::verify_entry_v2(
-                &other.sign_public(),
-                "user-1",
-                &parts[1],
-                Some(&cursor),
-                &entries[1]
-            ),
-            Err(ChainError::Broken)
-        );
-        let (v1, _) = append(
-            &keys,
-            &Head::EMPTY,
-            "user-1",
-            &account.key_id(),
-            &account.log_pk(),
-            100,
-            &json!({"t": "grant_revoked"}),
-            &Secret::new([7; 32]),
-        );
-        assert_eq!(
-            app::verify_entry_v2(&public, "user-1", &parts[0], None, &v1),
-            Err(ChainError::Broken)
+            open_list_statement(&other.sign_public(), &statement),
+            Err(ProtocolError::BadSignature)
         );
     }
 
     #[test]
-    fn the_kind_of_an_event_is_the_kind_of_its_entry() {
-        for t in CONTROL_EVENTS {
-            assert_eq!(EntryKind::of_event(t), Some(EntryKind::Control));
-        }
-        for t in USE_EVENTS {
-            assert_eq!(EntryKind::of_event(t), Some(EntryKind::Use));
-        }
-        assert_eq!(EntryKind::of_event("head"), None);
-        assert_eq!(EntryKind::parse('c'), Some(EntryKind::Control));
-        assert_eq!(EntryKind::parse('u'), Some(EntryKind::Use));
-        assert_eq!(EntryKind::parse('x'), None);
-        assert_eq!(EntryKind::Control.letter(), 'c');
-        assert_eq!(EntryKind::Use.letter(), 'u');
-    }
-
-    #[test]
-    #[should_panic(expected = "a control entry holds one event")]
-    fn a_control_entry_holds_one_event() {
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        append_batch(
-            &keys,
-            &Head::EMPTY,
-            "user-1",
-            &account.key_id(),
-            &account.log_pk(),
-            1,
-            EntryKind::Control,
-            &[json!({"t": "grant_revoked"}), json!({"t": "grant_revoked"})],
-            &Secret::new([1; 32]),
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "an entry holds 1 to 128 events")]
-    fn an_entry_holds_at_most_128_events() {
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        let events: Vec<serde_json::Value> =
-            (0..129).map(|_| json!({"t": "totp_issued"})).collect();
-        append_batch(
-            &keys,
-            &Head::EMPTY,
-            "user-1",
-            &account.key_id(),
-            &account.log_pk(),
-            1,
-            EntryKind::Use,
-            &events,
-            &Secret::new([1; 32]),
-        );
-    }
-
-    /// The parts of the key of a use entry of two events.
-    fn use_key() -> EntryKey {
-        EntryKey {
-            time_ms: 1_790_000_000_000,
-            node: b64u(&[0x4e; 32]),
-            seq: 7,
-            label: EntryLabel::Use(2),
-            key_id: "0123456789abcdef".to_string(),
-            body_hash: [0xfb; 32],
-        }
-    }
-
-    #[test]
-    fn the_key_of_an_entry_of_format_3_starts_with_the_time_counted_down() {
-        let key = use_key();
-        let node = b64u(&[0x4e; 32]);
-        let hash = "-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s";
-        assert_eq!(
-            object_key_v3("user-1", &key),
-            format!("a3/user-1/u/8209999999999.{node}.7.2.0123456789abcdef.{hash}")
-        );
-        let control = EntryKey {
-            label: EntryLabel::Control("grant_accepted".to_string()),
-            seq: 1,
-            ..key.clone()
-        };
-        assert_eq!(
-            object_key_v3("user-1", &control),
-            format!("a3/user-1/c/8209999999999.{node}.1.grant_accepted.0123456789abcdef.{hash}")
-        );
-        assert_eq!((control.kind(), control.count()), (EntryKind::Control, 1));
-        assert_eq!((key.kind(), key.count()), (EntryKind::Use, 2));
-        // The first part has 13 digits at every time, so the keys of one prefix sort by time
-        // alone, the latest first.
-        assert_eq!((rtime(0), rtime(RTIME_MAX)), (RTIME_MAX, 0));
-        let at = |time_ms: u64| {
-            object_key_v3(
-                "u",
-                &EntryKey {
-                    time_ms,
-                    ..use_key()
-                },
-            )
-        };
-        assert!(at(0).starts_with("a3/u/u/9999999999999."));
-        assert!(at(RTIME_MAX).starts_with("a3/u/u/0000000000000."));
-        assert!(at(2_000) < at(1_999) && at(1_999) < at(1));
-        // A key reads back to its parts, also for a `user_id` that holds the separators.
-        for user_id in ["user-1", "a/b", "a.b", "사용자 1", "a3/x/c"] {
-            for parts in [&key, &control] {
-                let text = object_key_v3(user_id, parts);
-                assert_eq!(parse_object_key_v3(&text, user_id).as_ref(), Some(parts));
-            }
-        }
-    }
-
-    #[test]
-    fn a_key_of_another_shape_is_not_a_key_of_format_3() {
-        let key = object_key_v3("user-1", &use_key());
-        assert!(parse_object_key_v3(&key, "user-1").is_some());
-        let node = b64u(&[0x4e; 32]);
-        let hash = b64u(&[0xfb; 32]);
-        let with = |rest: &str| format!("a3/user-1/u/{rest}");
-        for other in [
-            // Another account, another prefix, another kind letter.
-            key.replacen("user-1", "user-2", 1),
-            key.replacen("a3/", "a4/", 1),
-            key.replacen("/u/", "/x/", 1),
-            // A part too few and a part too many.
-            with(&format!("8209999999999.{node}.7.2.0123456789abcdef")),
-            with(&format!(
-                "8209999999999.{node}.7.2.0123456789abcdef.{hash}.x"
-            )),
-            // A time of other than 13 digits.
-            with(&format!("820999999999.{node}.7.2.0123456789abcdef.{hash}")),
-            with(&format!(
-                "82099999999990.{node}.7.2.0123456789abcdef.{hash}"
-            )),
-            with(&format!("82099999x9999.{node}.7.2.0123456789abcdef.{hash}")),
-            // A node that is not the b64u of 32 bytes.
-            with(&format!("8209999999999.NODE.7.2.0123456789abcdef.{hash}")),
-            // A `seq` of 0, with a zero in front, with a sign.
-            with(&format!("8209999999999.{node}.0.2.0123456789abcdef.{hash}")),
-            with(&format!(
-                "8209999999999.{node}.07.2.0123456789abcdef.{hash}"
-            )),
-            with(&format!(
-                "8209999999999.{node}.+7.2.0123456789abcdef.{hash}"
-            )),
-            // A `count` of 0 and one above the cap of an entry.
-            with(&format!("8209999999999.{node}.7.0.0123456789abcdef.{hash}")),
-            with(&format!(
-                "8209999999999.{node}.7.129.0123456789abcdef.{hash}"
-            )),
-            // A `key_id` of another length, and one in upper case.
-            with(&format!("8209999999999.{node}.7.2.0123456789abcde.{hash}")),
-            with(&format!("8209999999999.{node}.7.2.0123456789ABCDEF.{hash}")),
-            // A hash of another length, and a second way to write the same 32 bytes.
-            with(&format!(
-                "8209999999999.{node}.7.2.0123456789abcdef.{}",
-                &hash[..42]
-            )),
-            with(&format!(
-                "8209999999999.{node}.7.2.0123456789abcdef.{}t",
-                &hash[..42]
-            )),
-        ] {
-            assert_eq!(parse_object_key_v3(&other, "user-1"), None, "{other}");
-        }
-        // The event name of a control key: lower-case letters, digits and `_`, 1 to 64.
-        let control = |event: &str| {
-            format!("a3/user-1/c/8209999999999.{node}.1.{event}.0123456789abcdef.{hash}")
-        };
-        for event in ["grant_accepted", "a", "event_2", &"e".repeat(64)] {
-            assert!(
-                parse_object_key_v3(&control(event), "user-1").is_some(),
-                "{event}"
-            );
-        }
-        for event in [
-            "",
-            "Grant",
-            "grant-accepted",
-            "grant accepted",
-            &"e".repeat(65),
-        ] {
-            assert_eq!(
-                parse_object_key_v3(&control(event), "user-1"),
-                None,
-                "{event}"
-            );
-        }
-        // A key of the two earlier formats is no key of format 3, and the reverse.
-        let earlier = object_key("user-1", &node, 7, &[0xfb; 32]);
-        assert_eq!(parse_object_key_v3(&earlier, "user-1"), None);
-        assert_eq!(parse_object_key(&key, &chain_prefix("user-1", &node)), None);
-    }
-
-    #[test]
-    fn an_entry_of_format_3_carries_the_hash_of_the_body_before_it() {
-        let keys = node();
-        let account = app::derive_account_keys(&[0x33; 32]);
-        let append = |last: &Last, kind: EntryKind, events: &[serde_json::Value]| {
-            append_v3(
-                &keys,
-                last,
-                "user-1",
-                &account.key_id(),
-                &account.log_pk(),
-                5_000,
-                kind,
-                events,
-                &Secret::new([0x44; 32]),
-            )
-        };
-        let (first, last, key) = append(
-            &Last::NONE,
-            EntryKind::Control,
-            &[json!({"t": "grant_revoked", "time_ms": 5_000})],
-        )
-        .unwrap();
-        let body_bytes = verify(&keys.sign_public(), purpose::LOG_ENTRY_V3, &first).unwrap();
-        // The body has the keys of format 2 in their order, with the version 3.
-        let text = String::from_utf8(body_bytes.clone()).unwrap();
-        assert!(text.starts_with(&format!(
-            "{{\"v\":3,\"node\":\"{}\",\"user_id\":\"user-1\",\"key_id\":\"{}\",\"seq\":1,\"prev\":\"{}\",\"time_ms\":5000,\"kind\":\"c\",\"count\":1,\"enc\":\"",
-            keys.node(),
-            account.key_id(),
-            b64u(&[0u8; 32])
-        )));
-        assert_eq!(
-            last,
-            Last {
-                seq: 1,
-                body_hash: body_hash(&body_bytes)
-            }
-        );
-        assert_eq!(
-            key,
-            EntryKey {
-                time_ms: 5_000,
-                node: keys.node(),
-                seq: 1,
-                label: EntryLabel::Control("grant_revoked".to_string()),
-                key_id: account.key_id(),
-                body_hash: last.body_hash,
-            }
-        );
-        // A signature of format 3 does not verify as one of format 2.
-        assert!(verify(&keys.sign_public(), purpose::LOG_ENTRY_V2, &first).is_err());
-        let use_events = [
-            json!({"t": "secret_released", "time_ms": 5_000}),
-            json!({"t": "totp_issued", "time_ms": 5_000}),
-        ];
-        let (second, next, key) = append(&last, EntryKind::Use, &use_events).unwrap();
-        let body: EntryBody = serde_json::from_slice(
-            &verify(&keys.sign_public(), purpose::LOG_ENTRY_V3, &second).unwrap(),
-        )
-        .unwrap();
-        assert_eq!((body.seq, body.prev), (2, b64u(&last.body_hash)));
-        assert_eq!((next.seq, &key.label), (2, &EntryLabel::Use(2)));
-        // Only the log key of the grant opens it, to the events in their order.
-        let (_, bytes) = app::verify_entry_v3("user-1", &key, &second).unwrap();
-        assert_eq!(
-            app::open_entry_v3(&account.log, &bytes).unwrap(),
-            use_events
-        );
-        let other = app::derive_account_keys(&[0x34; 32]);
-        assert!(app::open_entry_v3(&other.log, &bytes).is_err());
-
-        // What is no entry: no event, too many events, a control entry of two events or of an
-        // event without a name, a plaintext above its cap, a time beyond the 13 digits of a
-        // key, and a log key HPKE cannot seal to. Nothing panics.
-        let event = json!({"t": "secret_released", "time_ms": 5_000});
-        assert!(append(&last, EntryKind::Use, &[]).is_none());
-        let many = vec![event.clone(); limits::ENTRY_EVENTS + 1];
-        assert!(append(&last, EntryKind::Use, &many).is_none());
-        assert!(append(&last, EntryKind::Use, &many[..limits::ENTRY_EVENTS]).is_some());
-        assert!(append(&last, EntryKind::Control, &many[..2]).is_none());
-        assert!(append(&last, EntryKind::Control, &[json!({"time_ms": 1})]).is_none());
-        assert!(append(&last, EntryKind::Control, &[json!({"t": "Not A Name"})]).is_none());
-        let large =
-            json!({"t": "secret_released", "context": "x".repeat(limits::ENTRY_PLAINTEXT_BYTES)});
-        assert!(append(&last, EntryKind::Use, &[large]).is_none());
-        let sealed = |time_ms: u64, log_pk: &[u8; 32]| {
-            append_v3(
-                &keys,
-                &last,
-                "user-1",
-                &account.key_id(),
-                log_pk,
-                time_ms,
-                EntryKind::Use,
-                std::slice::from_ref(&event),
-                &Secret::new([0x44; 32]),
-            )
-        };
-        assert!(sealed(RTIME_MAX, &account.log_pk()).is_some());
-        assert!(sealed(RTIME_MAX + 1, &account.log_pk()).is_none());
-        assert!(sealed(5_000, &[0u8; 32]).is_none());
-    }
-
-    #[test]
-    fn the_node_document_has_a_key_and_a_nonce_of_its_node() {
-        let keys = node();
-        assert_eq!(
-            node_document_key(&keys.node()),
-            format!("n3/{}", keys.node())
-        );
-        let nonce = node_document_nonce(&keys.sign_public());
-        let mut hasher = Sha256::new();
-        hasher.update(b"pickle.secure.v3.node-document\n");
-        hasher.update(keys.sign_public());
-        assert_eq!(nonce, <[u8; 32]>::from(hasher.finalize()));
-        assert_ne!(nonce, node_document_nonce(&[0u8; 32]));
-        // The object has the keys of an attestation response without the challenge, in order.
-        assert_eq!(
-            String::from_utf8(node_document("nitro", b"document", "NODE", "v2.4.0")).unwrap(),
-            r#"{"v":1,"platform":"nitro","document":"ZG9jdW1lbnQ","node":"NODE","release":"v2.4.0"}"#
-        );
+    fn the_range_of_a_list_ends_at_the_first_name_before_until_ms() {
+        assert_eq!(tail_time_ms("8205444474000.rest"), Some(1_794_555_525_999));
+        assert_eq!(tail_time_ms("garbage"), None);
+        assert_eq!(tail_time_ms("820544447400.rest"), None);
+        assert!(is_past_until("8205444474000.rest", 1_794_555_526_000));
+        assert!(!is_past_until("8205444474000.rest", 1_794_555_525_999));
+        assert!(!is_past_until("8205444474000.rest", 0));
+        assert!(!is_past_until("garbage", 5));
+        assert_eq!(rtime(1_794_555_525_999).as_deref(), Some("8205444474000"));
+        assert_eq!(rtime(limits::RTIME_MAX + 1), None);
     }
 }

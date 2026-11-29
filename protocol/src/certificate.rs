@@ -1,6 +1,6 @@
-//! The certificate of a release proof (protocol.md section 9): one element of DER, an X.509
-//! certificate as far as the verification of a release proof reads it, and the ECDSA
-//! signature of one certificate over another.
+//! The certificate of the proof of a release: one element of DER, an X.509 certificate as far
+//! as the verification of a proof reads it, and the ECDSA signature of one certificate over
+//! another.
 //!
 //! The reader takes a certificate in one form and refuses every other: an element of DER has
 //! a tag of one byte and its shortest length form, the parts of a certificate stand in their
@@ -8,9 +8,8 @@
 //! bytes of each part as they are encoded. Two certificates are compared by those bytes: the
 //! issuer name of one is the subject name of the other when the two encodings are equal.
 //!
-//! The secure program of the app reads a certificate by the same rules (`readCertificate` of
-//! `secure-program/secure-program.js`), and the cases of `protocol/vectors/release-proofs.json`
-//! hold both readers to the same verdicts.
+//! The secure program of the app reads a certificate by the same rules, and the cases of
+//! `protocol/vectors.json` hold both readers to the same verdicts.
 
 use ring::signature::{
     UnparsedPublicKey, VerificationAlgorithm, ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA384_ASN1,
@@ -258,7 +257,30 @@ pub(crate) fn ecdsa_verifies(
         .is_ok()
 }
 
-/// An X.509 certificate, as far as the verification of a release proof reads it.
+/// True when `spki_der` is the DER of the SubjectPublicKeyInfo of an ECDSA P-256 public key
+/// with an uncompressed point: the form of the key of a transparency log.
+pub fn is_p256_public_key(spki_der: &[u8]) -> bool {
+    matches!(ec_key(spki_der), Some((Curve::P256, _)))
+}
+
+/// True when `point` is the form of an uncompressed point of P-256: 65 bytes that begin with
+/// 0x04.
+pub fn is_p256_point(point: &[u8]) -> bool {
+    point.len() == 65 && point.first() == Some(&0x04)
+}
+
+/// True when `signature` (ASN.1 DER: two non-negative integers without unneeded bytes) is the
+/// ECDSA P-256 SHA-256 signature of the key with the uncompressed point `point` over
+/// `message`. A signature whose `s` is above half the order of the curve is a signature: the
+/// Secure Enclave of a Mac makes such signatures.
+pub fn p256_verifies(point: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    is_p256_point(point)
+        && UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, point)
+            .verify(message, signature)
+            .is_ok()
+}
+
+/// An X.509 certificate, as far as the verification of the proof of a release reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Certificate {
     /// The signed part (TBSCertificate), as it is encoded.

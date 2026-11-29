@@ -1,55 +1,54 @@
-//! The credential record (protocol.md section 6): one secret, encrypted under a key derived
-//! from the user key of one custody and bound to its own `id`.
+//! The credential record: one credential, encrypted under a key derived from the user key and
+//! bound to its own `id`, its account, its key, its kind and its provider.
+//!
+//! ```text
+//! record = JSON {"v":1,"id":<id>,"user_id":"...","key_id":"...","custody":"enclave","kind":"...",
+//!                "provider":"...","nonce":b64u(12 bytes),"ct":b64u}
+//! id     = b64u(16 random bytes)                                                  (22 characters)
+//! aad    = UTF-8("pickle.secure.v1.record\n1\n" + id + "\n" + user_id + "\n" + key_id + "\n"
+//!                + custody + "\n" + kind + "\n" + provider)
+//! ct     = ChaCha20-Poly1305(record key, nonce, aad, plaintext)   (ciphertext, then the 16-byte tag)
+//! ```
+//!
+//! The AAD binds the `id` of the record, the id of the account, the `key_id`, the kind and the
+//! provider to the ciphertext, so the operator domain cannot have a record used as the record
+//! of another account or of another provider. The form is the one of the records that exist:
+//! a record that was made before this structure opens with the same computation.
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::encoding::{b64u, b64u_decode};
-use crate::keys::{record_key, Custody};
+use crate::keys::{is_key_id, record_key};
 use crate::secret::Secret;
 use crate::{is_valid_name, limits, purpose, ProtocolError};
 
-/// How a credential is used (rule E6 of the egress policy).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum UseMode {
-    /// The node uses the value itself. The value never leaves the node.
-    EnclaveUse,
-    /// The node hands the value to the caller, after the log entry of that release is on the
-    /// chain.
-    Release,
-    /// The record says it itself: its plaintext lists the slots its value may be put into
-    /// ([`crate::vault_secret`]). A record with the slot `field` is released. A record with
-    /// slots of a request is used inside a node of the forward role, and no call hands its
-    /// value out.
-    BySlot,
-}
+/// The value of `custody` of every record. The field is part of the AAD, so it stays as it
+/// is. A node and the secure program open no record with another value and create none.
+pub const CUSTODY: &str = "enclave";
 
-/// The kinds of a record (protocol.md section 6). The kind is part of the AAD of a record, so
-/// a record that opens has the kind it names.
+/// The `provider` of every record of the vault.
+pub const VAULT_PROVIDER: &str = "vault";
+
+/// The `provider` of a record of kind `app_password`: the name of the mail service in the
+/// source of the node program.
+pub const MAIL_PROVIDER: &str = "naver_mail";
+
+/// The kinds of a record. The kind is part of the AAD of a record, so a record that opens has
+/// the kind it names.
 ///
-/// The kind says where the plaintext was made and how it is used:
-///
-/// | kind | the plaintext was made by | use mode | opened by |
+/// | kind | provider | plaintext (UTF-8 JSON) | made by |
 /// | --- | --- | --- | --- |
-/// | `oauth` | the node, from the response of a token address | enclave-use | `forward`, `refresh`, `revoke-token`, `oauth/merge` |
-/// | `oauth_imported` | the device of the account, from a token the operator domain held before it used this node | enclave-use | `forward`, `refresh`, `revoke-token` |
-/// | `vault_password` | the device of the account, or a node from a value its caller gave (`vault/store`) | release | `release` (field `password`) |
-/// | `vault_totp` | the device of the account | enclave-use (the seed stays, the code leaves) | `release` (field `totp`) |
-/// | `vault_card` | the device of the account | release | `release` (fields `card_number`, `card_cvc`) |
-/// | `vault_secret` | the device of the account, or a node from a value its caller gave (`vault/store`) | by the slots of the record | `release` (field `value`, for a record with the slot `field`), `vault/handoff` (for a record with slots of a request) |
-///
-/// No call takes a token from the caller and makes a record of it. A node creates a record
-/// of kind `oauth` from a token response it received itself, and writes an existing record of
-/// kind `oauth` or `oauth_imported` again after a refresh, under the same kind. The token of
-/// an `oauth_imported` record was known to the operator domain before the device encrypted
-/// it: such a record does not say that its token never left a node.
-///
-/// One call takes a value from the caller and makes a record of it: `vault/store`, for the
-/// kinds `vault_secret` and `vault_password`. The plaintext of that record says so
-/// (`"source":"operator"`), and a node writes no other source: a record a node made of a value
-/// of its caller is told apart from a record the device of the account made.
+/// | `oauth` | the name of a provider definition | `{"token":{token object},"obtained_ms":n}`, with `"client_id"` for a provider whose definition has the client `dynamic` | a node, from a token response it received itself |
+/// | `oauth_imported` | the name of a provider definition | as `oauth` | no component makes a new record of this kind. A refresh writes one again under the same kind |
+/// | `app_password` | `naver_mail` | `{"username":"...","password":"..."}` | the secure program, or a node from a value the operator domain gave it |
+/// | `vault_password` | `vault` | `{"value":"..."}`, with `"source":"operator"` when a node made it | the secure program, or a node from a value the operator domain gave it |
+/// | `vault_totp` | `vault` | `{"value":"<the seed in base32>"}` | the secure program |
+/// | `vault_card` | `vault` | `{"number":"...","cvc":"..."}` | the secure program |
+/// | `vault_secret` | `vault` | the plaintext of a named secret ([`crate::vault`]) | the secure program, or a node from a value the operator domain gave it |
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Oauth,
@@ -73,7 +72,7 @@ impl Kind {
         Kind::VaultSecret,
     ];
 
-    /// The name the protocol writes.
+    /// The name the record writes.
     pub const fn as_str(self) -> &'static str {
         match self {
             Kind::Oauth => "oauth",
@@ -90,22 +89,9 @@ impl Kind {
     pub fn parse(text: &str) -> Option<Kind> {
         Kind::ALL.into_iter().find(|kind| kind.as_str() == text)
     }
-
-    /// How a record of this kind is used.
-    pub const fn use_mode(self) -> UseMode {
-        match self {
-            Kind::Oauth | Kind::OauthImported | Kind::AppPassword | Kind::VaultTotp => {
-                UseMode::EnclaveUse
-            }
-            Kind::VaultPassword | Kind::VaultCard => UseMode::Release,
-            Kind::VaultSecret => UseMode::BySlot,
-        }
-    }
 }
 
-/// `record` = `JSON {"v":1,"id":<id>,"user_id":"...","key_id":"...","custody":"...",
-/// "kind":"...","provider":"...","nonce":b64u(12),"ct":b64u}`. `custody` names the custody of
-/// the user key that encrypted the record: `enclave` or `operator`.
+/// A credential record as it is carried.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub v: u8,
@@ -120,28 +106,30 @@ pub struct Record {
 }
 
 impl Record {
-    /// Reads a record from parsed JSON. A `v` other than the integer 1 is
-    /// `unsupported_version`. A missing or non-string field is `record_invalid`, and so is a
-    /// `ct` of more than [`limits::RECORD_CT_CHARS`] characters: a reader makes no copy of
-    /// such a record and does not open it. The length of a ciphertext says nothing of what
-    /// it holds, so this judgement needs no key. Keys the protocol does not define are
-    /// ignored.
-    pub fn from_value(value: &serde_json::Value) -> Result<Record, ProtocolError> {
+    /// Reads a record from parsed JSON and makes the checks of its outside
+    /// ([`Record::check_form`]). A `v` other than the integer 1 is `unsupported_version`. A
+    /// missing or non-string field is `record_invalid`, and so is a `ct` of more than
+    /// [`limits::RECORD_CT_CHARS`] characters: a reader makes no copy of such a record and
+    /// does not open it. Keys the protocol does not define are ignored.
+    pub fn from_value(value: &Value) -> Result<Record, ProtocolError> {
+        let record = Record::read(value)?;
+        record.check_form()?;
+        Ok(record)
+    }
+
+    fn read(value: &Value) -> Result<Record, ProtocolError> {
         let object = value.as_object().ok_or(ProtocolError::RecordInvalid)?;
-        if object.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+        if object.get("v").and_then(Value::as_u64) != Some(1) {
             return Err(ProtocolError::UnsupportedVersion);
         }
-        let ct_chars = object
-            .get("ct")
-            .and_then(serde_json::Value::as_str)
-            .map_or(0, str::len);
+        let ct_chars = object.get("ct").and_then(Value::as_str).map_or(0, str::len);
         if ct_chars > limits::RECORD_CT_CHARS {
             return Err(ProtocolError::RecordInvalid);
         }
         let text = |key: &str| {
             object
                 .get(key)
-                .and_then(serde_json::Value::as_str)
+                .and_then(Value::as_str)
                 .map(str::to_string)
                 .ok_or(ProtocolError::RecordInvalid)
         };
@@ -158,10 +146,65 @@ impl Record {
         })
     }
 
+    /// The record as JSON: the nine keys in the order the format writes them.
+    pub fn to_value(&self) -> Value {
+        serde_json::json!({
+            "v": self.v,
+            "id": self.id,
+            "user_id": self.user_id,
+            "key_id": self.key_id,
+            "custody": self.custody,
+            "kind": self.kind,
+            "provider": self.provider,
+            "nonce": self.nonce,
+            "ct": self.ct,
+        })
+    }
+
     /// The 16 bytes of the record `id`.
     pub fn id_bytes(&self) -> Result<[u8; 16], ProtocolError> {
         let bytes = b64u_decode(&self.id).map_err(|_| ProtocolError::RecordInvalid)?;
         <[u8; 16]>::try_from(bytes.as_slice()).map_err(|_| ProtocolError::RecordInvalid)
+    }
+
+    /// The 12 bytes of the nonce.
+    fn nonce_bytes(&self) -> Result<[u8; 12], ProtocolError> {
+        b64u_decode(&self.nonce)
+            .ok()
+            .and_then(|nonce| <[u8; 12]>::try_from(nonce).ok())
+            .ok_or(ProtocolError::RecordInvalid)
+    }
+
+    /// The kind of the record, when it is one this crate knows.
+    pub fn kind(&self) -> Option<Kind> {
+        Kind::parse(&self.kind)
+    }
+
+    /// The checks of the outside of a record, the ones that need no key:
+    ///
+    /// 1. `v` is 1. Otherwise `unsupported_version`.
+    /// 2. `id` is the base64url of 16 bytes, `nonce` the base64url of 12 bytes, `key_id` 16
+    ///    lower-case hexadecimal characters, `custody` is `enclave`, and `user_id`, `kind` and
+    ///    `provider` keep the rule of the names. Otherwise `record_invalid`.
+    ///
+    /// A node makes them before it looks for the delegation of the `key_id`, and compares
+    /// `user_id` with the account of the call between the two.
+    pub fn check_form(&self) -> Result<(), ProtocolError> {
+        if self.v != 1 {
+            return Err(ProtocolError::UnsupportedVersion);
+        }
+        self.id_bytes()?;
+        self.nonce_bytes()?;
+        if !is_key_id(&self.key_id)
+            || self.custody != CUSTODY
+            || !is_valid_name(&self.user_id)
+            || !is_valid_name(&self.kind)
+            || !is_valid_name(&self.provider)
+            || self.ct.len() > limits::RECORD_CT_CHARS
+        {
+            return Err(ProtocolError::RecordInvalid);
+        }
+        Ok(())
     }
 }
 
@@ -182,444 +225,242 @@ pub fn record_aad(
     .into_bytes()
 }
 
-fn is_key_id(text: &str) -> bool {
-    text.len() == 16
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-/// Opens a record with the user key of its custody and returns its plaintext.
-///
-/// Checks `v`, the form of every field and the AEAD tag. A `v` other than 1 is
-/// `unsupported_version`. Every other failure is `record_invalid`. The caller compares
-/// `user_id` with the account of the call, and `key_id` and `custody` with those of that
-/// account's grant, before calling this function (protocol.md section 6).
-pub fn open_record(
-    user_key: &[u8; 32],
-    record: &Record,
-) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
-    if record.v != 1 {
-        return Err(ProtocolError::UnsupportedVersion);
+impl Record {
+    /// Opens the record with the user key and returns its plaintext.
+    ///
+    /// Makes the checks of [`Record::check_form`] and verifies the AEAD tag. A `v` other than
+    /// 1 is `unsupported_version`. Every other failure is `record_invalid`, and so is a
+    /// plaintext of more than 65,536 bytes. The caller compares `user_id` with the account of
+    /// the call and finds the delegation of `key_id` before it calls this function, and judges
+    /// the kind after it.
+    pub fn open(&self, user_key: &Secret<[u8; 32]>) -> Result<Secret<Vec<u8>>, ProtocolError> {
+        self.check_form()?;
+        let id = self.id_bytes()?;
+        let nonce = self.nonce_bytes()?;
+        let ct = b64u_decode(&self.ct).map_err(|_| ProtocolError::RecordInvalid)?;
+        if ct.len() > limits::RECORD_PLAINTEXT_BYTES + 16 {
+            return Err(ProtocolError::RecordInvalid);
+        }
+        let key = record_key(user_key.expose_secret(), &id);
+        let aad = record_aad(
+            &self.id,
+            &self.user_id,
+            &self.key_id,
+            &self.custody,
+            &self.kind,
+            &self.provider,
+        );
+        let mut plaintext = ChaCha20Poly1305::new(Key::from_slice(key.as_slice()))
+            .decrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &ct,
+                    aad: &aad,
+                },
+            )
+            .map(Zeroizing::new)
+            .map_err(|_| ProtocolError::RecordInvalid)?;
+        Ok(Secret::new(std::mem::take(&mut *plaintext)))
     }
-    let id = record.id_bytes()?;
-    if !is_valid_name(&record.user_id)
-        || !is_valid_name(&record.kind)
-        || !is_valid_name(&record.provider)
-        || !is_key_id(&record.key_id)
-        || Custody::parse(&record.custody).is_none()
-    {
-        return Err(ProtocolError::RecordInvalid);
+
+    /// Creates a record: `ct` = `ChaCha20-Poly1305(record key, nonce, aad, plaintext)`, the
+    /// ciphertext followed by the 16-byte tag. `id` and `nonce` are fresh random bytes.
+    /// Writing the same `id` again (a token refresh) uses a new nonce and keeps `id`, `kind`
+    /// and `provider`.
+    ///
+    /// A secret leaves a node by this function as the ciphertext of a record, encrypted under
+    /// a key derived from the user key. A `user_id` or a provider that breaks the rule of the
+    /// names, a `key_id` of another form and a plaintext of more than 65,536 bytes are
+    /// `record_invalid`: no such record is made.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal(
+        user_key: &Secret<[u8; 32]>,
+        id: &[u8; 16],
+        nonce: &[u8; 12],
+        user_id: &str,
+        key_id: &str,
+        kind: Kind,
+        provider: &str,
+        plaintext: &Secret<Vec<u8>>,
+    ) -> Result<Record, ProtocolError> {
+        if !is_valid_name(user_id)
+            || !is_valid_name(provider)
+            || !is_key_id(key_id)
+            || plaintext.expose_secret().len() > limits::RECORD_PLAINTEXT_BYTES
+        {
+            return Err(ProtocolError::RecordInvalid);
+        }
+        let id_text = b64u(id);
+        let key = record_key(user_key.expose_secret(), id);
+        let aad = record_aad(&id_text, user_id, key_id, CUSTODY, kind.as_str(), provider);
+        let ct = ChaCha20Poly1305::new(Key::from_slice(key.as_slice()))
+            .encrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: plaintext.expose_secret(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| ProtocolError::RecordInvalid)?;
+        Ok(Record {
+            v: 1,
+            id: id_text,
+            user_id: user_id.to_string(),
+            key_id: key_id.to_string(),
+            custody: CUSTODY.to_string(),
+            kind: kind.as_str().to_string(),
+            provider: provider.to_string(),
+            nonce: b64u(nonce),
+            ct: b64u(&ct),
+        })
     }
-    // The nonce is twelve bytes: a value of another length is no nonce of this cipher.
-    let nonce: [u8; 12] = b64u_decode(&record.nonce)
-        .ok()
-        .and_then(|nonce| nonce.try_into().ok())
-        .ok_or(ProtocolError::RecordInvalid)?;
-    let ct = b64u_decode(&record.ct).map_err(|_| ProtocolError::RecordInvalid)?;
-    let key = record_key(user_key, &id);
-    let aad = record_aad(
-        &record.id,
-        &record.user_id,
-        &record.key_id,
-        &record.custody,
-        &record.kind,
-        &record.provider,
-    );
-    ChaCha20Poly1305::new(Key::from_slice(key.as_slice()))
-        .decrypt(
-            &Nonce::from(nonce),
-            Payload {
-                msg: &ct,
-                aad: &aad,
-            },
-        )
-        .map(Zeroizing::new)
-        .map_err(|_| ProtocolError::RecordInvalid)
-}
-
-/// Creates a record: `ct` = `ChaCha20-Poly1305(record key, nonce, aad, plaintext)`, the
-/// ciphertext followed by the 16-byte tag. `user_key` is the user key of `custody`. `id` and
-/// `nonce` are fresh random bytes. Writing the same `id` again (a token refresh) uses a new
-/// nonce and keeps `id`, `kind` and `provider`.
-#[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::expect_used,
-    reason = "the cipher refuses a plaintext of more than 2^38 bytes and nothing else: the \
-              plaintext of a record is a token response or a vault value, far below that"
-)]
-pub fn seal_record(
-    user_key: &[u8; 32],
-    id: &[u8; 16],
-    nonce: &[u8; 12],
-    user_id: &str,
-    key_id: &str,
-    custody: Custody,
-    kind: &str,
-    provider: &str,
-    plaintext: &[u8],
-) -> Record {
-    let id_text = b64u(id);
-    let key = record_key(user_key, id);
-    let aad = record_aad(&id_text, user_id, key_id, custody.as_str(), kind, provider);
-    let ct = ChaCha20Poly1305::new(Key::from_slice(key.as_slice()))
-        .encrypt(
-            Nonce::from_slice(nonce),
-            Payload {
-                msg: plaintext,
-                aad: &aad,
-            },
-        )
-        .expect("a record plaintext is far below the ChaCha20-Poly1305 length limit");
-    Record {
-        v: 1,
-        id: id_text,
-        user_id: user_id.to_string(),
-        key_id: key_id.to_string(),
-        custody: custody.as_str().to_string(),
-        kind: kind.to_string(),
-        provider: provider.to_string(),
-        nonce: b64u(nonce),
-        ct: b64u(&ct),
-    }
-}
-
-/// Opens a record with a user key the node holds. The plaintext is a secret.
-///
-/// The checks and the failures are those of [`open_record`].
-pub fn open(
-    user_key: &Secret<[u8; 32]>,
-    record: &Record,
-) -> Result<Secret<Vec<u8>>, ProtocolError> {
-    let mut plaintext = open_record(user_key.expose_secret(), record)?;
-    Ok(Secret::new(std::mem::take(&mut *plaintext)))
-}
-
-/// Creates a record from a secret plaintext with a user key the node holds.
-///
-/// This function is sink K1 of the egress policy: a secret leaves the node as the ciphertext
-/// of a record, encrypted under a key derived from the user key, with an AAD that binds `id`,
-/// `user_id`, `key_id`, `custody`, `kind` and `provider`.
-#[allow(clippy::too_many_arguments)]
-pub fn seal(
-    user_key: &Secret<[u8; 32]>,
-    id: &[u8; 16],
-    nonce: &[u8; 12],
-    user_id: &str,
-    key_id: &str,
-    custody: Custody,
-    kind: Kind,
-    provider: &str,
-    plaintext: &Secret<Vec<u8>>,
-) -> Record {
-    seal_record(
-        user_key.expose_secret(),
-        id,
-        nonce,
-        user_id,
-        key_id,
-        custody,
-        kind.as_str(),
-        provider,
-        plaintext.expose_secret(),
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoding::to_json;
+    use crate::encoding::b64u_decode_array;
 
-    const USER_KEY: [u8; 32] = [0x21; 32];
-    const KEY_ID: &str = "0123456789abcdef";
+    // The record of the test vectors of the node release v2.3.0: a record that was made before
+    // this structure opens with this computation.
+    fn deployed() -> (Secret<[u8; 32]>, Record) {
+        let user_key =
+            b64u_decode_array::<32>("MxvlePlwYJVP6wc5oHueSG3ctjyZ1kLhTNfFYTpOHd4").unwrap();
+        let record = Record::from_value(&serde_json::json!({
+            "v": 1,
+            "id": "ARUgUDnTSlTyTpffFFUt0w",
+            "user_id": "user-7f3a",
+            "key_id": "7d611cd02ac17c7e",
+            "custody": "enclave",
+            "kind": "vault_card",
+            "provider": "vault",
+            "nonce": "cHC-OgyJUj0_hgZz",
+            "ct": "kbMxkDEP-omxRjATel0_o6le_lpHIyeOubFE89MSSbAQkWjgYnUV3sA6czPQ29aXiQgMt90RtpLn",
+        }))
+        .unwrap();
+        (Secret::new(user_key), record)
+    }
 
-    fn sample() -> Record {
-        seal_record(
-            &USER_KEY,
-            &[0x31; 16],
-            &[0x41; 12],
-            "user-1",
-            KEY_ID,
-            Custody::Enclave,
-            "vault_password",
-            "vault",
-            b"{\"value\":\"hunter2\"}",
+    #[test]
+    fn a_deployed_record_opens_and_is_written_again_byte_for_byte() {
+        let (user_key, record) = deployed();
+        let plaintext = record.open(&user_key).unwrap();
+        assert_eq!(
+            plaintext.expose_secret().as_slice(),
+            br#"{"number":"4242424242424242","cvc":"123"}"#
+        );
+        let again = Record::seal(
+            &user_key,
+            &record.id_bytes().unwrap(),
+            &b64u_decode_array::<12>(&record.nonce).unwrap(),
+            &record.user_id,
+            &record.key_id,
+            Kind::VaultCard,
+            &record.provider,
+            &plaintext,
         )
+        .unwrap();
+        assert_eq!(again, record);
+        assert_eq!(Record::from_value(&record.to_value()).unwrap(), record);
     }
 
     #[test]
-    fn a_record_round_trips() {
-        let record = sample();
-        assert_eq!(record.id.len(), 22);
-        assert_eq!(record.nonce.len(), 16);
-        assert_eq!(
-            open_record(&USER_KEY, &record).unwrap().as_slice(),
-            b"{\"value\":\"hunter2\"}"
-        );
-        assert_eq!(
-            b64u_decode(&record.ct).unwrap().len(),
-            "{\"value\":\"hunter2\"}".len() + 16
-        );
-    }
-
-    #[test]
-    fn a_record_serializes_in_the_key_order_of_section_6() {
-        let record = sample();
-        let text = String::from_utf8(to_json(&record)).unwrap();
-        assert_eq!(
-            text,
-            format!(
-                concat!(
-                    "{{\"v\":1,\"id\":\"{}\",\"user_id\":\"user-1\",\"key_id\":\"{}\",",
-                    "\"custody\":\"enclave\",\"kind\":\"vault_password\",\"provider\":\"vault\",",
-                    "\"nonce\":\"{}\",\"ct\":\"{}\"}}"
-                ),
-                record.id, KEY_ID, record.nonce, record.ct
-            )
-        );
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(Record::from_value(&value).unwrap(), record);
-    }
-
-    #[test]
-    fn the_aad_is_the_eight_lines_of_section_6() {
-        assert_eq!(
-            record_aad("ID", "U", "K", "enclave", "oauth", "slack"),
-            b"pickle.secure.v1.record\n1\nID\nU\nK\nenclave\noauth\nslack"
-        );
-    }
-
-    #[test]
-    fn a_record_names_the_custody_of_its_user_key() {
-        let build = |custody: Custody| {
-            seal_record(
-                &USER_KEY,
-                &[0x31; 16],
-                &[0x41; 12],
-                "user-1",
-                KEY_ID,
-                custody,
-                "oauth",
-                "google_workspace",
-                b"{\"token\":{\"access_token\":\"t\"},\"obtained_ms\":1}",
-            )
-        };
-        let enclave = build(Custody::Enclave);
-        let operator = build(Custody::Operator);
-        assert_eq!(enclave.custody, "enclave");
-        assert_eq!(operator.custody, "operator");
-        // The custody is part of the AAD: the same key, id and nonce give another tag.
-        assert_ne!(enclave.ct, operator.ct);
-        assert!(open_record(&USER_KEY, &operator).is_ok());
-        let mut relabelled = operator.clone();
-        relabelled.custody = "enclave".to_string();
-        assert_eq!(
-            open_record(&USER_KEY, &relabelled).map(|_| ()),
-            Err(ProtocolError::RecordInvalid)
-        );
-    }
-
-    #[test]
-    fn another_user_key_does_not_open_the_record() {
-        assert_eq!(
-            open_record(&[0x22; 32], &sample()).map(|_| ()),
-            Err(ProtocolError::RecordInvalid)
-        );
-    }
-
-    #[test]
-    fn every_tampered_aad_field_fails_to_open() {
-        type Change = fn(&mut Record);
-        let tamper: [(&str, Change); 6] = [
-            ("id", |record| record.id = b64u(&[0x32; 16])),
-            ("user_id", |record| record.user_id = "user-2".to_string()),
-            ("key_id", |record| {
-                record.key_id = "fedcba9876543210".to_string()
-            }),
-            ("custody", |record| record.custody = "operator".to_string()),
-            ("kind", |record| record.kind = "vault_totp".to_string()),
-            ("provider", |record| record.provider = "other".to_string()),
-        ];
-        for (field, change) in tamper {
-            let mut record = sample();
-            change(&mut record);
-            assert_eq!(
-                open_record(&USER_KEY, &record).map(|_| ()),
-                Err(ProtocolError::RecordInvalid),
-                "{field}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_tampered_nonce_or_ciphertext_fails_to_open() {
-        let mut record = sample();
-        record.nonce = b64u(&[0x42; 12]);
-        assert_eq!(
-            open_record(&USER_KEY, &record).map(|_| ()),
-            Err(ProtocolError::RecordInvalid)
-        );
-        let mut record = sample();
-        let mut ct = b64u_decode(&record.ct).unwrap();
-        ct[0] ^= 0x80;
-        record.ct = b64u(&ct);
-        assert_eq!(
-            open_record(&USER_KEY, &record).map(|_| ()),
-            Err(ProtocolError::RecordInvalid)
-        );
-    }
-
-    #[test]
-    fn malformed_fields_are_rejected_before_decryption() {
-        let mut record = sample();
-        record.v = 2;
-        assert_eq!(
-            open_record(&USER_KEY, &record).map(|_| ()),
-            Err(ProtocolError::UnsupportedVersion)
-        );
-        let changes: [fn(&mut Record); 8] = [
-            |record| record.id = b64u(&[0x31; 15]),
-            |record| record.nonce = b64u(&[0x41; 11]),
-            |record| record.key_id = "0123456789ABCDEF".to_string(),
-            |record| record.custody = "hsm".to_string(),
-            |record| record.custody = "enclave\nvault_password".to_string(),
-            |record| record.kind = String::new(),
-            |record| record.provider = "a\nb".to_string(),
-            |record| record.ct = "%%%".to_string(),
+    fn a_record_does_not_open_as_the_record_of_another_account_kind_or_provider() {
+        let (user_key, record) = deployed();
+        let changes: [fn(&mut Record); 6] = [
+            |record| record.id = "o8pWdCenQkuEjyKdbkEOUw".to_string(),
+            |record| record.user_id = "user-0000".to_string(),
+            |record| record.key_id = "0000000000000000".to_string(),
+            |record| record.kind = "vault_password".to_string(),
+            |record| record.provider = "other".to_string(),
+            |record| record.nonce = "cHC-OgyJUj0_hgZy".to_string(),
         ];
         for change in changes {
-            let mut record = sample();
-            change(&mut record);
+            let mut changed = record.clone();
+            change(&mut changed);
             assert_eq!(
-                open_record(&USER_KEY, &record).map(|_| ()),
+                changed.open(&user_key).map(|_| ()),
                 Err(ProtocolError::RecordInvalid)
             );
         }
+        let other_key = Secret::new([9u8; 32]);
         assert_eq!(
-            Record::from_value(&serde_json::json!({"v": 2})),
-            Err(ProtocolError::UnsupportedVersion)
-        );
-        assert_eq!(
-            Record::from_value(&serde_json::json!({"v": 1, "id": "x"})),
-            Err(ProtocolError::RecordInvalid)
-        );
-        assert_eq!(
-            Record::from_value(&serde_json::json!("text")),
+            record.open(&other_key).map(|_| ()),
             Err(ProtocolError::RecordInvalid)
         );
     }
 
     #[test]
-    fn a_record_is_read_up_to_the_longest_ciphertext() {
-        let sealed = |plaintext_bytes: usize| {
-            seal_record(
-                &USER_KEY,
-                &[0x31; 16],
-                &[0x41; 12],
-                "user-1",
-                KEY_ID,
-                Custody::Enclave,
-                "oauth",
-                "google_workspace",
-                &vec![b'p'; plaintext_bytes],
-            )
-        };
-        let read = |record: &Record| {
-            Record::from_value(&serde_json::from_slice(&to_json(record)).unwrap())
-        };
-        // The longest plaintext gives the longest `ct`: its bytes and the tag of 16 bytes,
-        // four characters for three bytes.
-        let longest = sealed(limits::RECORD_PLAINTEXT_BYTES);
-        assert_eq!(limits::RECORD_PLAINTEXT_BYTES, 65_536);
-        assert_eq!(limits::RECORD_CT_CHARS, 87_403);
-        assert_eq!(longest.ct.len(), limits::RECORD_CT_CHARS);
-        let opened = open_record(&USER_KEY, &read(&longest).unwrap()).unwrap();
-        assert_eq!(opened.len(), limits::RECORD_PLAINTEXT_BYTES);
-        // One byte more of plaintext is one character more of `ct`: the record is not read.
-        let longer = sealed(limits::RECORD_PLAINTEXT_BYTES + 1);
-        assert_eq!(longer.ct.len(), limits::RECORD_CT_CHARS + 1);
-        assert_eq!(read(&longer), Err(ProtocolError::RecordInvalid));
-        // The version of a record is judged first.
-        let mut other_version = serde_json::to_value(&longer).unwrap();
+    fn the_outside_of_a_record_is_judged_without_a_key() {
+        let (_, record) = deployed();
+        assert_eq!(record.check_form(), Ok(()));
+        let mut other_custody = record.clone();
+        other_custody.custody = "operator".to_string();
+        assert_eq!(
+            other_custody.check_form(),
+            Err(ProtocolError::RecordInvalid)
+        );
+        let mut other_version = record.to_value();
         other_version["v"] = serde_json::json!(2);
         assert_eq!(
             Record::from_value(&other_version),
             Err(ProtocolError::UnsupportedVersion)
         );
-    }
-
-    #[test]
-    fn kinds_have_the_names_and_use_modes_of_the_egress_policy() {
-        let table = [
-            (Kind::Oauth, "oauth", UseMode::EnclaveUse),
-            (Kind::OauthImported, "oauth_imported", UseMode::EnclaveUse),
-            (Kind::AppPassword, "app_password", UseMode::EnclaveUse),
-            (Kind::VaultPassword, "vault_password", UseMode::Release),
-            (Kind::VaultTotp, "vault_totp", UseMode::EnclaveUse),
-            (Kind::VaultCard, "vault_card", UseMode::Release),
-            (Kind::VaultSecret, "vault_secret", UseMode::BySlot),
-        ];
-        assert_eq!(table.len(), Kind::ALL.len());
-        for (kind, name, use_mode) in table {
-            assert_eq!(kind.as_str(), name);
-            assert_eq!(Kind::parse(name), Some(kind));
-            assert_eq!(kind.use_mode(), use_mode);
-        }
-        for other in [
-            "",
-            "oauth_operator",
-            "api_key",
-            "OAuth",
-            "oauth ",
-            "vault",
-            "secret",
+        let mut without_kind = record.to_value();
+        without_kind.as_object_mut().unwrap().remove("kind");
+        assert_eq!(
+            Record::from_value(&without_kind),
+            Err(ProtocolError::RecordInvalid)
+        );
+        for change in [
+            (|record: &mut Record| record.id = "AQ".to_string()) as fn(&mut Record),
+            |record| record.nonce = "AQ".to_string(),
+            |record| record.key_id = "7D611CD02AC17C7E".to_string(),
+            |record| record.user_id = String::new(),
+            |record| record.kind = "a\nb".to_string(),
+            |record| record.provider = "p".repeat(129),
         ] {
-            assert_eq!(Kind::parse(other), None, "{other:?}");
+            let mut changed = record.clone();
+            change(&mut changed);
+            assert_eq!(changed.check_form(), Err(ProtocolError::RecordInvalid));
         }
     }
 
     #[test]
-    fn the_node_functions_seal_and_open_the_same_records() {
-        let user_key = Secret::new(USER_KEY);
-        let plaintext = Secret::new(b"{\"value\":\"hunter2\"}".to_vec());
-        let record = seal(
-            &user_key,
-            &[0x31; 16],
-            &[0x41; 12],
-            "user-1",
-            KEY_ID,
-            Custody::Enclave,
-            Kind::VaultPassword,
-            "vault",
-            &plaintext,
-        );
-        assert_eq!(record, sample());
+    fn a_plaintext_above_the_limit_is_neither_made_nor_opened() {
+        let user_key = Secret::new([3u8; 32]);
+        let make = |length: usize| {
+            Record::seal(
+                &user_key,
+                &[1u8; 16],
+                &[2u8; 12],
+                "user-1",
+                "0123456789abcdef",
+                Kind::Oauth,
+                "google_workspace",
+                &Secret::new(vec![b'a'; length]),
+            )
+        };
+        let longest = make(limits::RECORD_PLAINTEXT_BYTES).unwrap();
+        assert_eq!(longest.ct.len(), limits::RECORD_CT_CHARS);
+        assert!(longest.open(&user_key).is_ok());
         assert_eq!(
-            open(&user_key, &record).unwrap().expose_secret().as_slice(),
-            b"{\"value\":\"hunter2\"}"
+            make(limits::RECORD_PLAINTEXT_BYTES + 1).map(|_| ()),
+            Err(ProtocolError::RecordInvalid)
         );
+        let mut value = longest.to_value();
+        value["ct"] = serde_json::json!(format!("{}A", longest.ct));
         assert_eq!(
-            open(&Secret::new([0x22; 32]), &record).map(|_| ()),
+            Record::from_value(&value),
             Err(ProtocolError::RecordInvalid)
         );
     }
 
     #[test]
-    fn rewriting_the_same_id_with_a_new_nonce_changes_the_ciphertext() {
-        let first = sample();
-        let second = seal_record(
-            &USER_KEY,
-            &[0x31; 16],
-            &[0x43; 12],
-            "user-1",
-            KEY_ID,
-            Custody::Enclave,
-            "vault_password",
-            "vault",
-            b"{\"value\":\"hunter2\"}",
-        );
-        assert_eq!(first.id, second.id);
-        assert_ne!(first.ct, second.ct);
-        assert!(open_record(&USER_KEY, &second).is_ok());
+    fn kinds_read_back() {
+        for kind in Kind::ALL {
+            assert_eq!(Kind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(Kind::parse("token"), None);
     }
 }

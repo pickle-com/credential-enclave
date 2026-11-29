@@ -1,7 +1,7 @@
 [package]
 name = "credential-enclave-protocol"
-version = "2.4.0"
-description = "Key, message and storage formats of the credential enclave (protocol v1)"
+version = "3.0.0"
+description = "The formats and the verifications of the credential enclave that more than one component computes"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,10 +11,6 @@ publish.workspace = true
 [lib]
 name = "credential_enclave_protocol"
 path = "src/lib.rs"
-
-[[bin]]
-name = "vectors"
-path = "src/bin/vectors.rs"
 
 [dependencies]
 base64.workspace = true
@@ -27,17 +23,21 @@ hpke.workspace = true
 # The same crates, with the same `ring` backend, verify TLS certificates in the node program.
 rustls-pki-types = { version = "1", features = ["std"] }
 webpki = { package = "rustls-webpki", version = "0.103.15", default-features = false, features = ["ring", "std"] }
-# The signatures of the release proofs of a release: of a certificate by its issuer, of the
-# envelope and of the transparency log (src/certificate.rs, src/release.rs). The crate is already
-# part of the program as the backend of `webpki`.
+# The signatures of a release: of a certificate by its issuer, of the envelope of a proof, of
+# the transparency log and of an operator (src/certificate.rs, src/release.rs). The crate is
+# already part of the program as the backend of `webpki`.
 ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+# The second reading of an address a token goes to (src/definitions.rs): the URL reader of the
+# WHATWG standard, the reader the HTTP client of a node is compared with.
+url = "2"
 x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-# The certificate authority and the signing key of the attestation documents the tests build.
+# The certificate authorities and the signing keys of the attestation documents and of the
+# release proofs the tests build (src/testing.rs).
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }

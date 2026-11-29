@@ -1,0 +1,7 @@
+{"nitro_roots": ["aws-nitro-enclaves-root-g1.der"],
+ "certificate_authorities": [{"root": "fulcio-root.pem", "intermediate": "fulcio-intermediate.pem"}],
+ "transparency_logs": ["rekor-key.pem"],
+ "repository": {"address": "https://github.com/pickle-com/credential-enclave", "id": "1400118248",
+                "owner_id": "151645824"},
+ "operator_keys": [{"key": "d7f37c9078039593", "public": "BMmAKgzDJrstCVvT7NlSQxUEqOAGTX4IECkxeAD6GvJ7XcMi2Gd6vBkCfXvFBO-zk1PF3zDbVTUI8Q8lgqXI3pU"},
+                   {"key": "3da468360f48585d", "public": "BNMWk6iRqq6bzUIKNZkNwIgQVOApLg2oen0AkkhrT7SJP-rL3BMpWcSwHnCIj3_sUvYRMQJR9BaYh3yJWb9QFss"}]}

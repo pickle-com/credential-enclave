@@ -1,311 +1,308 @@
-//! Releases (protocol.md section 9 and 10.3): the release statement, the list of the old
-//! releases of a program, and a transparency log with what it returns to show that it holds an
-//! entry.
+//! Releases: the release statement, the proof that a statement was signed by a workflow run of
+//! the public repository and recorded by a transparency log, the operator signature, and the
+//! values a verification starts from.
 //!
-//! A release is a tag of the public repository and the enclave image file built from the
-//! commit of that tag. Its identity is its measurement: PCR0, PCR1 and PCR2. The release
-//! statement is the file `measurements.json` of the release, which states its name, its commit
-//! and its measurement. Which measurement a node accepts for a peer is decided where the
-//! attestation of that peer is verified (`enclave/src/attest.rs`), with the proof of
-//! `release_proofs.rs` or with the list of old releases read here.
+//! A release is a tag of the public repository and what the commit of that tag gives: the
+//! enclave image file of the node program (a node release), the source of the secure program
+//! (a program release) or the provider definitions (a definition release). The **release
+//! statement** is a JSON object that states what a release is:
 //!
-//! A transparency log of this module has the form Rekor v1 (`rekor.sigstore.dev`). The log
-//! answers an upload with a signed entry timestamp, its signature over the entry and the time
-//! it took it, and with an inclusion proof: the audit path from the entry to the root of a
-//! tree whose head it signed (a checkpoint).
+//! | release | `kind` | further keys | form of the tag |
+//! | --- | --- | --- | --- |
+//! | node release | `node` | `release` (the name of the tag), `git_commit` (the commit of the tag, 40 lower-case hexadecimal characters), `pcr0`, `pcr1`, `pcr2` (the measurement of the enclave image file, 96 lower-case hexadecimal characters each and none all zero), `inputs` (not read by the verification) | `v{digits}.{digits}.{digits}`, or that followed by `-rc.{digits}` |
+//! | program release | `program` | `release`, `git_commit`, `version` (an integer), `sha256` (the SHA-256 of the source of the secure program, 64 lower-case hexadecimal characters) | `secure-program-v{version}` |
+//! | definition release | `definitions` | `release`, `git_commit`, `sha256` (the SHA-256 of the bytes of `definitions/definitions.json`) | `definitions-v{digits}` |
 //!
-//! The keys of the logs are arguments: the node program passes the table that is compiled
-//! into it. Nothing here sends a request to a log or reads a clock: a verdict depends on the
-//! bytes of the call and on these compiled values.
+//! The **proof** of a release is the Sigstore bundle GitHub writes for an attestation: the
+//! certificate the certificate authority of Sigstore issued to the workflow run, the in-toto
+//! statement whose predicate is the release statement with the signature of the key of that
+//! certificate, and the entry of the transparency log that records both. [`verify_proof`]
+//! verifies it. It sends no request and reads no clock: the time a certificate is valid at is
+//! the time the log took the entry.
+//!
+//! The **operator signature** is the approval of one release for one env by an operator
+//! signing key ([`verify_operator_signature`]). A device and a node take a release only with
+//! both.
+//!
+//! The values a verification starts from are the files of `protocol/trust/`, which are
+//! compiled into the node program and the public verification tool ([`Trust::embedded`]). They
+//! do not change with a release.
 
 use std::fmt;
-use std::marker::PhantomData;
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
-use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::certificate::{ecdsa_verifies, Curve, Hash, P256_SPKI_PREFIX};
-use crate::limits;
+use crate::binding::Env;
+use crate::certificate::{is_p256_point, is_p256_public_key, p256_verifies, Certificate};
+use crate::encoding::{b64u_decode, base64_decode, hex, hex_decode, is_hex, read_strict_json};
+use crate::{limits, purpose, VERSION};
 
-/// A release and the measurement of its enclave image: one element of a list of old releases,
-/// and what the entry of a delegation transfer names of the node that received a key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReleaseMeasurement {
-    /// The name of the release: its tag.
-    pub release: String,
-    /// PCR0, PCR1 and PCR2 of the enclave image of that release.
-    pub pcrs: [[u8; 48]; 3],
+/// The issuer of the tokens of GitHub Actions: the certificate of a workflow run names it.
+pub const GITHUB_ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
+/// The payload type of the envelope of a proof.
+const PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
+
+/// The predicate type of the in-toto statement of a proof.
+pub const PREDICATE_TYPE: &str = "https://pickle.com/credential-enclave/statement/v4";
+
+/// The kind of a release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReleaseKind {
+    Node,
+    Program,
+    Definitions,
 }
 
-/// What a release statement states of its release.
+impl ReleaseKind {
+    /// Every kind.
+    pub const ALL: [ReleaseKind; 3] = [
+        ReleaseKind::Node,
+        ReleaseKind::Program,
+        ReleaseKind::Definitions,
+    ];
+
+    /// The value of `kind` of a release statement: `node`, `program` or `definitions`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReleaseKind::Node => "node",
+            ReleaseKind::Program => "program",
+            ReleaseKind::Definitions => "definitions",
+        }
+    }
+
+    /// Reads a kind. Any other string is `None`.
+    pub fn parse(text: &str) -> Option<ReleaseKind> {
+        ReleaseKind::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == text)
+    }
+}
+
+/// What a release statement states besides the tag and the commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Subject {
+    /// A node release: PCR0, PCR1 and PCR2 of its enclave image file.
+    Node { pcrs: [[u8; 48]; 3] },
+    /// A program release: its version and the SHA-256 of its source.
+    Program { version: u64, sha256: [u8; 32] },
+    /// A definition release: the SHA-256 of the definition bytes.
+    Definitions { sha256: [u8; 32] },
+}
+
+/// What a release statement states.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseStatement {
     /// The name of the release: its tag.
     pub release: String,
     /// The commit of that tag: 40 lower-case hexadecimal characters.
     pub git_commit: String,
-    /// PCR0, PCR1 and PCR2 of the enclave image of that release.
-    pub pcrs: [[u8; 48]; 3],
+    pub subject: Subject,
 }
 
 impl ReleaseStatement {
-    /// The release and its measurement.
-    pub fn measurement(&self) -> ReleaseMeasurement {
-        ReleaseMeasurement {
-            release: self.release.clone(),
-            pcrs: self.pcrs,
+    /// The kind of the release.
+    pub fn kind(&self) -> ReleaseKind {
+        match self.subject {
+            Subject::Node { .. } => ReleaseKind::Node,
+            Subject::Program { .. } => ReleaseKind::Program,
+            Subject::Definitions { .. } => ReleaseKind::Definitions,
+        }
+    }
+
+    /// The measurement of a node release.
+    pub fn pcrs(&self) -> Option<[[u8; 48]; 3]> {
+        match self.subject {
+            Subject::Node { pcrs } => Some(pcrs),
+            _ => None,
+        }
+    }
+
+    /// The SHA-256 a program release or a definition release states.
+    pub fn sha256(&self) -> Option<[u8; 32]> {
+        match self.subject {
+            Subject::Program { sha256, .. } | Subject::Definitions { sha256 } => Some(sha256),
+            Subject::Node { .. } => None,
+        }
+    }
+
+    /// The version of a program release.
+    pub fn version(&self) -> Option<u64> {
+        match self.subject {
+            Subject::Program { version, .. } => Some(version),
+            _ => None,
+        }
+    }
+
+    /// The subject as an operator signature signs it: `pcr0.pcr1.pcr2` for a node release,
+    /// the version in decimal, `.` and the SHA-256 for a program release, and the SHA-256 for
+    /// a definition release, each hash in lower-case hexadecimal.
+    pub fn subject_text(&self) -> String {
+        match &self.subject {
+            Subject::Node { pcrs } => {
+                let [pcr0, pcr1, pcr2] = pcrs.map(|pcr| hex(&pcr));
+                format!("{pcr0}.{pcr1}.{pcr2}")
+            }
+            Subject::Program { version, sha256 } => format!("{version}.{}", hex(sha256)),
+            Subject::Definitions { sha256 } => hex(sha256),
         }
     }
 }
 
-/// The keys of a JSON object that names a release and its measurement.
-trait Keys {
-    const KEYS: &'static [&'static str];
+/// True for one decimal digit or more.
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// The keys of an element of a list of old releases.
-struct MeasurementKeys;
-
-impl Keys for MeasurementKeys {
-    const KEYS: &'static [&'static str] = &["release", "pcr0", "pcr1", "pcr2"];
-}
-
-/// The keys of a release statement.
-struct StatementKeys;
-
-impl Keys for StatementKeys {
-    const KEYS: &'static [&'static str] = &["release", "git_commit", "pcr0", "pcr1", "pcr2"];
-}
-
-/// The values of the keys `K` of a JSON object, as text and in the order of `K`.
-struct Fields<K>(Vec<String>, PhantomData<K>);
-
-impl<'de, K: Keys> Deserialize<'de> for Fields<K> {
-    /// Reads a JSON object in which each of the keys occurs once and holds a string. Other
-    /// keys are passed over. A value that is not an object, a key of `K` that occurs twice
-    /// and a value of a key of `K` that is not a string are refused: the object states one
-    /// value for each key.
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Reader<K>(PhantomData<K>);
-
-        impl<'de, K: Keys> Visitor<'de> for Reader<K> {
-            type Value = Fields<K>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(formatter, "an object with {}", K::KEYS.join(", "))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut values: Vec<Option<String>> = vec![None; K::KEYS.len()];
-                while let Some(key) = map.next_key::<String>()? {
-                    // The value of one of the keys, with the name of that key.
-                    let named = K::KEYS
-                        .iter()
-                        .zip(values.iter_mut())
-                        .find(|(name, _)| **name == key);
-                    match named {
-                        Some((name, Some(_))) => return Err(A::Error::duplicate_field(name)),
-                        Some((_, value)) => *value = Some(map.next_value()?),
-                        None => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                let fields = values
-                    .into_iter()
-                    .zip(K::KEYS)
-                    .map(|(value, name)| value.ok_or_else(|| A::Error::missing_field(name)))
-                    .collect::<Result<Vec<String>, A::Error>>()?;
-                Ok(Fields(fields, PhantomData))
-            }
+/// True when `release` has the form of the tag of a release of `kind`:
+///
+/// - a node release: `v{digits}.{digits}.{digits}`, or that followed by `-rc.{digits}`;
+/// - a program release: `secure-program-v` and the decimal form of `version`;
+/// - a definition release: `definitions-v{digits}`.
+///
+/// `{digits}` is one ASCII digit or more.
+pub fn is_release_tag(kind: ReleaseKind, release: &str, version: Option<u64>) -> bool {
+    match kind {
+        ReleaseKind::Node => {
+            let Some(rest) = release.strip_prefix('v') else {
+                return false;
+            };
+            let (numbers, candidate) = match rest.split_once("-rc.") {
+                Some((numbers, candidate)) => (numbers, Some(candidate)),
+                None => (rest, None),
+            };
+            let parts: Vec<&str> = numbers.split('.').collect();
+            parts.len() == 3
+                && parts.iter().all(|part| is_digits(part))
+                && candidate.is_none_or(is_digits)
         }
-
-        deserializer.deserialize_map(Reader(PhantomData))
+        ReleaseKind::Program => {
+            version.is_some_and(|version| release == format!("secure-program-v{version}").as_str())
+        }
+        ReleaseKind::Definitions => release.strip_prefix("definitions-v").is_some_and(is_digits),
     }
 }
 
-/// Reads a PCR: 96 lower-case hexadecimal characters.
-fn pcr(text: &str) -> Option<[u8; 48]> {
-    hex_bytes(text)
-}
-
-/// Reads `N` bytes from twice as many lower-case hexadecimal characters.
-pub(crate) fn hex_bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
-    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+/// Reads a release statement of the kind `kind` from a JSON object: `kind` is that kind, the
+/// keys of the kind have their form, and `release` has the form of the tag of the kind
+/// ([`is_release_tag`]). Every other value is `None`. Other keys are not read.
+pub fn read_statement(statement: &Value, kind: ReleaseKind) -> Option<ReleaseStatement> {
+    let object = statement.as_object()?;
+    let text = |key: &str| object.get(key).and_then(Value::as_str);
+    if text("kind")? != kind.as_str() {
         return None;
+    }
+    let release = text("release")?;
+    let git_commit = text("git_commit")?;
+    if !is_hex(git_commit, 40) {
+        return None;
+    }
+    let subject = match kind {
+        ReleaseKind::Node => {
+            let pcrs = [
+                hex_decode::<48>(text("pcr0")?)?,
+                hex_decode::<48>(text("pcr1")?)?,
+                hex_decode::<48>(text("pcr2")?)?,
+            ];
+            // A PCR that is all zero is the value of a debug-mode enclave, whatever that
+            // enclave runs, and the measurement of no release.
+            if pcrs.iter().any(|pcr| pcr == &[0u8; 48]) {
+                return None;
+            }
+            Subject::Node { pcrs }
+        }
+        ReleaseKind::Program => Subject::Program {
+            version: object
+                .get("version")?
+                .as_u64()
+                .filter(|version| *version <= limits::INTEGER_MAX)?,
+            sha256: hex_decode::<32>(text("sha256")?)?,
+        },
+        ReleaseKind::Definitions => Subject::Definitions {
+            sha256: hex_decode::<32>(text("sha256")?)?,
+        },
     };
-    if pairs.len() != N {
-        return None;
-    }
-    let mut value = [0u8; N];
-    for (byte, [high, low]) in value.iter_mut().zip(pairs) {
-        *byte = (nibble(*high)? << 4) | nibble(*low)?;
-    }
-    Some(value)
-}
-
-fn nibble(digit: u8) -> Option<u8> {
-    match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
+    let version = match subject {
+        Subject::Program { version, .. } => Some(version),
         _ => None,
-    }
-}
-
-/// Lower-case hexadecimal.
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// True when `name` has the form of the name of a release: the tag of a release begins with
-/// `v` and holds, after it, one character or more of `A` to `Z`, `a` to `z`, `0` to `9`, `.`,
-/// `_` and `-`.
-pub fn is_release_name(name: &str) -> bool {
-    name.strip_prefix('v').is_some_and(|rest| {
-        !rest.is_empty()
-            && rest
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    is_release_tag(kind, release, version).then(|| ReleaseStatement {
+        release: release.to_string(),
+        git_commit: git_commit.to_string(),
+        subject,
     })
 }
 
-/// The measurement three PCR texts state, when each is 96 lower-case hexadecimal characters
-/// and none is all zero: a PCR that is all zero is the value of a debug-mode enclave, whatever
-/// that enclave runs, and the measurement of no release.
-fn measurement(pcr0: &str, pcr1: &str, pcr2: &str) -> Option<[[u8; 48]; 3]> {
-    let pcrs = [pcr(pcr0)?, pcr(pcr1)?, pcr(pcr2)?];
-    pcrs.iter().all(|pcr| pcr != &[0u8; 48]).then_some(pcrs)
+/// The public repository whose tags are the releases, as the certificate of a workflow run
+/// names it: by its address and by the identifiers GitHub gave it and its owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repository {
+    /// The address of the repository: `https://github.com/{owner}/{name}`.
+    pub address: String,
+    /// The identifier of the repository, in decimal.
+    pub id: String,
+    /// The identifier of the owner of the repository, in decimal.
+    pub owner_id: String,
 }
 
-/// The most arrays and objects inside one another of a JSON value of a release proof.
-const JSON_DEPTH: usize = 32;
-
-/// True when a JSON value holds at most 32 arrays and objects inside one another. Every
-/// reader of a release proof reads such a value the same way.
-pub(crate) fn is_sound_json(value: &serde_json::Value) -> bool {
-    fn within(value: &serde_json::Value, depth: usize) -> bool {
-        match value {
-            serde_json::Value::Array(items) => {
-                depth < JSON_DEPTH && items.iter().all(|item| within(item, depth + 1))
-            }
-            serde_json::Value::Object(members) => {
-                depth < JSON_DEPTH && members.values().all(|item| within(item, depth + 1))
-            }
-            _ => true,
-        }
-    }
-    within(value, 0)
+/// A certificate authority of the trust: its root certificate and the intermediate certificate
+/// that issues the certificates of workflow runs.
+#[derive(Clone, Debug)]
+struct Authority {
+    root: Certificate,
+    intermediate: Certificate,
 }
 
-/// Reads a text of JSON: UTF-8 bytes that are one JSON value [`is_sound_json`] takes.
-pub(crate) fn read_json(bytes: &[u8]) -> Option<serde_json::Value> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .filter(is_sound_json)
+/// A transparency log of the form Rekor v1: its key is ECDSA P-256, and its identifier is the
+/// SHA-256 of the DER of the SubjectPublicKeyInfo of that key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TransparencyLog {
+    id: [u8; 32],
+    spki: Vec<u8>,
 }
 
-/// The arrays, objects and commas of a text, counted together outside its strings: what
-/// decides the room its parsed value takes. A string begins and ends with a quotation mark,
-/// and inside a string a backslash takes the byte behind it with it.
-fn marks_of(text: &[u8]) -> usize {
-    let mut marks = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for byte in text {
-        if in_string {
-            match (escaped, byte) {
-                (true, _) => escaped = false,
-                (false, b'\\') => escaped = true,
-                (false, b'"') => in_string = false,
-                (false, _) => {}
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'[' | b'{' | b',' => marks = marks.saturating_add(1),
-            _ => {}
-        }
-    }
-    marks
+/// An operator signing key of the trust: its identifier and the 65 bytes of its uncompressed
+/// point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OperatorKey {
+    id: String,
+    point: Vec<u8>,
 }
 
-/// Reads a JSON text that release proofs carry inside a string (the release statement, the
-/// payload of the envelope, the body of the log entry): [`read_json`], for a text of at most
-/// [`limits::RELEASE_TEXT_MARKS`] arrays, objects and commas. A text with more of them is not
-/// parsed: no signature covers it at the moment it is read, and what its parsed value would
-/// hold is not bounded by its length.
-pub(crate) fn read_proof_text(bytes: &[u8]) -> Option<serde_json::Value> {
-    if marks_of(bytes) > limits::RELEASE_TEXT_MARKS {
-        return None;
-    }
-    read_json(bytes)
-}
-
-/// Reads a release statement (protocol.md section 9): the bytes of the file
-/// `measurements.json` of a release.
+/// The values a verification starts from: the root certificates of AWS Nitro Enclaves, the
+/// certificate authorities of Sigstore, the keys of the transparency logs, the public
+/// repository and the operator signing keys.
 ///
-/// They are at most 16,384 bytes of UTF-8 and a JSON object that states `release`,
-/// `git_commit`, `pcr0`, `pcr1` and `pcr2` once each, as strings: `release` the name of a
-/// release ([`is_release_name`]), `git_commit` 40 lower-case hexadecimal characters, and each
-/// PCR 96 lower-case hexadecimal characters that are not all zero. The other keys of the
-/// object are not read. The object holds at most 32 arrays and objects inside one another.
-pub fn read_statement(statement: &[u8]) -> Option<ReleaseStatement> {
-    if statement.len() > limits::RELEASE_STATEMENT_BYTES {
-        return None;
-    }
-    if !read_proof_text(statement)?.is_object() {
-        return None;
-    }
-    let Fields::<StatementKeys>(fields, _) = serde_json::from_slice(statement).ok()?;
-    let [release, git_commit, pcr0, pcr1, pcr2] = <[String; 5]>::try_from(fields).ok()?;
-    if !is_release_name(&release) {
-        return None;
-    }
-    hex_bytes::<20>(&git_commit)?;
-    Some(ReleaseStatement {
-        pcrs: measurement(&pcr0, &pcr1, &pcr2)?,
-        release,
-        git_commit,
-    })
+/// Every list may hold more than one value, and a verification passes with one of them. When
+/// a value is to change, a node release and a program release that hold the value in use and
+/// the value to come are made first: they are verified with the value in use.
+#[derive(Clone, Debug)]
+pub struct Trust {
+    nitro_roots: Vec<Vec<u8>>,
+    authorities: Vec<Authority>,
+    logs: Vec<TransparencyLog>,
+    repository: Repository,
+    operator_keys: Vec<OperatorKey>,
 }
 
-/// Reads a list of old releases (protocol.md 10.3): a JSON array of
-/// `{"release":"...","pcr0":"<96 hex>","pcr1":"<96 hex>","pcr2":"<96 hex>"}`.
-///
-/// `None` when the list does not have that form, when the release of an element is not the
-/// name of a release, and when a PCR of an element is all zero (the measurement of a
-/// debug-mode enclave).
-pub fn read_predecessors(list: &[u8]) -> Option<Vec<ReleaseMeasurement>> {
-    let elements: Vec<Fields<MeasurementKeys>> = serde_json::from_slice(list).ok()?;
-    elements
-        .into_iter()
-        .map(|Fields(fields, _)| {
-            let [release, pcr0, pcr1, pcr2] = <[String; 4]>::try_from(fields).ok()?;
-            is_release_name(&release).then_some(())?;
-            Some(ReleaseMeasurement {
-                pcrs: measurement(&pcr0, &pcr1, &pcr2)?,
-                release,
-            })
-        })
-        .collect()
-}
-
-/// The length of the SubjectPublicKeyInfo (DER) of an ECDSA P-256 public key.
-const P256_SPKI_BYTES: usize = 91;
-
-/// True when `spki_der` is the DER of the SubjectPublicKeyInfo of an ECDSA P-256 public key
-/// with an uncompressed point: the form of the key of a transparency log.
-pub fn is_p256_public_key(spki_der: &[u8]) -> bool {
-    spki_der.len() == P256_SPKI_BYTES
-        && spki_der
-            .strip_prefix(&P256_SPKI_PREFIX)
-            .is_some_and(|point| point.first() == Some(&0x04))
-}
+/// `protocol/trust/trust.json` and the files it names, as they are compiled into a program.
+const TRUST_JSON: &[u8] = include_bytes!("../trust/trust.json");
+const TRUST_FILES: [(&str, &[u8]); 4] = [
+    (
+        "aws-nitro-enclaves-root-g1.der",
+        include_bytes!("../trust/aws-nitro-enclaves-root-g1.der"),
+    ),
+    (
+        "fulcio-root.pem",
+        include_bytes!("../trust/fulcio-root.pem"),
+    ),
+    (
+        "fulcio-intermediate.pem",
+        include_bytes!("../trust/fulcio-intermediate.pem"),
+    ),
+    ("rekor-key.pem", include_bytes!("../trust/rekor-key.pem")),
+];
 
 /// Reads the DER bytes of a PEM text of the kind `label` (`PUBLIC KEY`, `CERTIFICATE`): the
 /// standard base64 between the line `-----BEGIN {label}-----` and the line
@@ -317,100 +314,527 @@ pub fn pem_der(pem: &str, label: &str) -> Option<Vec<u8>> {
         .trim()
         .strip_prefix(begin.as_str())?
         .strip_suffix(end.as_str())?;
-    let base64: Vec<u8> = inner
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
+    let text: String = inner
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
         .collect();
-    STANDARD.decode(base64).ok()
+    base64_decode(&text)
 }
 
-/// Reads the DER bytes of a PEM `PUBLIC KEY`.
-pub fn public_key_der(pem: &str) -> Option<Vec<u8>> {
-    pem_der(pem, "PUBLIC KEY")
+/// The identifier of an operator signing key: the lower-case hexadecimal of the first 8 bytes
+/// of the SHA-256 of the 65 bytes of its uncompressed point.
+pub fn operator_key_id(point: &[u8]) -> String {
+    let digest = Sha256::digest(point);
+    hex(digest.get(..8).unwrap_or_default())
 }
 
-/// The identifier of a transparency log of the form Rekor v1: the lower-case hexadecimal
-/// SHA-256 of the DER of its public key.
-pub fn log_id(log_key_der: &[u8]) -> String {
-    hex(&Sha256::digest(log_key_der))
-}
-
-/// A transparency log whose entries a node accepts: one row of the table of logs that is
-/// compiled into the node program. The log has the form Rekor v1: its key is ECDSA P-256, and
-/// its identifier is the SHA-256 of the DER of that key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransparencyLog {
-    /// The identifier of the log. Its first four bytes name the key of the log on a
-    /// checkpoint.
-    id: [u8; 32],
-    /// The DER of the SubjectPublicKeyInfo of the key.
-    spki: Vec<u8>,
-}
-
-impl TransparencyLog {
-    /// A log of the form Rekor v1 with the key `spki_der`. `None` when the key is not the
-    /// SubjectPublicKeyInfo of an ECDSA P-256 public key with an uncompressed point.
-    pub fn rekor_v1(spki_der: &[u8]) -> Option<TransparencyLog> {
-        is_p256_public_key(spki_der).then(|| TransparencyLog {
-            id: Sha256::digest(spki_der).into(),
-            spki: spki_der.to_vec(),
+impl Trust {
+    /// The trust of the given values: the root certificates of AWS Nitro Enclaves (DER), the
+    /// certificate authorities (the DER of the root certificate and of the intermediate
+    /// certificate of each), the keys of the transparency logs (the DER of the
+    /// SubjectPublicKeyInfo of each), the repository and the operator signing keys (the 65
+    /// bytes of the uncompressed point of each).
+    ///
+    /// The values are checked, and a value that fails its check is the error, as a fixed
+    /// text:
+    ///
+    /// - there is a Nitro root, a certificate authority and a transparency log;
+    /// - both certificates of a certificate authority have the form of the certificate of a
+    ///   certificate authority, and the root certificate issued the intermediate certificate;
+    /// - the key of a transparency log is an ECDSA P-256 key, and no two logs have one
+    ///   identifier;
+    /// - there are 1 to 16 operator signing keys, each the form of a P-256 point, and no two
+    ///   of one identifier.
+    pub fn new(
+        nitro_roots: Vec<Vec<u8>>,
+        authorities: Vec<(Vec<u8>, Vec<u8>)>,
+        log_keys: Vec<Vec<u8>>,
+        repository: Repository,
+        operator_keys: Vec<Vec<u8>>,
+    ) -> Result<Trust, &'static str> {
+        if nitro_roots.is_empty() || nitro_roots.iter().any(Vec::is_empty) {
+            return Err("the trust holds no root certificate of AWS Nitro Enclaves");
+        }
+        if authorities.is_empty() {
+            return Err("the trust holds no certificate authority");
+        }
+        let mut read_authorities = Vec::with_capacity(authorities.len());
+        for (root_der, intermediate_der) in &authorities {
+            let (Some(root), Some(intermediate)) = (
+                Certificate::read(root_der),
+                Certificate::read(intermediate_der),
+            ) else {
+                return Err("a certificate of a certificate authority is not read");
+            };
+            if !root.is_authority() || !intermediate.is_authority() {
+                return Err(
+                    "a certificate of a certificate authority is not the certificate of one",
+                );
+            }
+            if !intermediate.is_issued_by(&root) {
+                return Err("a root certificate did not issue its intermediate certificate");
+            }
+            read_authorities.push(Authority { root, intermediate });
+        }
+        let mut logs: Vec<TransparencyLog> = Vec::with_capacity(log_keys.len());
+        for spki in log_keys {
+            if !is_p256_public_key(&spki) {
+                return Err("the key of a transparency log is not an ECDSA P-256 public key");
+            }
+            let id: [u8; 32] = Sha256::digest(&spki).into();
+            if logs.iter().any(|log| log.id == id) {
+                return Err("the trust holds a transparency log twice");
+            }
+            logs.push(TransparencyLog { id, spki });
+        }
+        if logs.is_empty() {
+            return Err("the trust holds no transparency log");
+        }
+        if !(1..=limits::OPERATOR_KEYS_MAX).contains(&operator_keys.len()) {
+            return Err("the trust does not hold 1 to 16 operator signing keys");
+        }
+        let mut keys: Vec<OperatorKey> = Vec::with_capacity(operator_keys.len());
+        for point in operator_keys {
+            if !is_p256_point(&point) {
+                return Err("an operator signing key is not a P-256 point");
+            }
+            let id = operator_key_id(&point);
+            if keys.iter().any(|key| key.id == id) {
+                return Err("the trust holds an operator signing key twice");
+            }
+            keys.push(OperatorKey { id, point });
+        }
+        Ok(Trust {
+            nitro_roots,
+            authorities: read_authorities,
+            logs,
+            repository,
+            operator_keys: keys,
         })
     }
 
-    /// The identifier of the log: 64 lower-case hexadecimal characters.
-    pub fn id(&self) -> String {
-        hex(&self.id)
-    }
-
-    /// True when `identifier` is the 32 bytes of the identifier of the log.
-    pub fn has_id(&self, identifier: &[u8]) -> bool {
-        self.id == identifier
-    }
-
-    /// True when `signature` (ASN.1 DER) is the ECDSA P-256 SHA-256 signature of the key of
-    /// the log over `message`.
-    fn signed(&self, message: &[u8], signature: &[u8]) -> bool {
-        ecdsa_verifies(
-            &self.spki,
-            Some(Curve::P256),
-            Hash::Sha256,
-            message,
-            signature,
+    /// Reads the trust from the bytes of a `trust.json` and the files it names: `file` returns
+    /// the bytes of a file of `protocol/trust/` by its name.
+    ///
+    /// ```json
+    /// {"nitro_roots": ["aws-nitro-enclaves-root-g1.der"],
+    ///  "certificate_authorities": [{"root": "fulcio-root.pem", "intermediate": "fulcio-intermediate.pem"}],
+    ///  "transparency_logs": ["rekor-key.pem"],
+    ///  "repository": {"address": "https://github.com/pickle-com/credential-enclave", "id": "1400118248",
+    ///                 "owner_id": "151645824"},
+    ///  "operator_keys": [{"key": "<identifier>", "public": "<b64u of the 65 bytes of the uncompressed point>"}]}
+    /// ```
+    ///
+    /// The rules are those of [`Trust::new`], and the `key` of an operator signing key is the
+    /// identifier computed from its `public`.
+    pub fn read<'a>(
+        trust_json: &[u8],
+        file: impl Fn(&str) -> Option<&'a [u8]>,
+    ) -> Result<Trust, &'static str> {
+        const FORM: &str = "trust.json does not have its form";
+        const MISSING: &str = "trust.json names a file that is not there";
+        let value = read_strict_json(trust_json).ok_or(FORM)?;
+        let names = |key: &str| -> Result<Vec<&str>, &'static str> {
+            value
+                .get(key)
+                .and_then(Value::as_array)
+                .ok_or(FORM)?
+                .iter()
+                .map(|name| name.as_str().ok_or(FORM))
+                .collect()
+        };
+        let pem = |name: &str, label: &str| -> Result<Vec<u8>, &'static str> {
+            let text = std::str::from_utf8(file(name).ok_or(MISSING)?).map_err(|_| FORM)?;
+            pem_der(text, label).ok_or("a file of the trust is not the PEM it is named as")
+        };
+        let nitro_roots = names("nitro_roots")?
+            .into_iter()
+            .map(|name| file(name).map(<[u8]>::to_vec).ok_or(MISSING))
+            .collect::<Result<Vec<Vec<u8>>, &'static str>>()?;
+        let mut authorities = Vec::new();
+        for authority in value
+            .get("certificate_authorities")
+            .and_then(Value::as_array)
+            .ok_or(FORM)?
+        {
+            let name = |key: &str| authority.get(key).and_then(Value::as_str).ok_or(FORM);
+            authorities.push((
+                pem(name("root")?, "CERTIFICATE")?,
+                pem(name("intermediate")?, "CERTIFICATE")?,
+            ));
+        }
+        let log_keys = names("transparency_logs")?
+            .into_iter()
+            .map(|name| pem(name, "PUBLIC KEY"))
+            .collect::<Result<Vec<Vec<u8>>, &'static str>>()?;
+        let stated = value.get("repository").ok_or(FORM)?;
+        let part = |key: &str| {
+            stated
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or(FORM)
+        };
+        let repository = Repository {
+            address: part("address")?,
+            id: part("id")?,
+            owner_id: part("owner_id")?,
+        };
+        let mut operator_keys = Vec::new();
+        for key in value
+            .get("operator_keys")
+            .and_then(Value::as_array)
+            .ok_or(FORM)?
+        {
+            let text = |name: &str| key.get(name).and_then(Value::as_str).ok_or(FORM);
+            let point = b64u_decode(text("public")?).map_err(|_| FORM)?;
+            if operator_key_id(&point) != text("key")? {
+                return Err(
+                    "the identifier of an operator signing key is not the one of its public key",
+                );
+            }
+            operator_keys.push(point);
+        }
+        Trust::new(
+            nitro_roots,
+            authorities,
+            log_keys,
+            repository,
+            operator_keys,
         )
     }
 
+    /// The trust that is compiled into this program: `protocol/trust/trust.json` and the files
+    /// it names. A node reads it when it boots and does not boot when it does not read.
+    pub fn embedded() -> Result<Trust, &'static str> {
+        Trust::read(TRUST_JSON, |name| {
+            TRUST_FILES
+                .iter()
+                .find(|(known, _)| *known == name)
+                .map(|(_, bytes)| *bytes)
+        })
+    }
+
+    /// The root certificates of AWS Nitro Enclaves (DER).
+    pub fn nitro_roots(&self) -> &[Vec<u8>] {
+        &self.nitro_roots
+    }
+
+    /// The repository whose tags are the releases.
+    pub fn repository(&self) -> &Repository {
+        &self.repository
+    }
+
+    /// The identifiers of the operator signing keys.
+    pub fn operator_key_ids(&self) -> Vec<&str> {
+        self.operator_keys
+            .iter()
+            .map(|key| key.id.as_str())
+            .collect()
+    }
+
+    /// The identifiers of the transparency logs, in lower-case hexadecimal.
+    pub fn log_ids(&self) -> Vec<String> {
+        self.logs.iter().map(|log| hex(&log.id)).collect()
+    }
+}
+
+/// Why a proof was not accepted. A node answers every one of them with `peer_unverified`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProofError {
+    /// Check 1: the value is not a JSON object of at most 32 levels with one certificate, one
+    /// envelope with one signature and one log entry.
+    Form,
+    /// Check 1: the value is longer than 65,536 bytes as JSON without white space.
+    Size,
+    /// Check 2: the envelope does not hold an in-toto statement of the predicate type of a
+    /// release statement.
+    Payload,
+    /// Check 2: the predicate is not a release statement of the kind asked for.
+    Statement,
+    /// Check 3: the entry of the log states no time.
+    LogEntryTime,
+    /// Check 4: the certificate of the bundle is not read.
+    Certificate,
+    /// Check 4: no intermediate certificate of the trust issued the certificate.
+    CertificateIssuer,
+    /// Check 4: a certificate of the chain is not valid at the time of the entry of the log.
+    CertificateValidity,
+    /// Check 4: the certificate of the bundle is the certificate of a certificate authority.
+    CertificateAuthority,
+    /// Check 5: the certificate does not state the value asked for in its extension
+    /// `1.3.6.1.4.1.57264.1.{number}`.
+    Identity(u8),
+    /// Check 6: the signature of the envelope is not the signature of the key of the
+    /// certificate.
+    Signature,
+    /// Check 7: the entry is of no transparency log of the trust.
+    Log,
+    /// Check 7: the body of the entry is not the record of this envelope and this
+    /// certificate.
+    LogEntry,
+    /// Check 7: the signed entry timestamp is not the signature of the log over this entry.
+    SignedEntryTimestamp,
+    /// Check 7: the audit path does not lead from this entry to the root hash of the proof.
+    InclusionProof,
+    /// Check 7: the checkpoint is not the note of that tree head that the log signed.
+    Checkpoint,
+}
+
+impl ProofError {
+    /// The number of the check that failed, 1 to 7.
+    pub fn check(&self) -> u8 {
+        match self {
+            ProofError::Form | ProofError::Size => 1,
+            ProofError::Payload | ProofError::Statement => 2,
+            ProofError::LogEntryTime => 3,
+            ProofError::Certificate
+            | ProofError::CertificateIssuer
+            | ProofError::CertificateValidity
+            | ProofError::CertificateAuthority => 4,
+            ProofError::Identity(_) => 5,
+            ProofError::Signature => 6,
+            ProofError::Log
+            | ProofError::LogEntry
+            | ProofError::SignedEntryTimestamp
+            | ProofError::InclusionProof
+            | ProofError::Checkpoint => 7,
+        }
+    }
+}
+
+impl fmt::Display for ProofError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            ProofError::Form => {
+                "the proof does not hold one certificate, one envelope with one signature and one log entry"
+            }
+            ProofError::Size => "the proof is longer than 65,536 bytes",
+            ProofError::Payload => {
+                "the envelope does not hold an in-toto statement of a release statement"
+            }
+            ProofError::Statement => "the predicate is not a release statement of the kind asked for",
+            ProofError::LogEntryTime => "the log entry states no time",
+            ProofError::Certificate => "the certificate is not read",
+            ProofError::CertificateIssuer => {
+                "no intermediate certificate of the trust issued the certificate"
+            }
+            ProofError::CertificateValidity => {
+                "a certificate of the chain is not valid at the time of the log entry"
+            }
+            ProofError::CertificateAuthority => {
+                "the certificate is the certificate of a certificate authority"
+            }
+            ProofError::Identity(number) => {
+                return write!(
+                    formatter,
+                    "the certificate does not state the value asked for in its extension 1.3.6.1.4.1.57264.1.{number}"
+                );
+            }
+            ProofError::Signature => {
+                "the signature of the envelope is not the signature of the key of the certificate"
+            }
+            ProofError::Log => "the log entry is of no transparency log of the trust",
+            ProofError::LogEntry => {
+                "the log entry is not the record of this envelope and this certificate"
+            }
+            ProofError::SignedEntryTimestamp => {
+                "the signed entry timestamp is not the signature of the log over this entry"
+            }
+            ProofError::InclusionProof => {
+                "the audit path does not lead from the entry to the root hash of its proof"
+            }
+            ProofError::Checkpoint => {
+                "the checkpoint is not the note of that tree head that the log signed"
+            }
+        };
+        formatter.write_str(text)
+    }
+}
+
+impl std::error::Error for ProofError {}
+
+/// The member `key` of a JSON object. `None` when `value` is not an object or has no such
+/// member.
+fn member<'a>(value: Option<&'a Value>, key: &str) -> Option<&'a Value> {
+    value?.as_object()?.get(key)
+}
+
+/// The text of the member `key` of a JSON object.
+fn text<'a>(value: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    member(value, key)?.as_str()
+}
+
+/// The bytes of the member `key` of a JSON object, a text of standard base64 with its padding.
+fn bytes(value: Option<&Value>, key: &str) -> Option<Vec<u8>> {
+    base64_decode(text(value, key)?)
+}
+
+/// A count of a proof: a text of 1 to 16 decimal digits without a leading zero (a lone `0` is
+/// one) that names an integer of at most 2^53 - 1. A Sigstore bundle writes its times and
+/// indexes as such texts.
+///
+/// A JSON number is no count: the readers of a proof do not read every text of a number as the
+/// same double, and a count decides what the log signed.
+fn count(value: Option<&Value>) -> Option<u64> {
+    let text = value?.as_str()?;
+    let digits = text.as_bytes();
+    let plain = (1..=16).contains(&digits.len())
+        && digits.iter().all(u8::is_ascii_digit)
+        && (digits.len() == 1 || digits.first() != Some(&b'0'));
+    if !plain {
+        return None;
+    }
+    let number = text.parse::<u64>().ok()?;
+    (number <= limits::INTEGER_MAX).then_some(number)
+}
+
+/// True when a JSON value holds at most 32 arrays and objects inside one another.
+fn is_shallow(value: &Value) -> bool {
+    fn within(value: &Value, depth: usize) -> bool {
+        match value {
+            Value::Array(items) => {
+                depth < limits::JSON_DEPTH && items.iter().all(|item| within(item, depth + 1))
+            }
+            Value::Object(members) => {
+                depth < limits::JSON_DEPTH && members.values().all(|item| within(item, depth + 1))
+            }
+            _ => true,
+        }
+    }
+    within(value, 0)
+}
+
+/// The length of the text ECMAScript writes for a number (Number::toString): the shortest
+/// decimal digits that name the double, without an exponent from 1e-6 up to 1e21 and with one
+/// outside.
+fn number_text_bytes(number: &serde_json::Number) -> usize {
+    // The double nearest to the number: what a reader that holds a JSON number as a double
+    // makes of an integer beyond 2^53.
+    let value = match (number.as_u64(), number.as_i64()) {
+        (Some(unsigned), _) => unsigned as f64,
+        (None, Some(signed)) => signed as f64,
+        (None, None) => number.as_f64().unwrap_or(0.0),
+    };
+    if value == 0.0 {
+        return 1;
+    }
+    let sign = usize::from(value < 0.0);
+    // The digits and the exponent of the shortest form: `d.ddde-x`.
+    let written = format!("{:e}", value.abs());
+    let (mantissa, exponent) = written.split_once('e').unwrap_or((written.as_str(), "0"));
+    let digits = mantissa.bytes().filter(u8::is_ascii_digit).count() as i64;
+    let point = exponent.parse::<i64>().unwrap_or(0) + 1;
+    let length = if digits <= point && point <= 21 {
+        point
+    } else if 0 < point && point <= 21 {
+        digits + 1
+    } else if -6 < point && point <= 0 {
+        2 - point + digits
+    } else {
+        let exponent_digits = (point - 1).unsigned_abs().to_string().len() as i64;
+        let mantissa = if digits == 1 { 1 } else { digits + 1 };
+        mantissa + 2 + exponent_digits
+    };
+    sign + usize::try_from(length).unwrap_or(usize::MAX)
+}
+
+/// The length of a text as a string of JSON: the two quotation marks, two bytes for a
+/// quotation mark, a backslash and the control characters with a short escape, six bytes for
+/// every other control character, and the UTF-8 bytes of every other character.
+fn string_text_bytes(text: &str) -> usize {
+    2 + text
+        .chars()
+        .map(|character| match character {
+            '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+            control if (control as u32) < 0x20 => 6,
+            other => other.len_utf8(),
+        })
+        .sum::<usize>()
+}
+
+/// The length of a JSON value as JSON without white space, in bytes of UTF-8, a number written
+/// as ECMAScript writes it: the length every reader of JSON agrees on.
+fn compact_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(number) => number_text_bytes(number),
+        Value::String(text) => string_text_bytes(text),
+        Value::Array(items) => {
+            2 + items.len().saturating_sub(1) + items.iter().map(compact_json_bytes).sum::<usize>()
+        }
+        Value::Object(members) => {
+            2 + members.len().saturating_sub(1)
+                + members
+                    .iter()
+                    .map(|(key, item)| string_text_bytes(key) + 1 + compact_json_bytes(item))
+                    .sum::<usize>()
+        }
+    }
+}
+
+/// The bytes the signature of a DSSE envelope covers (its pre-authentication encoding):
+/// `DSSEv1`, a space, the length of the payload type, a space, the payload type, a space, the
+/// length of the payload, a space and the payload.
+fn pre_authentication(payload_type: &str, payload: &[u8]) -> Vec<u8> {
+    let mut encoded = format!(
+        "DSSEv1 {} {payload_type} {} ",
+        payload_type.len(),
+        payload.len()
+    )
+    .into_bytes();
+    encoded.extend_from_slice(payload);
+    encoded
+}
+
+impl TransparencyLog {
+    /// True when `signature` (ASN.1 DER) is the ECDSA P-256 SHA-256 signature of the key of
+    /// the log over `message`.
+    fn signed(&self, message: &[u8], signature: &[u8]) -> bool {
+        // The key is the SubjectPublicKeyInfo of a P-256 key: its last 65 bytes are the point.
+        self.spki
+            .len()
+            .checked_sub(65)
+            .and_then(|start| self.spki.get(start..))
+            .is_some_and(|point| p256_verifies(point, message, signature))
+    }
+
     /// True when `timestamp` (ASN.1 DER) is the signed entry timestamp of the log for the
-    /// entry with the body `body` (standard base64, exactly as the log returned it) that the
-    /// log took at `integrated_time` (Unix epoch seconds) with the index `log_index`: the
-    /// signature of the log key over the bytes of [`signed_entry`]. A body with a character
-    /// outside the base64 alphabet has no signed entry timestamp.
-    pub fn promised(
-        &self,
-        body: &str,
-        integrated_time: u64,
-        log_index: u64,
-        timestamp: &[u8],
-    ) -> bool {
-        signed_entry(body, integrated_time, &self.id(), log_index)
-            .is_some_and(|signed| self.signed(signed.as_bytes(), timestamp))
+    /// entry with the body `body` (standard base64, exactly as the bundle carries it) that
+    /// the log took at `integrated_time` (Unix epoch seconds) with the index `log_index`: the
+    /// signature of the log key over the UTF-8 bytes of
+    ///
+    /// ```text
+    /// {"body":"<canonicalizedBody>","integratedTime":<integratedTime>,"logID":"<identifier>","logIndex":<logIndex>}
+    /// ```
+    ///
+    /// with the keys in this order and without white space. A body with a character outside
+    /// the base64 alphabet has no signed entry timestamp: such a character could end the
+    /// string of the body and state other values for the keys that follow it.
+    fn promised(&self, body: &str, integrated_time: u64, log_index: u64, timestamp: &[u8]) -> bool {
+        let base64 = body
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='));
+        let signed = format!(
+            "{{\"body\":\"{body}\",\"integratedTime\":{integrated_time},\"logID\":\"{}\",\"logIndex\":{log_index}}}",
+            hex(&self.id)
+        );
+        base64 && self.signed(signed.as_bytes(), timestamp)
     }
 
     /// True when `checkpoint` is the note of the head of the tree of `size` leaves with the
-    /// root hash `root` that the log signed (c2sp.org/tlog-checkpoint, c2sp.org/signed-note).
+    /// root hash `root` that the log signed.
     ///
     /// The checkpoint holds an empty line. The part before the first empty line, with the
-    /// line feed that ends it, is the note. Its first line is not empty (the origin of the
-    /// log, which names the tree and is not compared), its second line is `size` in decimal
-    /// and its third line the standard base64 of `root`. Its further lines are not read (the
-    /// signature of the log covers them).
-    ///
-    /// A line after the empty line is a line of the log when it is `— ` (U+2014 and a
-    /// space), a name, a space and the standard base64 of more than four bytes that begin
+    /// line feed that ends it, is the signed text. It has three lines or more: the first is
+    /// not empty, the second is `size` in decimal and the third the standard base64 of `root`.
+    /// A line after the empty line is a line of the log when it is U+2014, a space, a name
+    /// that is not empty, a space and the standard base64 of more than four bytes that begin
     /// with the first four bytes of the identifier of the log. There is at least one line of
     /// the log, and the bytes after the first four of every line of the log are an ECDSA
-    /// signature of the log key over the note. Every other line (the signature of a witness,
-    /// of another key) is not read.
-    pub fn signed_tree_head(&self, checkpoint: &str, size: u64, root: &[u8; 32]) -> bool {
+    /// signature of the log key over the signed text. Every other line is not read.
+    fn signed_tree_head(&self, checkpoint: &str, size: u64, root: &[u8; 32]) -> bool {
         let Some((text, signatures)) = checkpoint.split_once("\n\n") else {
             return false;
         };
@@ -422,7 +846,7 @@ impl TransparencyLog {
         };
         if origin.is_empty()
             || stated_size != size.to_string()
-            || STANDARD.decode(stated_root).ok().as_deref() != Some(root.as_slice())
+            || base64_decode(stated_root).as_deref() != Some(root.as_slice())
         {
             return false;
         }
@@ -433,7 +857,7 @@ impl TransparencyLog {
                 .strip_prefix("\u{2014} ")
                 .and_then(|line| line.split_once(' '))
                 .filter(|(name, _)| !name.is_empty())
-                .and_then(|(_, signature)| STANDARD.decode(signature).ok());
+                .and_then(|(_, signature)| base64_decode(signature));
             let Some(of_key) = of_key else {
                 continue;
             };
@@ -452,27 +876,9 @@ impl TransparencyLog {
     }
 }
 
-/// The bytes a log of the form Rekor v1 signed for an entry: the JSON object of `body`,
-/// `integratedTime`, `logID` and `logIndex`, with its keys in this order and without white
-/// space. `None` when `body` holds a character outside the base64 alphabet: such a character
-/// could end the string of the body and state other values for the keys that follow it.
-///
-/// `log_id` is the identifier the node computed from the key of the log, not a text of the
-/// entry.
-fn signed_entry(body: &str, integrated_time: u64, log_id: &str, log_index: u64) -> Option<String> {
-    let base64 = body
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='));
-    base64.then(|| {
-        format!(
-            "{{\"body\":\"{body}\",\"integratedTime\":{integrated_time},\"logID\":\"{log_id}\",\"logIndex\":{log_index}}}"
-        )
-    })
-}
-
 /// The hash of the leaf of an entry in the Merkle tree of a log (RFC 6962 section 2.1): the
 /// SHA-256 of the byte 0x00 and the decoded body of the entry.
-pub fn leaf_hash(body: &[u8]) -> [u8; 32] {
+fn leaf_hash(body: &[u8]) -> [u8; 32] {
     let mut hashed = Sha256::new();
     hashed.update([0x00]);
     hashed.update(body);
@@ -489,11 +895,11 @@ fn node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     hashed.finalize().into()
 }
 
-/// The root of the tree of `size` leaves in which the leaf `index` has the hash `leaf`, by
-/// the audit path `path` from that leaf upwards (RFC 6962 section 2.1.1, in the steps of RFC
-/// 9162 section 2.1.3.2). `None` when the index is not below the size, and when the path is
-/// shorter or longer than the way from that leaf to the root.
-pub fn audit_root(leaf: [u8; 32], index: u64, size: u64, path: &[[u8; 32]]) -> Option<[u8; 32]> {
+/// The root of the tree of `size` leaves in which the leaf `index` has the hash `leaf`, by the
+/// audit path `path` from that leaf upwards (RFC 6962 section 2.1.1, in the steps of RFC 9162
+/// section 2.1.3.2). `None` when the index is not below the size, and when the path is shorter
+/// or longer than the way from that leaf to the root.
+fn audit_root(leaf: [u8; 32], index: u64, size: u64, path: &[[u8; 32]]) -> Option<[u8; 32]> {
     if index >= size {
         return None;
     }
@@ -521,642 +927,885 @@ pub fn audit_root(leaf: [u8; 32], index: u64, size: u64, path: &[[u8; 32]]) -> O
     (last == 0).then_some(root)
 }
 
+/// Check 5: the certificate `leaf` states where the run that signed began, by the values of
+/// its extensions `1.3.6.1.4.1.57264.1.{number}`, each the DER of one UTF8String:
+///
+/// | Number | What it states | Value asked for |
+/// | --- | --- | --- |
+/// | 8 | the issuer of the token the certificate was issued for | `https://token.actions.githubusercontent.com` |
+/// | 12 | the repository the run took place in | the address of the repository of the trust |
+/// | 13 | the commit that started the run | `git_commit` of the release statement |
+/// | 14 | the ref that started the run | `refs/tags/` and `release` of the release statement |
+/// | 15 | the identifier of that repository | the identifier of the repository of the trust |
+/// | 17 | the identifier of the owner of that repository | the identifier of its owner |
+/// | 20 | what started the run | `push` |
+///
+/// So a statement that verifies was signed by a run the push of a tag of the public
+/// repository started, and the tag and the commit are those of the statement. Which workflow
+/// file and which job signed is not judged: the operator can push a tag with any workflow, so
+/// that judgement would hold nothing against the operator. What this check does is that every
+/// statement that is accepted stands in the transparency log together with a tag of that
+/// repository.
+fn identity(
+    leaf: &Certificate,
+    stated: &ReleaseStatement,
+    repository: &Repository,
+) -> Result<(), ProofError> {
+    let states = |number: u8, value: &str| {
+        (leaf.fulcio_text(number) == Some(value))
+            .then_some(())
+            .ok_or(ProofError::Identity(number))
+    };
+    states(8, GITHUB_ACTIONS_ISSUER)?;
+    states(12, &repository.address)?;
+    states(13, &stated.git_commit)?;
+    states(14, &format!("refs/tags/{}", stated.release))?;
+    states(15, &repository.id)?;
+    states(17, &repository.owner_id)?;
+    states(20, "push")
+}
+
+/// Verifies the proof of a release of the kind `kind` and returns its release statement. The
+/// checks are made in this order, and the first that fails ends the verification:
+///
+/// | Check | Rule | Failure |
+/// | --- | --- | --- |
+/// | 1 | `proof` is a JSON object of at most 65,536 bytes as JSON without white space and of at most 32 arrays and objects inside one another. It has the text `verificationMaterial.certificate.rawBytes`, the array `verificationMaterial.tlogEntries` of one element that is an object, and the object `dsseEnvelope` with the texts `payload` and `payloadType` and the array `signatures` of one element whose `sig` is a text | `Form`, `Size` |
+/// | 2 | `payloadType` is `application/vnd.in-toto+json`. `payload` is the standard base64 of a JSON object (read strictly, [`read_strict_json`]) whose `predicateType` is [`PREDICATE_TYPE`] and whose `predicate` is a release statement of `kind` ([`read_statement`]). The `subject` of the in-toto statement is not read | `Payload`, `Statement` |
+/// | 3 | `integratedTime` of the entry is a count: the time the log took the entry, in Unix epoch seconds | `LogEntryTime` |
+/// | 4 | `rawBytes` is the standard base64 of one certificate. Its issuer name is, byte for byte, the subject name of the intermediate certificate of a certificate authority of the trust, and its signature is the signature of the key of that intermediate certificate (ECDSA with SHA-256 or SHA-384). The certificate, that intermediate certificate and its root certificate are valid at the time of check 3. The certificate is not the certificate of a certificate authority. Extended key usages are not judged and no revocation list is read | `Certificate`, `CertificateIssuer`, `CertificateValidity`, `CertificateAuthority` |
+/// | 5 | the certificate states where the run began ([`identity`]) | `Identity` |
+/// | 6 | `sig` is the standard base64 of the ECDSA P-256 SHA-256 signature (ASN.1 DER) of the key of the certificate over the pre-authentication encoding of the payload | `Signature` |
+/// | 7 | the entry of the log: `logId.keyId` is the identifier of a transparency log of the trust. `canonicalizedBody` is the standard base64 of a JSON object with `kind` `dsse`, `apiVersion` `0.0.1`, the SHA-256 of the payload as `spec.payloadHash`, and one element in `spec.signatures` that holds the signature of check 6 and, as a PEM `CERTIFICATE`, the certificate of check 4. The signed entry timestamp is the signature of the log over the entry, the audit path leads from the entry to the root hash of the proof, and the checkpoint is the note of that tree head that the log signed | `Log`, `LogEntry`, `SignedEntryTimestamp`, `InclusionProof`, `Checkpoint` |
+///
+/// The caller compares the statement this function returns with what it verifies: the
+/// measurement of an attestation document, the SHA-256 of definition bytes, or the SHA-256 and
+/// the version of the source of a secure program.
+///
+/// This verification does not judge whether a release statement is true. That the measurement
+/// of a statement is the one of a build of its commit is checked by whoever builds that
+/// commit.
+pub fn verify_proof(
+    proof: &Value,
+    kind: ReleaseKind,
+    trust: &Trust,
+) -> Result<ReleaseStatement, ProofError> {
+    // 1
+    if !proof.is_object() || !is_shallow(proof) {
+        return Err(ProofError::Form);
+    }
+    let of_proof = Some(proof);
+    let material = member(of_proof, "verificationMaterial");
+    let envelope = member(of_proof, "dsseEnvelope");
+    let certificate_text = text(member(material, "certificate"), "rawBytes");
+    let entries = member(material, "tlogEntries").and_then(Value::as_array);
+    let signatures = member(envelope, "signatures").and_then(Value::as_array);
+    let (
+        Some(certificate_text),
+        Some([entry]),
+        Some(payload_text),
+        Some(payload_type),
+        Some([signature]),
+    ) = (
+        certificate_text,
+        entries.map(Vec::as_slice),
+        text(envelope, "payload"),
+        text(envelope, "payloadType"),
+        signatures.map(Vec::as_slice),
+    )
+    else {
+        return Err(ProofError::Form);
+    };
+    let Some(signature_text) = text(Some(signature), "sig") else {
+        return Err(ProofError::Form);
+    };
+    if !entry.is_object() {
+        return Err(ProofError::Form);
+    }
+    if compact_json_bytes(proof) > limits::PROOF_BYTES {
+        return Err(ProofError::Size);
+    }
+    let entry = Some(entry);
+
+    // 2
+    if payload_type != PAYLOAD_TYPE {
+        return Err(ProofError::Payload);
+    }
+    let payload = base64_decode(payload_text).ok_or(ProofError::Payload)?;
+    let in_toto = read_strict_json(&payload)
+        .filter(Value::is_object)
+        .ok_or(ProofError::Payload)?;
+    if text(Some(&in_toto), "predicateType") != Some(PREDICATE_TYPE) {
+        return Err(ProofError::Payload);
+    }
+    let stated = member(Some(&in_toto), "predicate")
+        .and_then(|predicate| read_statement(predicate, kind))
+        .ok_or(ProofError::Statement)?;
+
+    // 3
+    let integrated_time = count(member(entry, "integratedTime")).ok_or(ProofError::LogEntryTime)?;
+
+    // 4
+    let leaf_der = base64_decode(certificate_text).ok_or(ProofError::Certificate)?;
+    let leaf = Certificate::read(&leaf_der).ok_or(ProofError::Certificate)?;
+    let authority = trust
+        .authorities
+        .iter()
+        .find(|authority| leaf.is_issued_by(&authority.intermediate))
+        .ok_or(ProofError::CertificateIssuer)?;
+    if [&leaf, &authority.intermediate, &authority.root]
+        .iter()
+        .any(|certificate| !certificate.is_valid_at(integrated_time))
+    {
+        return Err(ProofError::CertificateValidity);
+    }
+    if leaf.is_authority() {
+        return Err(ProofError::CertificateAuthority);
+    }
+
+    // 5
+    identity(&leaf, &stated, &trust.repository)?;
+
+    // 6
+    let signature = base64_decode(signature_text).ok_or(ProofError::Signature)?;
+    if !leaf.signed_with_p256(&pre_authentication(payload_type, &payload), &signature) {
+        return Err(ProofError::Signature);
+    }
+
+    // 7
+    let log = bytes(member(entry, "logId"), "keyId")
+        .and_then(|key_id| trust.logs.iter().find(|log| log.id == key_id.as_slice()))
+        .ok_or(ProofError::Log)?;
+    let body_text = text(entry, "canonicalizedBody").ok_or(ProofError::LogEntry)?;
+    let body = base64_decode(body_text).ok_or(ProofError::LogEntry)?;
+    let record = read_strict_json(&body)
+        .filter(Value::is_object)
+        .ok_or(ProofError::LogEntry)?;
+    let record = Some(&record);
+    if text(record, "kind") != Some("dsse") || text(record, "apiVersion") != Some("0.0.1") {
+        return Err(ProofError::LogEntry);
+    }
+    let spec = member(record, "spec");
+    let payload_hash = member(spec, "payloadHash");
+    if text(payload_hash, "algorithm") != Some("sha256")
+        || text(payload_hash, "value") != Some(hex(&Sha256::digest(&payload)).as_str())
+    {
+        return Err(ProofError::LogEntry);
+    }
+    let logged = match member(spec, "signatures").and_then(Value::as_array) {
+        Some(logged) => match logged.as_slice() {
+            [logged] => Some(logged),
+            _ => None,
+        },
+        None => None,
+    };
+    if bytes(logged, "signature").as_deref() != Some(signature.as_slice()) {
+        return Err(ProofError::LogEntry);
+    }
+    let logged_certificate = bytes(logged, "verifier")
+        .and_then(|verifier| String::from_utf8(verifier).ok())
+        .and_then(|verifier| pem_der(&verifier, "CERTIFICATE"));
+    if logged_certificate.as_deref() != Some(leaf_der.as_slice()) {
+        return Err(ProofError::LogEntry);
+    }
+    let promised = count(member(entry, "logIndex"))
+        .zip(bytes(
+            member(entry, "inclusionPromise"),
+            "signedEntryTimestamp",
+        ))
+        .is_some_and(|(log_index, timestamp)| {
+            log.promised(body_text, integrated_time, log_index, &timestamp)
+        });
+    if !promised {
+        return Err(ProofError::SignedEntryTimestamp);
+    }
+    let inclusion = member(entry, "inclusionProof");
+    let root_hash = bytes(inclusion, "rootHash").and_then(|root| <[u8; 32]>::try_from(root).ok());
+    let path = member(inclusion, "hashes")
+        .and_then(Value::as_array)
+        .filter(|hashes| hashes.len() <= limits::PROOF_HASHES)
+        .and_then(|hashes| {
+            hashes
+                .iter()
+                .map(|hash| {
+                    let hash = base64_decode(hash.as_str()?)?;
+                    <[u8; 32]>::try_from(hash).ok()
+                })
+                .collect::<Option<Vec<[u8; 32]>>>()
+        });
+    let (Some(leaf_index), Some(tree_size), Some(root_hash), Some(path)) = (
+        count(member(inclusion, "logIndex")),
+        count(member(inclusion, "treeSize")),
+        root_hash,
+        path,
+    ) else {
+        return Err(ProofError::InclusionProof);
+    };
+    if audit_root(leaf_hash(&body), leaf_index, tree_size, &path) != Some(root_hash) {
+        return Err(ProofError::InclusionProof);
+    }
+    let signed = text(member(inclusion, "checkpoint"), "envelope")
+        .is_some_and(|checkpoint| log.signed_tree_head(checkpoint, tree_size, &root_hash));
+    if !signed {
+        return Err(ProofError::Checkpoint);
+    }
+    Ok(stated)
+}
+
+/// The bytes an operator signature signs for the release of `statement` and the env `env`:
+///
+/// ```text
+/// UTF-8("pickle.secure.v4.operator-approval\n" + env + "\n" + kind + "\n" + release + "\n"
+///       + git_commit + "\n" + subject + "\n")
+/// ```
+///
+/// The env is part of the bytes, so the operator signature for one env does not verify in
+/// another.
+pub fn operator_approval_bytes(env: &str, statement: &ReleaseStatement) -> Vec<u8> {
+    format!(
+        "{}{env}\n{}\n{}\n{}\n{}\n",
+        purpose::OPERATOR_APPROVAL,
+        statement.kind().as_str(),
+        statement.release,
+        statement.git_commit,
+        statement.subject_text()
+    )
+    .into_bytes()
+}
+
+/// Why an operator signature was not accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ApprovalError {
+    /// The value is not `{"v":4,"env":"...","key":"...","sig":b64u}`.
+    Form,
+    /// The signature is for another env than the env of the verifier.
+    Env,
+    /// The key is no operator signing key of the trust.
+    Key,
+    /// The signature is not the signature of that key over the bytes of this release and this
+    /// env.
+    Signature,
+}
+
+impl fmt::Display for ApprovalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            ApprovalError::Form => "the operator signature does not have its form",
+            ApprovalError::Env => "the operator signature is for another env",
+            ApprovalError::Key => "the operator signature names no operator signing key of the trust",
+            ApprovalError::Signature => {
+                "the operator signature is not the signature of its key over this release and this env"
+            }
+        })
+    }
+}
+
+impl std::error::Error for ApprovalError {}
+
+/// Verifies the operator signature of a release for the env of the verifier.
+///
+/// ```text
+/// operator_signature = JSON {"v":4,"env":"prod","key":"<identifier of the key>","sig":b64u(signature)}
+/// signature          = ECDSA P-256 SHA-256 (ASN.1 DER) over the bytes of operator_approval_bytes
+/// ```
+///
+/// The verifier checks that `env` is its own env, that `key` is the identifier of an operator
+/// signing key of the trust, and that `sig` is the signature of that key over the bytes made
+/// of its own env and of `statement`, the release statement [`verify_proof`] returned. The
+/// bytes are made of the verified statement, not of values the operator signature states.
+///
+/// There is no operator signature for the env `local`.
+pub fn verify_operator_signature(
+    operator_signature: &Value,
+    statement: &ReleaseStatement,
+    env: Env,
+    trust: &Trust,
+) -> Result<(), ApprovalError> {
+    let stated = Some(operator_signature);
+    let (Some(stated_env), Some(key), Some(signature)) = (
+        text(stated, "env"),
+        text(stated, "key"),
+        text(stated, "sig"),
+    ) else {
+        return Err(ApprovalError::Form);
+    };
+    if member(stated, "v").and_then(Value::as_u64) != Some(VERSION) {
+        return Err(ApprovalError::Form);
+    }
+    let signature = b64u_decode(signature).map_err(|_| ApprovalError::Form)?;
+    if env == Env::Local || stated_env != env.as_str() {
+        return Err(ApprovalError::Env);
+    }
+    let key = trust
+        .operator_keys
+        .iter()
+        .find(|known| known.id == key)
+        .ok_or(ApprovalError::Key)?;
+    let signed = operator_approval_bytes(env.as_str(), statement);
+    p256_verifies(&key.point, &signed, &signature)
+        .then_some(())
+        .ok_or(ApprovalError::Signature)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::rand::SystemRandom;
-    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    use crate::encoding::{b64u, base64};
+    use crate::testing::{
+        definitions_statement, node_statement, program_statement, ProofParts, Releases,
+        RunIdentity, INTEGRATED_TIME, PCRS,
+    };
     use serde_json::json;
 
-    /// The public key of the transparency log Rekor of rekor.sigstore.dev, as the node program
-    /// holds it.
-    const REKOR_KEY_PEM: &str = include_str!("../../enclave/release/rekor-key.pem");
-    /// The entry of that log with the index 150,000,000: `body`, `integrated_time`,
-    /// `log_index`, `log_id` and `signed_entry_timestamp`.
-    const REKOR_ENTRY: &str = include_str!("../tests/fixtures/rekor-entry-150000000.json");
-
-    const PCRS: [&str; 3] = [
-        "904d4e19f2cece358d8c0bcfdb278573decfcc739ce320c587c59d9ee73f5db594cd0c8e73539a087138e069223d8f47",
-        "4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493",
-        "a1952bc63a9e80a3a46eda48bb60236dfcb030d50bf81f02b5c50d20d42a905d1db7c82d3f1d4c4d5649b20697889d44",
-    ];
-    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    #[test]
+    fn the_embedded_trust_reads_and_holds_the_values_of_its_files() {
+        let trust = Trust::embedded().unwrap();
+        assert_eq!(trust.nitro_roots().len(), 1);
+        assert_eq!(
+            hex(&Sha256::digest(&trust.nitro_roots()[0])),
+            "641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b"
+        );
+        assert_eq!(
+            trust.log_ids(),
+            vec!["c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d"]
+        );
+        assert_eq!(
+            trust.repository().address,
+            "https://github.com/pickle-com/credential-enclave"
+        );
+        assert_eq!(
+            trust.operator_key_ids(),
+            vec!["d7f37c9078039593", "3da468360f48585d"]
+        );
+        // Every file trust.json names is compiled in.
+        let value: Value = serde_json::from_slice(TRUST_JSON).unwrap();
+        for name in ["nitro_roots", "transparency_logs"] {
+            for file in value[name].as_array().unwrap() {
+                assert!(TRUST_FILES
+                    .iter()
+                    .any(|(known, _)| Some(*known) == file.as_str()));
+            }
+        }
+    }
 
     #[test]
-    fn a_text_of_release_proofs_is_read_within_its_marks() {
-        // The marks are the arrays, the objects and the commas outside the strings.
-        assert_eq!(marks_of(b""), 0);
-        assert_eq!(marks_of(br#"{"a":1,"b":[true,null],"c":{}}"#), 6);
-        assert_eq!(marks_of(br#"["a,b","[","{"]"#), 3);
-        assert_eq!(marks_of(br#"["a\",[",1]"#), 2);
-        assert_eq!(marks_of(br#"["a\\",[1],2]"#), 4);
-        // One array of 1,024 elements has 1,024 marks: the array and 1,023 commas.
-        let of = |elements: usize| format!("[{}]", vec!["0"; elements].join(","));
-        assert_eq!(limits::RELEASE_TEXT_MARKS, 1_024);
-        assert_eq!(marks_of(of(1_024).as_bytes()), 1_024);
-        assert!(read_proof_text(of(1_024).as_bytes()).is_some());
-        assert!(read_json(of(1_025).as_bytes()).is_some());
-        assert!(read_proof_text(of(1_025).as_bytes()).is_none());
-        // The marks inside a string are bytes of that string.
-        let long = format!("[\"{}\"]", ",".repeat(4_000));
-        assert!(read_proof_text(long.as_bytes()).is_some());
-        // A statement with more marks is no release statement.
-        let statement = |inputs: usize| {
-            format!(
-                "{{\"release\":\"v1.0.0\",\"git_commit\":\"{COMMIT}\",\"pcr0\":\"{}\",\"pcr1\":\"{}\",\"pcr2\":\"{}\",\"inputs\":{}}}",
-                PCRS[0],
-                PCRS[1],
-                PCRS[2],
-                of(inputs)
+    fn a_trust_whose_values_fail_their_checks_does_not_read() {
+        let releases = Releases::new();
+        let trust = |change: fn(&mut TrustParts)| {
+            let mut parts = TrustParts {
+                nitro: vec![releases.nitro.root.clone()],
+                authorities: vec![(releases.root_der.clone(), releases.intermediate_der.clone())],
+                logs: vec![releases.log_spki.clone()],
+                operators: vec![[4u8; 65].to_vec()],
+            };
+            change(&mut parts);
+            Trust::new(
+                parts.nitro,
+                parts.authorities,
+                parts.logs,
+                crate::testing::repository(),
+                parts.operators,
             )
+            .map(|_| ())
         };
-        assert!(read_statement(statement(1_018).as_bytes()).is_some());
-        assert!(read_statement(statement(1_019).as_bytes()).is_none());
-    }
-
-    /// An ECDSA P-256 key of a test, in the place of the key of a log.
-    struct TestKey {
-        pair: EcdsaKeyPair,
-        spki: Vec<u8>,
-    }
-
-    impl TestKey {
-        fn new() -> TestKey {
-            let random = SystemRandom::new();
-            let pkcs8 =
-                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
-            let pair =
-                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &random)
-                    .unwrap();
-            let mut spki = P256_SPKI_PREFIX.to_vec();
-            spki.extend_from_slice(pair.public_key().as_ref());
-            TestKey { pair, spki }
+        struct TrustParts {
+            nitro: Vec<Vec<u8>>,
+            authorities: Vec<(Vec<u8>, Vec<u8>)>,
+            logs: Vec<Vec<u8>>,
+            operators: Vec<Vec<u8>>,
         }
-
-        /// The ASN.1 DER signature of this key over `message`.
-        fn sign(&self, message: &[u8]) -> Vec<u8> {
-            self.pair
-                .sign(&SystemRandom::new(), message)
-                .unwrap()
-                .as_ref()
-                .to_vec()
-        }
-
-        /// The PEM of the public key, in lines of 64 characters.
-        fn pem(&self) -> String {
-            let base64 = STANDARD.encode(&self.spki);
-            let lines: Vec<&str> = base64
-                .as_bytes()
-                .chunks(64)
-                .map(|line| std::str::from_utf8(line).unwrap())
-                .collect();
-            format!(
-                "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
-                lines.join("\n")
-            )
-        }
-
-        fn log(&self) -> TransparencyLog {
-            TransparencyLog::rekor_v1(&self.spki).unwrap()
-        }
-    }
-
-    /// The `measurements.json` of a release, with keys a reader does not read.
-    fn statement_of(release: &str) -> serde_json::Value {
-        json!({
-            "release": release, "git_commit": COMMIT,
-            "pcr0": PCRS[0], "pcr1": PCRS[1], "pcr2": PCRS[2],
-            "inputs": {"file/Cargo.lock": "aa"},
+        assert_eq!(trust(|_| {}), Ok(()));
+        assert!(trust(|parts| parts.nitro.clear()).is_err());
+        assert!(trust(|parts| parts.authorities.clear()).is_err());
+        // The intermediate in the place of the root: the root did not issue it.
+        assert!(trust(|parts| parts.authorities[0].0 = parts.authorities[0].1.clone()).is_err());
+        assert!(trust(|parts| parts.authorities[0].1 = b"not a certificate".to_vec()).is_err());
+        assert!(trust(|parts| parts.logs.clear()).is_err());
+        assert!(trust(|parts| parts.logs.push(parts.logs[0].clone())).is_err());
+        assert!(trust(|parts| parts.logs[0].truncate(90)).is_err());
+        assert!(trust(|parts| parts.operators.clear()).is_err());
+        assert!(trust(|parts| parts.operators[0][0] = 2).is_err());
+        assert!(trust(|parts| parts.operators = vec![[4u8; 65].to_vec(); 2]).is_err());
+        assert!(trust(|parts| {
+            parts.operators = (0..17u8)
+                .map(|index| {
+                    let mut point = [4u8; 65];
+                    point[1] = index;
+                    point.to_vec()
+                })
+                .collect()
         })
-    }
+        .is_err());
 
-    fn read(statement: &serde_json::Value) -> Option<ReleaseStatement> {
-        read_statement(statement.to_string().as_bytes())
-    }
-
-    #[test]
-    fn a_release_statement_states_a_release_its_commit_and_its_measurement() {
-        let stated = read(&statement_of("v1.2.0")).unwrap();
-        assert_eq!(stated.release, "v1.2.0");
-        assert_eq!(stated.git_commit, COMMIT);
-        assert_eq!(
-            stated.pcrs.map(|pcr| hex(&pcr)),
-            PCRS.map(|pcr| pcr.to_string())
-        );
-        assert_eq!(
-            stated.measurement(),
-            ReleaseMeasurement {
-                release: "v1.2.0".to_string(),
-                pcrs: stated.pcrs
-            }
-        );
-        // The file as a build writes it: indented, with a line feed at its end.
-        let written = serde_json::to_string_pretty(&statement_of("v1.2.0")).unwrap() + "\n";
-        assert_eq!(read_statement(written.as_bytes()), Some(stated));
-    }
-
-    #[test]
-    fn a_statement_with_a_missing_or_malformed_field_is_refused() {
-        let with = |change: fn(&mut serde_json::Value)| {
-            let mut statement = statement_of("v1.2.0");
-            change(&mut statement);
-            read(&statement)
+        // The identifier trust.json states for an operator key is the one of its public key.
+        let wrong_id = String::from_utf8(TRUST_JSON.to_vec())
+            .unwrap()
+            .replace("d7f37c9078039593", "d7f37c9078039594");
+        let files = |name: &str| {
+            TRUST_FILES
+                .iter()
+                .find(|(known, _)| *known == name)
+                .map(|(_, bytes)| *bytes)
         };
-        assert!(with(|_| {}).is_some());
-
-        let changes: [fn(&mut serde_json::Value); 22] = [
-            |statement| {
-                statement.as_object_mut().unwrap().shift_remove("release");
-            },
-            |statement| {
-                statement
-                    .as_object_mut()
-                    .unwrap()
-                    .shift_remove("git_commit");
-            },
-            |statement| {
-                statement.as_object_mut().unwrap().shift_remove("pcr0");
-            },
-            |statement| {
-                statement.as_object_mut().unwrap().shift_remove("pcr2");
-            },
-            |statement| statement["release"] = json!(1),
-            |statement| statement["pcr1"] = json!(null),
-            |statement| statement["git_commit"] = json!(7),
-            // A commit of 39 and of 41 characters, in upper case, and the name of a branch.
-            |statement| statement["git_commit"] = json!(COMMIT[1..]),
-            |statement| statement["git_commit"] = json!(format!("{COMMIT}0")),
-            |statement| statement["git_commit"] = json!(COMMIT.to_uppercase()),
-            |statement| statement["git_commit"] = json!("main"),
-            // 94 and 98 characters, an upper-case character, a character that is no digit.
-            |statement| statement["pcr0"] = json!(PCRS[0][2..]),
-            |statement| statement["pcr1"] = json!(format!("{}00", PCRS[1])),
-            |statement| statement["pcr2"] = json!(PCRS[2].to_uppercase()),
-            |statement| statement["pcr0"] = json!(PCRS[0].replacen('9', "g", 1)),
-            |statement| statement["pcr1"] = json!([PCRS[1]]),
-            // The measurement of a debug-mode enclave.
-            |statement| statement["pcr0"] = json!("0".repeat(96)),
-            |statement| statement["pcr1"] = json!("0".repeat(96)),
-            |statement| statement["pcr2"] = json!("0".repeat(96)),
-            // A release that is not the name of a release.
-            |statement| statement["release"] = json!("dev"),
-            |statement| statement["release"] = json!("v1.2.0 "),
-            |statement| *statement = json!([statement.clone()]),
-        ];
-        for (index, change) in changes.into_iter().enumerate() {
-            assert_eq!(with(change), None, "{index}");
-        }
-        // Not JSON, not an object, a text after the object, bytes that are not UTF-8 inside
-        // a string no reader reads, and a byte order mark.
-        let text = statement_of("v1.2.0").to_string();
-        let not_utf8 = [&text.as_bytes()[..text.len() - 1], b",\"note\":\"\xff\"}"].concat();
-        assert!(std::str::from_utf8(&not_utf8).is_err());
-        for statement in [
-            &b"not json"[..],
-            b"\"text\"",
-            b"",
-            &[text.as_bytes(), b"x"].concat(),
-            &not_utf8,
-            &[b"\xef\xbb\xbf", text.as_bytes()].concat(),
-        ] {
-            assert_eq!(read_statement(statement), None);
-        }
-        // A key of the five that occurs twice: the statement states two values for it. An
-        // escaped key is that key.
-        for twice in [
-            format!(r#"{{"pcr0":"{}",{}"#, PCRS[0], &text[1..]),
-            format!(r#"{{"pcr\u0030":"{}",{}"#, PCRS[0], &text[1..]),
-            format!(r#"{},"release":"v1.2.0"}}"#, &text[..text.len() - 1]),
-            format!(r#"{},"git_commit":"{COMMIT}"}}"#, &text[..text.len() - 1]),
-        ] {
-            assert!(serde_json::from_str::<serde_json::Value>(&twice).is_ok());
-            assert_eq!(read_statement(twice.as_bytes()), None, "{twice}");
-        }
-        // Another key that occurs twice is not read.
-        let other_twice = format!(r#"{{"note":1,{},"note":2}}"#, &text[1..text.len() - 1]);
-        assert!(read_statement(other_twice.as_bytes()).is_some());
+        assert!(Trust::read(wrong_id.as_bytes(), files).is_err());
+        assert!(Trust::read(TRUST_JSON, |_| None).is_err());
     }
 
     #[test]
-    fn a_statement_of_more_than_16384_bytes_or_of_more_than_32_levels_is_refused() {
-        // White space after the object fills the statement to an exact length.
-        let filled = |length: usize| {
-            let mut statement = statement_of("v1.2.0").to_string().into_bytes();
-            assert!(statement.len() < length);
-            statement.resize(length, b' ');
-            statement
-        };
-        assert_eq!(limits::RELEASE_STATEMENT_BYTES, 16_384);
-        assert!(read_statement(&filled(16_384)).is_some());
-        assert_eq!(read_statement(&filled(16_385)), None);
-
-        // The object of the statement is the first level: a key no reader reads may hold 31
-        // arrays inside one another, and not 32.
-        let nested = |levels: usize| {
-            let mut statement = statement_of("v1.2.0");
-            statement["note"] = (0..levels).fold(json!(1), |inner, _| json!([inner]));
-            read(&statement)
-        };
-        assert!(nested(31).is_some());
-        assert_eq!(nested(32), None);
-        assert!(is_sound_json(&json!(1)));
-        assert!(is_sound_json(&json!({"a": [{"b": []}]})));
-    }
-
-    #[test]
-    fn the_name_of_a_release_begins_with_v_and_holds_the_characters_of_a_tag() {
-        for name in [
-            "v1.2.3",
-            "v2.4.0-rc.1",
-            "v0",
-            "vA_b-c.9",
-            "v2026.11.24",
-            "vv",
+    fn the_tag_of_a_release_has_the_form_of_its_kind() {
+        for (tag, taken) in [
+            ("v3.0.0", true),
+            ("v3.0.0-rc.1", true),
+            ("v10.20.30-rc.12", true),
+            ("v03.0.0", true),
+            ("v3.0", false),
+            ("v3.0.0.1", false),
+            ("3.0.0", false),
+            ("v3.0.0-alpha-check", false),
+            ("v3.0.0-rc.", false),
+            ("v3.0.0-rc.1.2", false),
+            ("v3.0.x", false),
+            ("v3..0", false),
+            ("definitions-v1", false),
         ] {
-            assert!(is_release_name(name), "{name}");
+            assert_eq!(is_release_tag(ReleaseKind::Node, tag, None), taken, "{tag}");
         }
-        for name in [
-            "", "v", "dev", "1.2.3", "V1.2.3", "v1.2.3 ", " v1.2.3", "v1.2.3\n", "v1.2.3+1",
-            "v1/2", "v1@2", "v１.2.3", "vé",
-        ] {
-            assert!(!is_release_name(name), "{name:?}");
-        }
-    }
-
-    #[test]
-    fn a_list_of_old_releases_names_releases_and_their_measurements() {
-        let element = |release: &str| json!({"release": release, "pcr0": PCRS[0], "pcr1": PCRS[1], "pcr2": PCRS[2]});
-        let read = |list: serde_json::Value| read_predecessors(list.to_string().as_bytes());
-
-        assert_eq!(read_predecessors(b"[]"), Some(Vec::new()));
-        assert_eq!(read_predecessors(b" [ ]\n"), Some(Vec::new()));
-        // The releases of the list, in its order. No release of the list is compared with
-        // another one or with the release of the program that holds the list.
-        let list = read(json!([
-            element("v2.0.0"),
-            element("v1.1.0-rc.1"),
-            element("v9.0.0")
-        ]))
-        .unwrap();
-        assert_eq!(
-            list.iter()
-                .map(|element| element.release.as_str())
-                .collect::<Vec<_>>(),
-            ["v2.0.0", "v1.1.0-rc.1", "v9.0.0"]
-        );
-        for predecessor in &list {
-            assert_eq!(
-                predecessor.pcrs.map(|pcr| hex(&pcr)),
-                PCRS.map(|pcr| pcr.to_string())
-            );
-        }
-
-        // Malformed elements and lists.
-        let with = |change: fn(&mut serde_json::Value)| {
-            let mut value = element("v1.0.0");
-            change(&mut value);
-            json!([value])
-        };
-        assert!(read(with(|_| {})).is_some());
-        let changes: [fn(&mut serde_json::Value); 12] = [
-            |element| element["release"] = json!("dev"),
-            |element| element["release"] = json!("1.0.0"),
-            |element| element["release"] = json!(1),
-            |element| {
-                element.as_object_mut().unwrap().shift_remove("release");
-            },
-            |element| {
-                element.as_object_mut().unwrap().shift_remove("pcr1");
-            },
-            |element| element["pcr0"] = json!(PCRS[0][1..]),
-            |element| element["pcr1"] = json!(PCRS[1].to_uppercase()),
-            |element| element["pcr2"] = json!(format!("{}0", PCRS[2])),
-            |element| element["pcr2"] = json!(7),
-            // The measurement of a debug-mode enclave.
-            |element| element["pcr0"] = json!("0".repeat(96)),
-            |element| element["pcr2"] = json!("0".repeat(96)),
-            |element| *element = json!([element["release"], PCRS[0], PCRS[1], PCRS[2]]),
-        ];
-        for (index, change) in changes.into_iter().enumerate() {
-            assert_eq!(read(with(change)), None, "{index}");
-        }
-        // One such element refuses the whole list.
-        assert_eq!(read(json!([element("v1.0.0"), element("dev")])), None);
-        for list in [
-            &b""[..],
-            b"{}",
-            b"null",
-            b"[",
-            b"[]x",
-            b"[null]",
-            b"[\"v1.0.0\"]",
-            b"not json",
-        ] {
-            assert_eq!(read_predecessors(list), None);
-        }
-        // An element that names a key twice.
-        let twice = format!(
-            r#"[{{"release":"v1.0.0","release":"v1.0.1","pcr0":"{}","pcr1":"{}","pcr2":"{}"}}]"#,
-            PCRS[0], PCRS[1], PCRS[2]
-        );
-        assert_eq!(read_predecessors(twice.as_bytes()), None);
-    }
-
-    #[test]
-    fn the_signed_entry_timestamp_of_a_real_entry_of_the_log_verifies() {
-        // The key of the log is the one whose identifier the log itself states.
-        let log_key = public_key_der(REKOR_KEY_PEM).unwrap();
-        assert!(is_p256_public_key(&log_key));
-        assert_eq!(
-            log_id(&log_key),
-            "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d"
-        );
-        let log = TransparencyLog::rekor_v1(&log_key).unwrap();
-        assert_eq!(log.id(), log_id(&log_key));
-        assert!(log.has_id(&Sha256::digest(&log_key)));
-        assert!(!log.has_id(&Sha256::digest(&log_key)[..31]));
-
-        let entry: serde_json::Value = serde_json::from_str(REKOR_ENTRY).unwrap();
-        let body = entry["body"].as_str().unwrap();
-        let integrated_time = entry["integrated_time"].as_u64().unwrap();
-        let log_index = entry["log_index"].as_u64().unwrap();
-        assert_eq!(entry["log_id"], log.id());
-        assert_eq!((integrated_time, log_index), (1_732_051_154, 150_000_000));
-        let timestamp = STANDARD
-            .decode(entry["signed_entry_timestamp"].as_str().unwrap())
-            .unwrap();
-
-        // The bytes the log signed.
-        let signed = signed_entry(body, integrated_time, &log.id(), log_index).unwrap();
-        assert!(signed.starts_with("{\"body\":\"eyJhcGlWZXJzaW9uIjoiMC4wLjEi"));
-        assert!(signed.ends_with(
-            "\",\"integratedTime\":1732051154,\"logID\":\"c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d\",\"logIndex\":150000000}"
+        assert!(is_release_tag(
+            ReleaseKind::Program,
+            "secure-program-v100",
+            Some(100)
         ));
-        assert!(log.promised(body, integrated_time, log_index, &timestamp));
-        // Another time, another index, another body and another key do not verify.
-        assert!(!log.promised(body, integrated_time + 1, log_index, &timestamp));
-        assert!(!log.promised(body, integrated_time, log_index + 1, &timestamp));
-        assert!(!log.promised(
-            &format!("{body}AAAA"),
-            integrated_time,
-            log_index,
-            &timestamp
+        assert!(!is_release_tag(
+            ReleaseKind::Program,
+            "secure-program-v100",
+            Some(101)
         ));
-        assert!(!TestKey::new()
-            .log()
-            .promised(body, integrated_time, log_index, &timestamp));
-        // Bytes behind the signature.
-        let longer = [&timestamp[..], &[0u8]].concat();
-        assert!(!log.promised(body, integrated_time, log_index, &longer));
+        assert!(!is_release_tag(
+            ReleaseKind::Program,
+            "secure-program-v0100",
+            Some(100)
+        ));
+        assert!(!is_release_tag(
+            ReleaseKind::Program,
+            "secure-program-v100",
+            None
+        ));
+        assert!(is_release_tag(
+            ReleaseKind::Definitions,
+            "definitions-v1",
+            None
+        ));
+        assert!(!is_release_tag(
+            ReleaseKind::Definitions,
+            "definitions-v",
+            None
+        ));
+        assert!(!is_release_tag(
+            ReleaseKind::Definitions,
+            "definitions-v1a",
+            None
+        ));
     }
 
     #[test]
-    fn a_body_with_a_character_outside_the_base64_alphabet_has_no_signed_entry_timestamp() {
-        // The log signs whatever bytes the entry gives: such a body is not put into the signed
-        // bytes at all.
-        let key = TestKey::new();
-        let log = key.log();
-        for character in ["\"", "\\", " ", "\n", "-", "_", ",", "}", "é"] {
-            let body = format!("AAAA{character}");
-            let signed = format!(
-                "{{\"body\":\"{body}\",\"integratedTime\":1,\"logID\":\"{}\",\"logIndex\":2}}",
-                log.id()
-            );
-            assert!(
-                !log.promised(&body, 1, 2, &key.sign(signed.as_bytes())),
-                "{character:?}"
-            );
-        }
-        assert_eq!(signed_entry("ab\"cd", 1, "id", 2), None);
+    fn a_proof_of_each_kind_verifies_to_its_statement() {
+        let releases = Releases::new();
+        let trust = releases.trust();
+        let node = node_statement("v3.0.0", &PCRS);
+        let stated = verify_proof(&releases.proof(&node), ReleaseKind::Node, &trust).unwrap();
+        assert_eq!(stated.release, "v3.0.0");
+        assert_eq!(stated.pcrs(), Some(PCRS));
+        assert_eq!(stated.kind(), ReleaseKind::Node);
+
+        let source = b"const VERSION = 100;";
+        let program = program_statement(100, source);
+        let stated = verify_proof(&releases.proof(&program), ReleaseKind::Program, &trust).unwrap();
+        assert_eq!(stated.version(), Some(100));
+        assert_eq!(stated.sha256(), Some(Sha256::digest(source).into()));
+
+        let definitions = definitions_statement("definitions-v1", b"{}");
+        let proof = releases.proof(&definitions);
+        let stated = verify_proof(&proof, ReleaseKind::Definitions, &trust).unwrap();
+        assert_eq!(stated.sha256(), Some(Sha256::digest(b"{}").into()));
+        // A proof of one kind is no proof of another kind.
         assert_eq!(
-            signed_entry("AZaz09+/=", 1, "id", 2).as_deref(),
-            Some(r#"{"body":"AZaz09+/=","integratedTime":1,"logID":"id","logIndex":2}"#)
+            verify_proof(&proof, ReleaseKind::Node, &trust),
+            Err(ProofError::Statement)
         );
-        let signed = signed_entry("AAAA", 1, &log.id(), 2).unwrap();
-        assert!(log.promised("AAAA", 1, 2, &key.sign(signed.as_bytes())));
+        // A proof under another trust.
+        let other = Releases::new();
+        assert_eq!(
+            verify_proof(&proof, ReleaseKind::Definitions, &other.trust()),
+            Err(ProofError::CertificateIssuer)
+        );
     }
 
     #[test]
-    fn a_public_key_and_a_certificate_are_read_from_their_pem() {
-        let key = TestKey::new();
-        assert_eq!(public_key_der(&key.pem()).as_deref(), Some(&key.spki[..]));
-        // Without the last line break, with other line breaks and with white space around.
-        let pem = key.pem();
-        assert_eq!(
-            public_key_der(pem.trim_end()).as_deref(),
-            Some(&key.spki[..])
-        );
-        assert_eq!(
-            public_key_der(&format!("\n {}\n", pem.replace('\n', "\r\n"))).as_deref(),
-            Some(&key.spki[..])
-        );
-        for text in [
-            "",
-            "-----BEGIN PUBLIC KEY-----",
-            "-----BEGIN PUBLIC KEY-----END PUBLIC KEY-----",
-            &pem.replace("PUBLIC KEY", "EC PUBLIC KEY"),
-            &pem.replace("-----END PUBLIC KEY-----", ""),
-            &pem.replace(
-                "-----BEGIN PUBLIC KEY-----",
-                "-----BEGIN PUBLIC KEY-----\n!",
-            ),
-            &format!("x{pem}"),
-            &format!("{pem}x"),
-        ] {
-            assert_eq!(public_key_der(text), None, "{text:?}");
-        }
-        // The PEM of another kind is read under the name of its kind only.
-        let certificate = pem.replace("PUBLIC KEY", "CERTIFICATE");
-        assert_eq!(
-            pem_der(&certificate, "CERTIFICATE").as_deref(),
-            Some(&key.spki[..])
-        );
-        assert_eq!(pem_der(&certificate, "PUBLIC KEY"), None);
-        assert_eq!(pem_der(&pem, "CERTIFICATE"), None);
-        // The base64 between the two lines has its padding and no bits of no byte.
-        let begin = "-----BEGIN PUBLIC KEY-----";
-        let end = "-----END PUBLIC KEY-----";
-        assert_eq!(
-            pem_der(&format!("{begin}AAAA{end}"), "PUBLIC KEY"),
-            Some(vec![0, 0, 0])
-        );
-        assert_eq!(
-            pem_der(&format!("{begin}{end}"), "PUBLIC KEY"),
-            Some(Vec::new())
-        );
-        for inner in ["AAA", "AA=", "AB==", "AAAA=", "AA==AAAA"] {
-            assert_eq!(
-                pem_der(&format!("{begin}{inner}{end}"), "PUBLIC KEY"),
-                None,
-                "{inner}"
-            );
-        }
+    fn checks_1_to_3_judge_the_form_the_statement_and_the_time() {
+        let releases = Releases::new();
+        let trust = releases.trust();
+        let statement = node_statement("v3.0.0", &PCRS);
+        let proof = releases.proof(&statement);
+        let verify = |proof: &Value| verify_proof(proof, ReleaseKind::Node, &trust).map(|_| ());
+        assert_eq!(verify(&proof), Ok(()));
 
-        // A key that is not the SubjectPublicKeyInfo of a P-256 key is the key of no log: one
-        // byte less, one byte more, another curve identifier, a compressed point, the bare
-        // point.
-        assert!(is_p256_public_key(&key.spki));
-        let mut other_curve = key.spki.clone();
-        other_curve[22] = 0x06;
-        let mut compressed = key.spki.clone();
-        compressed[26] = 0x02;
-        for spki in [
-            &key.spki[..90],
-            &[&key.spki[..], &[0u8]].concat(),
-            &other_curve,
-            &compressed,
-            &key.spki[26..],
-            &[],
-        ] {
-            assert!(!is_p256_public_key(spki));
-            assert!(TransparencyLog::rekor_v1(spki).is_none());
-        }
-    }
-
-    /// The Merkle tree hash of leaf hashes (RFC 6962 section 2.1), by its recursive
-    /// definition.
-    fn tree_hash(leaves: &[[u8; 32]]) -> [u8; 32] {
-        match leaves {
-            [leaf] => *leaf,
-            _ => {
-                // The largest power of two below the number of leaves.
-                let split = leaves.len().next_power_of_two() / 2;
-                node_hash(&tree_hash(&leaves[..split]), &tree_hash(&leaves[split..]))
-            }
-        }
-    }
-
-    /// The audit path of the leaf `index` (RFC 6962 section 2.1.1), by its recursive
-    /// definition.
-    fn audit_path(index: usize, leaves: &[[u8; 32]]) -> Vec<[u8; 32]> {
-        if leaves.len() == 1 {
-            return Vec::new();
-        }
-        let split = leaves.len().next_power_of_two() / 2;
-        if index < split {
-            let mut path = audit_path(index, &leaves[..split]);
-            path.push(tree_hash(&leaves[split..]));
-            path
-        } else {
-            let mut path = audit_path(index - split, &leaves[split..]);
-            path.push(tree_hash(&leaves[..split]));
-            path
-        }
-    }
-
-    #[test]
-    fn the_audit_path_of_every_leaf_of_a_tree_leads_to_its_root() {
-        for size in 1..=70usize {
-            let leaves: Vec<[u8; 32]> = (0..size)
-                .map(|leaf| leaf_hash(format!("leaf {leaf}").as_bytes()))
-                .collect();
-            let root = tree_hash(&leaves);
-            for index in 0..size {
-                let path = audit_path(index, &leaves);
-                let leaf = leaves[index];
-                let (index, size) = (index as u64, size as u64);
-                assert_eq!(
-                    audit_root(leaf, index, size, &path),
-                    Some(root),
-                    "{index} of {size}"
-                );
-                // Another leaf, and a path without its last hash and with one hash more.
-                assert_ne!(
-                    audit_root([0x5a; 32], index, size, &path),
-                    Some(root),
-                    "{index} of {size}"
-                );
-                if let Some((_, shorter)) = path.split_last() {
-                    assert_eq!(audit_root(leaf, index, size, shorter), None);
+        // 1
+        assert_eq!(verify(&json!([proof.clone()])), Err(ProofError::Form));
+        let changed = |change: fn(&mut Value)| {
+            let mut proof = proof.clone();
+            change(&mut proof);
+            verify(&proof)
+        };
+        assert_eq!(
+            changed(|proof| proof["verificationMaterial"]["tlogEntries"] = json!([])),
+            Err(ProofError::Form)
+        );
+        assert_eq!(
+            changed(|proof| {
+                let entry = proof["verificationMaterial"]["tlogEntries"][0].clone();
+                proof["verificationMaterial"]["tlogEntries"] = json!([entry.clone(), entry]);
+            }),
+            Err(ProofError::Form)
+        );
+        assert_eq!(
+            changed(|proof| proof["dsseEnvelope"]["signatures"] = json!([])),
+            Err(ProofError::Form)
+        );
+        assert_eq!(
+            changed(|proof| proof["verificationMaterial"]["certificate"] = json!({})),
+            Err(ProofError::Form)
+        );
+        assert_eq!(
+            changed(|proof| proof["padding"] = json!("x".repeat(65_536))),
+            Err(ProofError::Size)
+        );
+        assert_eq!(
+            changed(|proof| {
+                let mut nested = json!(1);
+                for _ in 0..32 {
+                    nested = json!([nested]);
                 }
-                let longer = [&path[..], &[[0x11; 32]]].concat();
-                assert_eq!(audit_root(leaf, index, size, &longer), None);
-            }
-            // An index that is not below the size.
-            assert_eq!(audit_root(leaves[0], size as u64, size as u64, &[]), None);
-        }
-        assert_eq!(audit_root([1; 32], 0, 0, &[]), None);
-        assert_eq!(audit_root([1; 32], 0, 1, &[]), Some([1; 32]));
-        assert_eq!(audit_root([1; 32], u64::MAX, u64::MAX, &[]), None);
-    }
+                proof["nested"] = nested;
+            }),
+            Err(ProofError::Form)
+        );
 
-    /// The checkpoint of a tree of `size` leaves with the root `root`, signed by `key` under
-    /// the key ID of `named`.
-    fn checkpoint_of(key: &TestKey, named: &TransparencyLog, size: u64, root: &[u8; 32]) -> String {
-        let note = format!("log.test - 7\n{size}\n{}\n", STANDARD.encode(root));
-        let signature = [&named.id[..4], &key.sign(note.as_bytes())].concat();
-        format!("{note}\n\u{2014} log.test {}\n", STANDARD.encode(signature))
+        // 2
+        assert_eq!(
+            changed(|proof| proof["dsseEnvelope"]["payloadType"] = json!("text/plain")),
+            Err(ProofError::Payload)
+        );
+        assert_eq!(
+            changed(|proof| proof["dsseEnvelope"]["payload"] = json!("e30")),
+            Err(ProofError::Payload)
+        );
+        let with_statement = |statement: Value| verify(&releases.proof(&statement));
+        let mut other_tag = statement.clone();
+        other_tag["release"] = json!("v3.0.0-alpha-check");
+        assert_eq!(with_statement(other_tag), Err(ProofError::Statement));
+        let mut debug = statement.clone();
+        debug["pcr1"] = json!("0".repeat(96));
+        assert_eq!(with_statement(debug), Err(ProofError::Statement));
+        let mut upper = statement.clone();
+        upper["pcr0"] = json!("A0".repeat(48));
+        assert_eq!(with_statement(upper), Err(ProofError::Statement));
+        let mut short_commit = statement.clone();
+        short_commit["git_commit"] = json!("0123456");
+        assert_eq!(with_statement(short_commit), Err(ProofError::Statement));
+        // Another predicate type, and a payload that names a key twice.
+        let mut parts = ProofParts::new(
+            &releases,
+            &statement,
+            &RunIdentity::of("v3.0.0", "0123456789abcdef0123456789abcdef01234567"),
+        );
+        parts.payload = String::from_utf8(parts.payload.clone())
+            .unwrap()
+            .replace("statement/v4", "release/v1")
+            .into_bytes();
+        parts.sign();
+        assert_eq!(verify(&parts.bundle(&releases)), Err(ProofError::Payload));
+        let mut twice = ProofParts::new(
+            &releases,
+            &statement,
+            &RunIdentity::of("v3.0.0", "0123456789abcdef0123456789abcdef01234567"),
+        );
+        twice.payload = String::from_utf8(twice.payload.clone())
+            .unwrap()
+            .replacen(
+                "\"kind\":\"node\"",
+                "\"kind\":\"program\",\"kind\":\"node\"",
+                1,
+            )
+            .into_bytes();
+        twice.sign();
+        assert_eq!(verify(&twice.bundle(&releases)), Err(ProofError::Payload));
+
+        // 3: a JSON number is no count.
+        assert_eq!(
+            changed(|proof| {
+                proof["verificationMaterial"]["tlogEntries"][0]["integratedTime"] =
+                    json!(INTEGRATED_TIME)
+            }),
+            Err(ProofError::LogEntryTime)
+        );
+        assert_eq!(
+            changed(|proof| {
+                proof["verificationMaterial"]["tlogEntries"][0]["integratedTime"] =
+                    json!(format!("0{INTEGRATED_TIME}"))
+            }),
+            Err(ProofError::LogEntryTime)
+        );
     }
 
     #[test]
-    fn a_checkpoint_is_the_note_of_a_tree_head_that_the_log_signed() {
-        let key = TestKey::new();
-        let log = key.log();
-        let root = [0x42u8; 32];
-        let checkpoint = checkpoint_of(&key, &log, 11, &root);
-        assert!(log.signed_tree_head(&checkpoint, 11, &root));
-        // Another size and another root than the note states.
-        assert!(!log.signed_tree_head(&checkpoint, 12, &root));
-        assert!(!log.signed_tree_head(&checkpoint, 11, &[0x43; 32]));
-        // The checkpoint of another key, also under the key ID of this log.
-        let other = TestKey::new();
-        assert!(!log.signed_tree_head(&checkpoint_of(&other, &other.log(), 11, &root), 11, &root));
-        assert!(!log.signed_tree_head(&checkpoint_of(&other, &log, 11, &root), 11, &root));
-        // A changed note under the signature of the log.
-        assert!(!log.signed_tree_head(
-            &checkpoint.replace("log.test - 7", "log.test - 8"),
-            11,
-            &root
-        ));
-        // No empty line, no line of the log, a note of two lines, a note without an origin, a
-        // size with a leading zero.
-        let (note, lines) = checkpoint.split_once("\n\n").unwrap();
-        assert!(!log.signed_tree_head(&format!("{note}\n{lines}"), 11, &root));
-        assert!(!log.signed_tree_head(&format!("{note}\n\n"), 11, &root));
-        assert!(!log.signed_tree_head(&format!("log.test - 7\n11\n\n{lines}"), 11, &root));
-        let signed_as = |note: &str| {
-            let signature = [&log.id[..4], &key.sign(note.as_bytes())].concat();
-            format!("{note}\n\u{2014} log.test {}\n", STANDARD.encode(signature))
-        };
-        let root_text = STANDARD.encode(root);
-        assert!(log.signed_tree_head(&signed_as(&format!("o\n11\n{root_text}\n")), 11, &root));
-        assert!(!log.signed_tree_head(&signed_as(&format!("\n11\n{root_text}\n")), 11, &root));
-        assert!(!log.signed_tree_head(&signed_as(&format!("o\n011\n{root_text}\n")), 11, &root));
-        assert!(!log.signed_tree_head(&signed_as(&format!("o\n11\n{root_text}=\n")), 11, &root));
-        // A further line of the note is not read: the signature of the log covers it.
-        assert!(log.signed_tree_head(
-            &signed_as(&format!("o\n11\n{root_text}\n1795000100\n")),
-            11,
-            &root
-        ));
+    fn checks_4_to_6_judge_the_certificate_where_the_run_began_and_the_signature() {
+        let releases = Releases::new();
+        let trust = releases.trust();
+        let statement = node_statement("v3.0.0-rc.1", &PCRS);
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let identity = RunIdentity::of("v3.0.0-rc.1", commit);
+        let verify = |proof: &Value| verify_proof(proof, ReleaseKind::Node, &trust).map(|_| ());
 
-        // The line of a witness and a line of another key under the name of the log are not
-        // read. A second line of the key of the log that is no signature of it refuses the
-        // checkpoint.
-        let witness = checkpoint_of(&other, &other.log(), 11, &root);
-        let (_, witness_line) = witness.split_once("\n\n").unwrap();
-        assert!(log.signed_tree_head(&format!("{checkpoint}{witness_line}"), 11, &root));
-        let forged = checkpoint_of(&other, &log, 11, &root);
-        let (_, forged_line) = forged.split_once("\n\n").unwrap();
-        assert!(!log.signed_tree_head(&format!("{checkpoint}{forged_line}"), 11, &root));
-        assert!(!log.signed_tree_head(&format!("{note}\n\n{forged_line}{lines}"), 11, &root));
-        // A line without a name, without the dash, with a signature that is no base64 and with
-        // the four bytes of the key ID alone is no line of the log.
-        let encoded = lines.trim_end().rsplit(' ').next().unwrap();
-        for line in [
-            format!("\u{2014}  {encoded}\n"),
-            format!("- log.test {encoded}\n"),
-            format!("\u{2014} log.test {encoded}!\n"),
-            format!("\u{2014} log.test {}\n", STANDARD.encode(&log.id[..4])),
+        // 4: at a time outside the validity of the certificate.
+        let mut late = ProofParts::new(&releases, &statement, &identity);
+        late.integrated_time = INTEGRATED_TIME + 40 * 86_400;
+        assert_eq!(
+            verify(&late.bundle(&releases)),
+            Err(ProofError::CertificateValidity)
+        );
+        let mut garbled = releases.proof(&statement);
+        garbled["verificationMaterial"]["certificate"]["rawBytes"] = json!(base64(b"no DER"));
+        assert_eq!(verify(&garbled), Err(ProofError::Certificate));
+        // The intermediate certificate in the place of the certificate of the run: the root
+        // issued it, no intermediate certificate did.
+        let mut authority = releases.proof(&statement);
+        authority["verificationMaterial"]["certificate"]["rawBytes"] =
+            json!(base64(&releases.intermediate_der));
+        assert_eq!(verify(&authority), Err(ProofError::CertificateIssuer));
+
+        // 5: each value the certificate must state.
+        for (number, value) in [
+            (8u8, "https://accounts.google.com"),
+            (12, "https://github.com/pickle-com/other"),
+            (13, "ffffffffffffffffffffffffffffffffffffffff"),
+            (14, "refs/tags/v3.0.0"),
+            (14, "refs/heads/main"),
+            (15, "1"),
+            (17, "2"),
+            (20, "workflow_dispatch"),
         ] {
-            assert!(
-                !log.signed_tree_head(&format!("{note}\n\n{line}"), 11, &root),
-                "{line}"
-            );
-            assert!(
-                log.signed_tree_head(&format!("{note}\n\n{line}{lines}"), 11, &root),
-                "{line}"
+            let other = identity.clone().with(number, value);
+            assert_eq!(
+                verify(&releases.proof_with(&statement, &other)),
+                Err(ProofError::Identity(number)),
+                "{number} {value}"
             );
         }
+        for number in [8u8, 12, 13, 14, 15, 17, 20] {
+            assert_eq!(
+                verify(&releases.proof_with(&statement, &identity.clone().without(number))),
+                Err(ProofError::Identity(number))
+            );
+        }
+        // The workflow that signed is not judged: any other extension changes nothing.
+        let more = identity.clone().with(9, "https://github.com/pickle-com/credential-enclave/.github/workflows/any.yml@refs/tags/v3.0.0-rc.1");
+        assert_eq!(verify(&releases.proof_with(&statement, &more)), Ok(()));
+
+        // 6: the signature of another key, and a payload changed after it was signed.
+        let mut forged = ProofParts::new(&releases, &statement, &identity);
+        let other = ProofParts::new(&releases, &statement, &identity);
+        forged.signature = other.signature.clone();
+        assert_eq!(
+            verify(&forged.bundle(&releases)),
+            Err(ProofError::Signature)
+        );
+    }
+
+    #[test]
+    fn check_7_judges_the_entry_of_the_log() {
+        let releases = Releases::new();
+        let trust = releases.trust();
+        let statement = node_statement("v3.0.0", &PCRS);
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let identity = RunIdentity::of("v3.0.0", commit);
+        let parts = ProofParts::new(&releases, &statement, &identity);
+        let proof = parts.bundle(&releases);
+        let verify = |proof: &Value| verify_proof(proof, ReleaseKind::Node, &trust).map(|_| ());
+        assert_eq!(verify(&proof), Ok(()));
+        let changed = |change: fn(&mut Value)| {
+            let mut proof = proof.clone();
+            change(&mut proof["verificationMaterial"]["tlogEntries"][0]);
+            verify(&proof)
+        };
+        assert_eq!(
+            changed(|entry| entry["logId"]["keyId"] = json!(base64(&[1u8; 32]))),
+            Err(ProofError::Log)
+        );
+        // The entry of another log that is not of the trust.
+        let other = Releases::new();
+        assert_eq!(verify(&parts.bundle(&other)), Err(ProofError::Log));
+        // A body that records another payload, another signature or another certificate.
+        let body: Value = serde_json::from_slice(&parts.entry_body()).unwrap();
+        let with_body = |change: fn(&mut Value)| {
+            let mut body = body.clone();
+            change(&mut body);
+            verify(&parts.bundle_of(&releases, &crate::encoding::to_json(&body)))
+        };
+        assert_eq!(
+            with_body(|body| body["spec"]["payloadHash"]["value"] = json!(hex(&[0u8; 32]))),
+            Err(ProofError::LogEntry)
+        );
+        assert_eq!(
+            with_body(|body| body["kind"] = json!("hashedrekord")),
+            Err(ProofError::LogEntry)
+        );
+        assert_eq!(
+            with_body(|body| body["spec"]["signatures"][0]["signature"] = json!(base64(b"x"))),
+            Err(ProofError::LogEntry)
+        );
+        assert_eq!(
+            with_body(|body| {
+                body["spec"]["signatures"][0]["verifier"] = json!(base64(
+                    b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+                ))
+            }),
+            Err(ProofError::LogEntry)
+        );
+        // The time, the index and the body the log signed for.
+        assert_eq!(
+            changed(|entry| entry["logIndex"] = json!("150000005")),
+            Err(ProofError::SignedEntryTimestamp)
+        );
+        assert_eq!(
+            changed(|entry| entry["integratedTime"] = json!((INTEGRATED_TIME + 1).to_string())),
+            Err(ProofError::SignedEntryTimestamp)
+        );
+        // The audit path.
+        assert_eq!(
+            changed(|entry| entry["inclusionProof"]["hashes"][0] = json!(base64(&[9u8; 32]))),
+            Err(ProofError::InclusionProof)
+        );
+        assert_eq!(
+            changed(|entry| entry["inclusionProof"]["logIndex"] = json!("3")),
+            Err(ProofError::InclusionProof)
+        );
+        assert_eq!(
+            changed(|entry| entry["inclusionProof"]["treeSize"] = json!(5)),
+            Err(ProofError::InclusionProof)
+        );
+        // The checkpoint: another tree size, a signature of another key under the name of the
+        // log, and no line of the log.
+        assert_eq!(
+            changed(|entry| {
+                let note = entry["inclusionProof"]["checkpoint"]["envelope"]
+                    .as_str()
+                    .unwrap()
+                    .replacen("\n5\n", "\n6\n", 1);
+                entry["inclusionProof"]["checkpoint"]["envelope"] = json!(note);
+            }),
+            Err(ProofError::Checkpoint)
+        );
+        assert_eq!(
+            changed(|entry| {
+                let note = entry["inclusionProof"]["checkpoint"]["envelope"]
+                    .as_str()
+                    .unwrap()
+                    .split("\n\n")
+                    .next()
+                    .unwrap()
+                    .to_string();
+                entry["inclusionProof"]["checkpoint"]["envelope"] = json!(format!("{note}\n\n"));
+            }),
+            Err(ProofError::Checkpoint)
+        );
+    }
+
+    #[test]
+    fn an_operator_signature_approves_one_release_for_one_env() {
+        let releases = Releases::new();
+        let trust = releases.trust();
+        let statement =
+            read_statement(&node_statement("v3.0.0", &PCRS), ReleaseKind::Node).unwrap();
+        assert_eq!(
+            String::from_utf8(operator_approval_bytes("prod", &statement)).unwrap(),
+            format!(
+                "pickle.secure.v4.operator-approval\nprod\nnode\nv3.0.0\n0123456789abcdef0123456789abcdef01234567\n{}.{}.{}\n",
+                "a0".repeat(48),
+                "a1".repeat(48),
+                "a2".repeat(48)
+            )
+        );
+        let signature = releases.operator_signature(&statement, Env::Prod);
+        assert_eq!(
+            verify_operator_signature(&signature, &statement, Env::Prod, &trust),
+            Ok(())
+        );
+        // For another env: the verifier takes the signature for its own env only.
+        assert_eq!(
+            verify_operator_signature(&signature, &statement, Env::Dev, &trust),
+            Err(ApprovalError::Env)
+        );
+        // The signature for dev presented as one for prod.
+        let mut renamed = releases.operator_signature(&statement, Env::Dev);
+        renamed["env"] = json!("prod");
+        assert_eq!(
+            verify_operator_signature(&renamed, &statement, Env::Prod, &trust),
+            Err(ApprovalError::Signature)
+        );
+        // For another release.
+        let other = read_statement(&node_statement("v3.0.1", &PCRS), ReleaseKind::Node).unwrap();
+        assert_eq!(
+            verify_operator_signature(&signature, &other, Env::Prod, &trust),
+            Err(ApprovalError::Signature)
+        );
+        // By a key that is no key of the trust.
+        let stranger = Releases::new();
+        assert_eq!(
+            verify_operator_signature(
+                &stranger.operator_signature(&statement, Env::Prod),
+                &statement,
+                Env::Prod,
+                &trust
+            ),
+            Err(ApprovalError::Key)
+        );
+        let mut other_version = signature.clone();
+        other_version["v"] = json!(3);
+        assert_eq!(
+            verify_operator_signature(&other_version, &statement, Env::Prod, &trust),
+            Err(ApprovalError::Form)
+        );
+        // No operator signature holds for the env local.
+        let mut local = signature.clone();
+        local["env"] = json!("local");
+        assert_eq!(
+            verify_operator_signature(&local, &statement, Env::Local, &trust),
+            Err(ApprovalError::Env)
+        );
+        assert_eq!(releases.operator_key_id().len(), 16);
+        assert_eq!(b64u(&[0u8; 1]), "AA");
+    }
+
+    #[test]
+    fn the_subject_an_operator_signs_names_what_the_release_is() {
+        let program =
+            read_statement(&program_statement(100, b"source"), ReleaseKind::Program).unwrap();
+        assert_eq!(
+            program.subject_text(),
+            format!("100.{}", hex(&Sha256::digest(b"source")))
+        );
+        let definitions = read_statement(
+            &definitions_statement("definitions-v7", b"{}"),
+            ReleaseKind::Definitions,
+        )
+        .unwrap();
+        assert_eq!(definitions.subject_text(), hex(&Sha256::digest(b"{}")));
+        assert_eq!(
+            String::from_utf8(operator_approval_bytes("dev", &definitions)).unwrap(),
+            format!(
+                "pickle.secure.v4.operator-approval\ndev\ndefinitions\ndefinitions-v7\n0123456789abcdef0123456789abcdef01234567\n{}\n",
+                hex(&Sha256::digest(b"{}"))
+            )
+        );
     }
 }

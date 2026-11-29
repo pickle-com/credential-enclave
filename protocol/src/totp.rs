@@ -1,5 +1,6 @@
-//! TOTP (RFC 6238) with HMAC-SHA1, 6 digits and a 30-second step. Only the node computes it:
-//! the seed never leaves a record, the code does.
+//! TOTP (RFC 6238) with HMAC-SHA1, 6 digits and a 30-second step. A node computes the code
+//! from the seed inside a record of kind `vault_totp`: what `vault/release` hands out is the
+//! code, and the seed stays in the node.
 
 use hmac::{Hmac, Mac};
 use sha1::Sha1;

@@ -1,24 +1,20 @@
-//! The types that hold a secret of the node (section 2.1 of `docs/egress-policy.md`): the two
-//! private keys of a node, user keys, the plaintext of a record, the response of a token
-//! address, PKCE verifiers and the key material of an HPKE seal. Two kinds of values of the
-//! operator are held in these types as well: the client secrets of the providers and the
-//! credentials for the log store.
+//! The types that hold a secret of the node: user keys, log name keys, the two private keys of
+//! a node, the plaintext of a credential and the secret value of PKCE.
 //!
-//! Rule E1 of the egress policy is enforced here. A secret lives in a type of this module and
-//! the fields of these types are private to it. The types implement neither `Serialize` nor
-//! `Display`, their `Debug` output is a fixed string, and their bytes are overwritten with
-//! zeros when they are dropped. The body of a response is built from types that implement
-//! `Serialize`, so a secret cannot be a field of a response: such a program does not compile.
+//! A secret lives in a type of this module and the fields of these types are private to it.
+//! The types implement neither `Serialize` nor `Display`, their `Debug` output is a fixed
+//! string, and their bytes are overwritten with zeros when they are dropped. The body of a
+//! response is built from types that implement `Serialize`, so a secret cannot be a field of a
+//! response: such a program does not compile.
 //!
-//! Rule E2 starts here. The bytes of a [`Secret`] are read through [`Secret::expose_secret`]
-//! and through nothing else. `scripts/secret-access.sh` lists every function of the node
-//! source that calls it and compares the list with `egress/secret-access.tsv`, which states
-//! for each function what it does with the bytes: one of the five sinks (K1 to K5), an
-//! operation that stays inside the node, or a declared declassification. The `check` workflow
-//! fails when the two differ.
+//! The bytes of a [`Secret`] are read through [`Secret::expose_secret`] and through nothing
+//! else. `scripts/secret-access.sh` lists every function of the node source that calls it and
+//! compares the list with `egress/secret-access.tsv`, which states for each function which of
+//! the cases a secret leaves a node by it is, or which computation inside the node it is. So a
+//! reader sees every place that reads the bytes of a secret in that one file.
 //!
 //! The private keys of a node are not a [`Secret`]: [`NodeKeys`] offers the operations that
-//! use them (sign, open) and no function that returns them.
+//! use them (sign, open what was sealed to the node) and no function that returns them.
 
 use std::fmt;
 
@@ -27,7 +23,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
 use crate::encoding::{b64u, wipe_json, Signed};
-use crate::envelope::hpke_open;
+use crate::seal::hpke_open;
 use crate::ProtocolError;
 
 /// A value that can be overwritten with zeros in place.
@@ -144,8 +140,8 @@ impl<const N: usize> Secret<[u8; N]> {
     }
 }
 
-/// A key is copied where a delegation is: into the view a call takes of a grant, and into a
-/// delegation transfer. Other secrets have no `Clone`.
+/// A key is copied where a delegation is: into the view a call takes of a delegation, and into
+/// a delegation transfer. Other secrets have no `Clone`.
 impl<const N: usize> Clone for Secret<[u8; N]> {
     fn clone(&self) -> Self {
         Secret(self.0)
@@ -276,7 +272,7 @@ assert_not_implemented!(NodeKeys: serde::Serialize, fmt::Display, Copy, Clone);
 mod tests {
     use super::*;
     use crate::encoding::verify;
-    use crate::envelope::hpke_seal;
+    use crate::seal::hpke_seal;
 
     #[test]
     fn the_debug_output_of_a_secret_is_a_fixed_string() {
@@ -349,10 +345,10 @@ mod tests {
             verify(&keys.sign_public(), crate::purpose::REPLY, &signed).unwrap(),
             b"{\"v\":1}"
         );
-        let signature = keys.sign_detached(crate::purpose::PEER, b"payload");
+        let signature = keys.sign_detached(crate::purpose::TRANSFER, b"payload");
         crate::encoding::verify_detached(
             &keys.sign_public(),
-            crate::purpose::PEER,
+            crate::purpose::TRANSFER,
             b"payload",
             &signature,
         )

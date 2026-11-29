@@ -1,20 +1,21 @@
-//! Formats of the credential enclave protocol (protocol v1).
+//! The formats and the verifications of the credential enclave that more than one component
+//! computes: the node program, the secure program of the app, the backend and the public
+//! verification tool.
 //!
-//! This crate holds the pure functions that the node program, the test vector generator and
-//! the verifiers of a node share: encodings, key derivation, the command envelope, the
-//! credential record, the credential log, the node statements and the attestation documents.
-//! No function here performs I/O or reads a clock: randomness and time are arguments.
+//! This crate is the reference of those computations. The node program and the public
+//! verification tool call its functions, and the secure program (JavaScript) and the backend
+//! (Python) implement the same computations and compare their output with
+//! `protocol/vectors.json`, which the binary `vectors` of this crate writes.
 //!
-//! The normative description of every format is `docs/protocol.md`. Section numbers in the
-//! comments of this crate refer to that document, and `enclave.md` in a comment is
-//! `docs/enclave.md`. The rules on what leaves a node are in `docs/egress-policy.md`.
+//! No function of this crate performs input or output or reads a clock: random bytes and times
+//! are arguments.
 
 #![forbid(unsafe_code)]
-// The node program calls this crate with what its callers and a peer node sent. So:
-// No input ends the program. Its code (not the code of its tests) holds no `unwrap`, no
-// `expect`, no `panic!`, and no index or slice expression that can fail. A place that keeps
-// one of them says, where it stands, why no input reaches its failure
-// (`#[expect(clippy::.., reason = "..")]`).
+// The node program calls this crate with what its callers and another node sent, and a node
+// that ends loses the delegations it holds. So no input ends the program: the code of this
+// crate (not the code of its tests) holds no `unwrap`, no `expect`, no `panic!` and no index
+// or slice expression that can fail. A place that keeps one of them says, where it stands,
+// why no input reaches its failure (`#[expect(clippy::.., reason = "..")]`).
 #![cfg_attr(
     not(test),
     deny(
@@ -29,327 +30,354 @@
         clippy::get_unwrap
     )
 )]
-// Rule E5 of the egress policy: the node writes no diagnostic output of its own making.
+// The node writes nothing of a call to its standard output and standard error.
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
-pub mod app;
+pub mod assignment;
 pub mod attestation;
+pub mod binding;
 pub mod certificate;
+pub mod command;
+pub mod definitions;
 pub mod encoding;
-pub mod envelope;
 pub mod keys;
 pub mod log;
 pub mod record;
 pub mod release;
-pub mod release_proofs;
-pub mod released;
+pub mod seal;
 pub mod secret;
-pub mod secret_use;
 pub mod statement;
-pub mod subset;
 pub mod totp;
-pub mod vault_secret;
+pub mod transfer;
+pub mod vault;
+pub mod verification;
+
+#[cfg(test)]
+pub(crate) mod testing;
 
 use std::fmt;
 
-/// The purpose strings of protocol.md section 3. No other string is used as an HKDF info, an
-/// HPKE info or a signature context.
+/// The value of the key `v` of every object of this protocol but the credential record.
+pub const VERSION: u64 = 4;
+
+/// The format number of the credential log: the number of the rule that names a record and of
+/// the rule that encrypts its content. A node states it in its binding (`format`).
+pub const FORMAT: u64 = 4;
+
+/// The purpose strings: the HKDF infos, the HPKE infos, the heads of the signed bytes and the
+/// heads of the hashed bytes. No other string is used for those four.
+///
+/// The strings that begin with `pickle.secure.v1.` are those of the computations from the
+/// master key and of the credential record. Every other string begins with
+/// `pickle.secure.v4.`: 4 is the format number of the credential log.
 pub mod purpose {
-    /// HKDF info: master key to the account signing seed.
+    /// HKDF info: master key to the seed of the account signing key.
     pub const SIGN: &str = "pickle.secure.v1.sign";
     /// HKDF info: master key to the log decryption private key.
     pub const LOG: &str = "pickle.secure.v1.log";
-    /// HKDF info: master key to the user key of custody `enclave`.
+    /// HKDF info: master key to the user key.
     pub const USER_KEY: &str = "pickle.secure.v1.user-key";
-    /// HKDF info: master key to the user key of custody `operator`.
-    pub const USER_KEY_OPERATOR: &str = "pickle.secure.v1.user-key.operator";
-    /// HKDF info of the record key and the first line of the record AAD.
+    /// HKDF info of the record key and the first line of the AAD of a record.
     pub const RECORD: &str = "pickle.secure.v1.record";
-    /// HPKE info of the command envelope.
-    pub const MESSAGE: &str = "pickle.secure.v1.message";
-    /// Signature context of an app command.
-    pub const COMMAND: &str = "pickle.secure.v1.command\n";
-    /// Signature context of a node reply.
-    pub const REPLY: &str = "pickle.secure.v1.reply\n";
-    /// Signature context of a node statement.
-    pub const STATEMENT: &str = "pickle.secure.v1.statement\n";
-    /// Signature context of a challenge statement.
-    pub const CHALLENGE: &str = "pickle.secure.v1.challenge\n";
-    /// HPKE info of a log entry of format 1 (the releases before v2.0.0).
-    pub const LOG_ENTRY_SEAL: &str = "pickle.secure.v1.log-entry";
-    /// Signature context of a log entry of format 1.
-    pub const LOG_ENTRY: &str = "pickle.secure.v1.log-entry\n";
-    /// Prefix of the log chain hash of format 1.
-    pub const LOG_CHAIN: &str = "pickle.secure.v1.log-chain\n";
-    /// HPKE info of a log entry of format 2.
-    pub const LOG_ENTRY_SEAL_V2: &str = "pickle.secure.v2.log-entry";
-    /// Signature context of a log entry of format 2.
-    pub const LOG_ENTRY_V2: &str = "pickle.secure.v2.log-entry\n";
-    /// Prefix of the log chain hash of format 2: `SHA-256(prefix || prev || body_hash)`.
-    pub const LOG_CHAIN_V2: &str = "pickle.secure.v2.log-chain\n";
-    /// HPKE info of a log entry of format 3.
-    pub const LOG_ENTRY_SEAL_V3: &str = "pickle.secure.v3.log-entry";
-    /// Signature context of a log entry of format 3.
-    pub const LOG_ENTRY_V3: &str = "pickle.secure.v3.log-entry\n";
-    /// Prefix of the nonce of a node document:
-    /// `SHA-256(prefix || the 32 bytes of the node signing public key)` (7.7).
-    pub const NODE_DOCUMENT: &str = "pickle.secure.v3.node-document\n";
-    /// Signature context of a head.
-    pub const HEAD: &str = "pickle.secure.v1.head\n";
-    /// Signature context of the account key registration (verified by the backend).
-    pub const REGISTER: &str = "pickle.secure.v1.register\n";
-    /// HPKE info of a message between nodes.
-    pub const PEER_SEAL: &str = "pickle.secure.v1.peer";
-    /// Signature context of a message between nodes.
-    pub const PEER: &str = "pickle.secure.v1.peer\n";
-    /// HPKE info of the envelope of one use of a vault secret (10.5).
-    pub const SECRET_USE_SEAL: &str = "pickle.secure.v3.secret-use";
-    /// Signature context of one use of a vault secret (10.5).
-    pub const SECRET_USE: &str = "pickle.secure.v3.secret-use\n";
-    /// HPKE info of a vault value that `release` seals to a key its caller named (enclave.md
-    /// 5.9).
-    pub const RELEASE_SEAL: &str = "pickle.secure.v3.release";
+    /// HKDF info: user key to the log name key.
+    pub const LOG_NAME: &str = "pickle.secure.v4.log-name";
+    /// The head of the bytes the tag of a record name is computed over.
+    pub const LOG_NAME_TAG: &str = "pickle.secure.v4.log-name\n";
+    /// The head of the hash that gives the front of the names of the records of a key.
+    pub const LOG_PREFIX: &str = "pickle.secure.v4.log-prefix\n";
+    /// The head of the hash that gives the number of the bucket of a key.
+    pub const LOG_BUCKET: &str = "pickle.secure.v4.log-bucket\n";
+    /// HPKE info of the content of a record.
+    pub const LOG_BODY: &str = "pickle.secure.v4.log-body";
+    /// HPKE info of the envelope of a command.
+    pub const COMMAND_SEAL: &str = "pickle.secure.v4.command";
+    /// The head of the bytes the account signing key signs for a command.
+    pub const COMMAND: &str = "pickle.secure.v4.command\n";
+    /// The head of the bytes a node signs for its reply to a command.
+    pub const REPLY: &str = "pickle.secure.v4.reply\n";
+    /// The head of the bytes a node signs for every other statement.
+    pub const STATEMENT: &str = "pickle.secure.v4.statement\n";
+    /// The head of the bytes the account signing key signs for a request to list records.
+    pub const LIST_REQUEST: &str = "pickle.secure.v4.list-request\n";
+    /// HPKE info of the envelope of a delegation transfer.
+    pub const TRANSFER_SEAL: &str = "pickle.secure.v4.transfer";
+    /// The head of the bytes the giving node signs for a delegation transfer.
+    pub const TRANSFER: &str = "pickle.secure.v4.transfer\n";
+    /// The head of the hash of the assignment.
+    pub const ASSIGN: &str = "pickle.secure.v4.assign\n";
+    /// The first line of the bytes an operator signature signs.
+    pub const OPERATOR_APPROVAL: &str = "pickle.secure.v4.operator-approval\n";
+    /// HPKE info of a vault value that `vault/release` hands out.
+    pub const VAULT_RELEASE: &str = "pickle.secure.v4.vault-release";
+    /// HPKE info of the envelope `vault/handoff` hands to a node of the send role.
+    pub const VAULT_SEND: &str = "pickle.secure.v4.vault-send";
 }
 
-/// The constants of protocol.md section 12 and the length limits of section 1.
+/// The constants of the formats.
 pub mod limits {
-    /// Longest delegation: 30 days of node time. A node shortens a longer grant to this length
-    /// (5.2 `not_after_ms`).
-    pub const GRANT_MAX_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-    /// Lifetime of a challenge: 300 seconds.
-    pub const CHALLENGE_MS: u64 = 300 * 1000;
-    /// Lifetime of a pending authorization: 600 seconds.
-    pub const PENDING_AUTH_MS: u64 = 600 * 1000;
-    /// Window in which identical GET requests of `forward` share one log entry: 300 seconds.
-    pub const MERGE_WINDOW_S: u64 = 300;
-    /// Most accounts in one delegation transfer between nodes.
-    pub const TRANSFER_GRANTS: usize = 1_000;
-    /// Most nodes that one grant is handed to by the node that holds it (10.1).
-    pub const TRANSFER_PEERS: usize = 64;
-    /// Most events in one entry of format 2 or 3 (7.1). An open batch is closed before it
-    /// would hold more.
-    pub const ENTRY_EVENTS: usize = 128;
-    /// Most bytes of the plaintext (the JSON array of the events) of one entry of format 2 or
-    /// 3 (7.1).
-    pub const ENTRY_PLAINTEXT_BYTES: usize = 1_048_576;
-    /// Most events of GET requests without a body that a node remembers for one account at
-    /// one time, so that an identical request shares one of them (7.2).
-    pub const MERGE_KEYS: usize = 8_192;
-    /// Most requests in one `forward/batch` call (enclave.md 5.8b).
-    pub const FORWARD_BATCH_REQUESTS: usize = 100;
-    /// Requests of one `forward/batch` call that are in flight at the same time (enclave.md
-    /// 5.8b). The value keeps the rate at which a provider receives the requests of one
-    /// account at the rate of the callers before the batch existed.
-    pub const FORWARD_BATCH_CONCURRENCY: usize = 6;
-    /// Provider requests of a node that are in flight at the same time, over every call
-    /// (enclave.md section 8).
-    pub const PROVIDER_INFLIGHT: usize = 512;
-    /// Idle HTTP/1.1 connections a node keeps to its log store (enclave.md 5.14).
-    pub const LOG_STORE_IDLE_CONNECTIONS: usize = 32;
-    /// How long an idle connection to the log store is kept: 30 seconds.
-    pub const LOG_STORE_IDLE_MS: u64 = 30_000;
-    /// Idle connections a node keeps to one provider host for one account (enclave.md 5.8
-    /// step 8).
-    pub const PROVIDER_IDLE_CONNECTIONS: usize = 8;
-    /// How long an idle connection to a provider is kept: 30 seconds.
-    pub const PROVIDER_IDLE_MS: u64 = 30_000;
-    /// Body limit of a provider request and of a provider response: 64 MiB.
-    pub const BODY_BYTES: usize = 67_108_864;
-    /// Longest `context` string, in characters.
-    pub const CONTEXT_CHARS: usize = 256;
-    /// Longest `user_id`, `provider` and `kind`, in characters.
+    /// The largest integer of a JSON value of this protocol: 2^53 - 1. A secure program
+    /// written in JavaScript holds every integer up to it exactly.
+    pub const INTEGER_MAX: u64 = 9_007_199_254_740_991;
+    /// Longest `user_id`, `provider` and `kind` of a record, in characters.
     pub const NAME_CHARS: usize = 128;
-    /// Longest `path` and `query` copied into a `provider_request` event, in bytes. It is the
-    /// longest address `forward` takes (enclave.md section 7), so an event carries the whole
-    /// path and the whole query of its request (7.2).
-    pub const EVENT_ADDRESS_BYTES: usize = 8192;
-    /// Longest binding document, in bytes (4.1).
+    /// Longest `context` of a call, in characters.
+    pub const CONTEXT_CHARS: usize = 256;
+    /// Longest binding, in bytes.
     pub const BINDING_BYTES: usize = 512;
-    /// Longest token a node handles, in bytes (section 6): the strings `access_token`,
-    /// `refresh_token` and `id_token` of a token object, and the string a provider definition
-    /// injects. A token travels in the value of a request header, and a header value of that
-    /// length is above what servers commonly take.
+    /// Longest plaintext of a record a node opens or creates, in bytes.
+    pub const RECORD_PLAINTEXT_BYTES: usize = 65_536;
+    /// Longest token inside the plaintext of a record, in bytes.
     pub const TOKEN_BYTES: usize = 16_384;
-    /// Longest plaintext of a record a node opens or creates, in bytes (section 6): four
-    /// times the longest token. That is the room of the three token strings of a token
-    /// response at their longest (`access_token`, `refresh_token`, `id_token`), and as much
-    /// as one of them for its other values.
-    pub const RECORD_PLAINTEXT_BYTES: usize = 4 * TOKEN_BYTES;
-    /// Longest `ct` of a record, in characters (section 6): the base64url text of the longest
-    /// plaintext and its 16-byte tag.
+    /// Longest `ct` of a record, in characters: the base64url text of the longest plaintext
+    /// and its 16-byte tag.
     pub const RECORD_CT_CHARS: usize = (4 * (RECORD_PLAINTEXT_BYTES + 16)).div_ceil(3);
-    /// How long the log store keeps an entry from the moment a node writes it: 365 days. Until
-    /// then nobody can delete the object or shorten its retention (7.6).
+    /// The longest delegation period, in days.
+    pub const PERIOD_DAYS_MAX: u64 = 30;
+    /// One day, in milliseconds.
+    pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    /// How long the log store keeps a record from the moment a node writes it, in days. Until
+    /// then nobody can delete the object version or shorten its retention.
     pub const LOG_RETENTION_DAYS: u64 = 365;
-    /// The age at which the lifecycle rule of the log store removes an entry, and from which a
-    /// reader treats an absent entry as expired: 400 days (7.4, 7.6).
-    pub const LOG_EXPIRY_DAYS: u64 = 400;
-    /// How long the log store keeps a version of a node document from the moment the node
-    /// writes it: 400 days (7.7).
-    pub const NODE_DOCUMENT_RETENTION_DAYS: u64 = 400;
-    /// The age of the latest confirmed write of its node document at which a node writes the
-    /// document again: 30 days (7.7).
-    pub const NODE_DOCUMENT_RENEW_DAYS: u64 = 30;
-    /// The age of the latest confirmed write of its node document up to which a node takes a
-    /// user key and writes an entry: 31 days (7.7). An entry written inside this time has a
-    /// retention that ends before the retention of that version of the document.
-    pub const NODE_DOCUMENT_VALID_DAYS: u64 = 31;
-    /// Longest release statement, in bytes (section 9).
-    pub const RELEASE_STATEMENT_BYTES: usize = 16_384;
-    /// Longest attestation of release proofs, in bytes of its JSON without white space
-    /// (section 9).
-    pub const RELEASE_ATTESTATION_BYTES: usize = 65_536;
-    /// Most arrays, objects and commas, counted together outside its strings, of a JSON text
-    /// that release proofs carry inside a string: the release statement, the payload of the
-    /// envelope and the body of the log entry (section 9). What a parsed text holds grows
-    /// with these marks and not with its length, so a node parses such a text into a value
-    /// only within this bound. The three texts of a release the build workflow attested have
-    /// 24, 32 and 13 of them.
-    pub const RELEASE_TEXT_MARKS: usize = 1_024;
-    /// Most hashes in the audit path of the inclusion proof of an entry of a transparency log
-    /// (section 9): 64, the height of a tree whose number of leaves fits 64 bits.
-    pub const RELEASE_PROOF_HASHES: usize = 64;
-    /// Longest `name` of a record of kind `vault_secret`, in characters (section 6).
+    /// The age from which a record of the setting `on` no longer counts as `on`, in days: one
+    /// day before its retention ends.
+    pub const SETTING_ON_DAYS: u64 = 364;
+    /// The age of the latest record of the setting `on` above which a node that handles a
+    /// renew command writes that setting again, in days.
+    pub const SETTING_RENEW_DAYS: u64 = 7;
+    /// The largest `rtime` of a record name: the time is written as this number minus
+    /// `time_ms`, in 13 decimal digits.
+    pub const RTIME_MAX: u64 = 9_999_999_999_999;
+    /// Most events of one record.
+    pub const RECORD_EVENTS: usize = 128;
+    /// Longest name of the kind of an event, in characters.
+    pub const EVENT_KIND_CHARS: usize = 32;
+    /// Longest content of a record, in bytes.
+    pub const RECORD_BODY_BYTES: usize = 1_048_576;
+    /// The smallest `first_gen` of a command.
+    pub const FIRST_GEN_MIN: u64 = 1;
+    /// The bound of `first_gen` of a command: it is below 2^52.
+    pub const FIRST_GEN_BOUND: u64 = 1 << 52;
+    /// Shortest and longest `nonce` of a command and of a list request, in bytes.
+    pub const NONCE_BYTES_MIN: usize = 16;
+    pub const NONCE_BYTES_MAX: usize = 64;
+    /// Most delegations of one transfer.
+    pub const TRANSFER_DELEGATIONS: usize = 1_000;
+    /// Most names a list request asks for.
+    pub const LIST_NAMES_MAX: u64 = 5_000;
+    /// Longest proof (the Sigstore bundle of a release), in bytes of its JSON without white
+    /// space.
+    pub const PROOF_BYTES: usize = 65_536;
+    /// Most arrays and objects inside one another of a JSON text this crate reads strictly.
+    pub const JSON_DEPTH: usize = 32;
+    /// Most hashes of the audit path of an inclusion proof.
+    pub const PROOF_HASHES: usize = 64;
+    /// Most operator keys of the trust.
+    pub const OPERATOR_KEYS_MAX: usize = 16;
+    /// Longest definition file, in bytes.
+    pub const DEFINITIONS_BYTES: usize = 262_144;
+    /// Longest address `forward` takes, and longest path and query of a request a vault value
+    /// is used in, in bytes.
+    pub const ADDRESS_BYTES: usize = 8_192;
+    /// Longest body of a request to a provider and of a request a vault value is used in:
+    /// 64 MiB.
+    pub const BODY_BYTES: usize = 67_108_864;
+    /// Longest name of a named secret, in characters.
     pub const VAULT_SECRET_NAME_CHARS: usize = 64;
-    /// Most hosts in `sites` of a record of kind `vault_secret` (section 6).
+    /// Most hosts of a named secret.
     pub const VAULT_SECRET_SITES: usize = 8;
-    /// Most slots in `slots` of a record of kind `vault_secret` (section 6).
+    /// Most slots of a named secret.
     pub const VAULT_SECRET_SLOTS: usize = 4;
-    /// Longest name inside a slot of a vault secret (the part after `header:`, `query:`,
-    /// `form:` or `json:`), in bytes (section 6).
+    /// Longest name inside a slot (the part after `header:`, `query:`, `form:` or `json:`),
+    /// in bytes.
     pub const SLOT_NAME_BYTES: usize = 64;
-    /// Longest host of a site, in bytes (section 6).
+    /// Longest host, in bytes.
     pub const HOST_BYTES: usize = 253;
-    /// Longest label of the host of a site, in bytes (section 6).
+    /// Longest label of a host, in bytes.
     pub const HOST_LABEL_BYTES: usize = 63;
-    /// Longest `value` that `vault/store` takes, in bytes (enclave.md 5.9b).
-    pub const VAULT_SECRET_VALUE_BYTES: usize = 12_000;
-    /// Longest plaintext of a record that `vault/store` creates, in bytes (section 6). The
-    /// `ct` of such a record is at most 16,384 characters long.
+    /// Longest stored vault value, in bytes.
+    pub const VAULT_VALUE_BYTES: usize = 12_000;
+    /// Longest plaintext of a record of kind `vault_secret`, in bytes.
     pub const VAULT_SECRET_PLAINTEXT_BYTES: usize = 12_272;
-    /// The lengths the device of an account pads the plaintext of a record of kind
-    /// `vault_secret` to, in bytes (section 6): the shortest of them the plaintext fits.
+    /// The lengths the secure program pads the plaintext of a record of kind `vault_secret`
+    /// to, in bytes: the shortest of them the plaintext fits.
     pub const VAULT_SECRET_PADDED_BYTES: [usize; 7] =
         [256, 512, 1_024, 2_048, 4_096, 8_192, 12_272];
-    /// How long the envelope of one use of a vault secret can be used, from the node time of
-    /// the giving node at which it was made: 30 seconds (10.5).
-    pub const SECRET_USE_MS: u64 = 30_000;
-    /// Shortest value of a vault secret that is used in a request, in bytes (10.5). A shorter
-    /// value is not searched for in the response to the request, so no node sends one.
-    pub const SECRET_USE_VALUE_BYTES_MIN: usize = 8;
-    /// Longest value of a vault secret that is used in a request, in bytes (10.5).
-    pub const SECRET_USE_VALUE_BYTES_MAX: usize = 12_000;
-    /// Shortest placeholder of a request a vault secret is used in, in characters (10.5).
+    /// Shortest value that is put into a request, in bytes without the characters a server
+    /// strips at its ends. The search of a response looks for no shorter form.
+    pub const REQUEST_VALUE_BYTES_MIN: usize = 8;
+    /// Longest one-time value, in bytes.
+    pub const ONE_TIME_VALUE_BYTES: usize = 1_024;
+    /// Most one-time values one `user_id` leaves with one node.
+    pub const ONE_TIME_PER_ACCOUNT: usize = 8;
+    /// Shortest and longest placeholder, in characters.
     pub const PLACEHOLDER_CHARS_MIN: usize = 16;
-    /// Longest placeholder, in characters.
     pub const PLACEHOLDER_CHARS_MAX: usize = 128;
+    /// How long the envelope of `vault/handoff` can be used, in milliseconds
+    /// (`SEND_ENVELOPE_MS`).
+    pub const SEND_ENVELOPE_MS: u64 = 30_000;
+    /// How long a node of the send role remembers the number of a used envelope, in
+    /// milliseconds (`SEND_NONCE_KEPT_MS`).
+    pub const SEND_NONCE_KEPT_MS: u64 = 60_000;
+    /// Most numbers of used envelopes a node of the send role remembers (`SEND_NONCES_MAX`).
+    pub const SEND_NONCES_MAX: usize = 1_048_576;
+    /// How long a one-time value stays from its first use on a node, in milliseconds
+    /// (`ONE_TIME_USE_MS`).
+    pub const ONE_TIME_USE_MS: u64 = 3_600_000;
+    /// How long a one-time value stays from its deposit, in milliseconds
+    /// (`ONE_TIME_HELD_MS`).
+    pub const ONE_TIME_HELD_MS: u64 = 86_400_000;
 }
 
-/// The failure codes of protocol.md section 11. The variants and the codes correspond one to
-/// one.
+/// The failure codes of the calls of a node. The variants and the codes correspond one to one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProtocolError {
     InvalidRequest,
     UnsupportedVersion,
+    BadChallenge,
+    BadSignature,
+    UserMismatch,
     WrongNode,
     OpenFailed,
-    BadSignature,
-    BadChallenge,
-    BadExpiry,
-    UnsupportedPolicy,
-    CustodyMismatch,
-    PeerUnverified,
-    UserMismatch,
-    Internal,
-    NotConfigured,
-    Closing,
-    GrantRequired,
-    GrantRevoked,
-    GrantExpired,
-    KeyMismatch,
-    RecordInvalid,
-    ProviderUnknown,
+    BadPeriod,
     NotAllowed,
+    PeerUnverified,
+    ProviderUnknown,
     StateUnknown,
+    DefinitionsUnknown,
+    DelegationAbsent,
+    KeyMismatch,
+    SettingChanged,
+    OneTimeAbsent,
+    TooLarge,
+    RecordInvalid,
+    AccountLimit,
+    Internal,
     ExchangeFailed,
     RefreshFailed,
     ProviderUnreachable,
-    Timeout,
     ResponseWithheld,
-    TooLarge,
+    OutcomeUnknown,
+    NotBooted,
+    Closing,
     LogStoreUnavailable,
     CapacityUnavailable,
+    Timeout,
 }
 
 impl ProtocolError {
-    /// Every variant, in the order of protocol.md section 11.
-    pub const ALL: [ProtocolError; 30] = [
+    /// Every variant, in the order of the table of the failure codes.
+    pub const ALL: [ProtocolError; 31] = [
         ProtocolError::InvalidRequest,
         ProtocolError::UnsupportedVersion,
+        ProtocolError::BadChallenge,
+        ProtocolError::BadSignature,
+        ProtocolError::UserMismatch,
         ProtocolError::WrongNode,
         ProtocolError::OpenFailed,
-        ProtocolError::BadSignature,
-        ProtocolError::BadChallenge,
-        ProtocolError::BadExpiry,
-        ProtocolError::UnsupportedPolicy,
-        ProtocolError::CustodyMismatch,
-        ProtocolError::PeerUnverified,
-        ProtocolError::UserMismatch,
-        ProtocolError::Internal,
-        ProtocolError::NotConfigured,
-        ProtocolError::Closing,
-        ProtocolError::GrantRequired,
-        ProtocolError::GrantRevoked,
-        ProtocolError::GrantExpired,
-        ProtocolError::KeyMismatch,
-        ProtocolError::RecordInvalid,
-        ProtocolError::ProviderUnknown,
+        ProtocolError::BadPeriod,
         ProtocolError::NotAllowed,
+        ProtocolError::PeerUnverified,
+        ProtocolError::ProviderUnknown,
         ProtocolError::StateUnknown,
+        ProtocolError::DefinitionsUnknown,
+        ProtocolError::DelegationAbsent,
+        ProtocolError::KeyMismatch,
+        ProtocolError::SettingChanged,
+        ProtocolError::OneTimeAbsent,
+        ProtocolError::TooLarge,
+        ProtocolError::RecordInvalid,
+        ProtocolError::AccountLimit,
+        ProtocolError::Internal,
         ProtocolError::ExchangeFailed,
         ProtocolError::RefreshFailed,
         ProtocolError::ProviderUnreachable,
-        ProtocolError::Timeout,
         ProtocolError::ResponseWithheld,
-        ProtocolError::TooLarge,
+        ProtocolError::OutcomeUnknown,
+        ProtocolError::NotBooted,
+        ProtocolError::Closing,
         ProtocolError::LogStoreUnavailable,
         ProtocolError::CapacityUnavailable,
+        ProtocolError::Timeout,
     ];
 
-    /// The code string of protocol.md section 11.
-    pub fn code(&self) -> &'static str {
+    /// The code string.
+    pub const fn code(&self) -> &'static str {
         match self {
             ProtocolError::InvalidRequest => "invalid_request",
             ProtocolError::UnsupportedVersion => "unsupported_version",
+            ProtocolError::BadChallenge => "bad_challenge",
+            ProtocolError::BadSignature => "bad_signature",
+            ProtocolError::UserMismatch => "user_mismatch",
             ProtocolError::WrongNode => "wrong_node",
             ProtocolError::OpenFailed => "open_failed",
-            ProtocolError::BadSignature => "bad_signature",
-            ProtocolError::BadChallenge => "bad_challenge",
-            ProtocolError::BadExpiry => "bad_expiry",
-            ProtocolError::UnsupportedPolicy => "unsupported_policy",
-            ProtocolError::CustodyMismatch => "custody_mismatch",
-            ProtocolError::PeerUnverified => "peer_unverified",
-            ProtocolError::UserMismatch => "user_mismatch",
-            ProtocolError::Internal => "internal",
-            ProtocolError::NotConfigured => "not_configured",
-            ProtocolError::Closing => "closing",
-            ProtocolError::GrantRequired => "grant_required",
-            ProtocolError::GrantRevoked => "grant_revoked",
-            ProtocolError::GrantExpired => "grant_expired",
-            ProtocolError::KeyMismatch => "key_mismatch",
-            ProtocolError::RecordInvalid => "record_invalid",
-            ProtocolError::ProviderUnknown => "provider_unknown",
+            ProtocolError::BadPeriod => "bad_period",
             ProtocolError::NotAllowed => "not_allowed",
+            ProtocolError::PeerUnverified => "peer_unverified",
+            ProtocolError::ProviderUnknown => "provider_unknown",
             ProtocolError::StateUnknown => "state_unknown",
+            ProtocolError::DefinitionsUnknown => "definitions_unknown",
+            ProtocolError::DelegationAbsent => "delegation_absent",
+            ProtocolError::KeyMismatch => "key_mismatch",
+            ProtocolError::SettingChanged => "setting_changed",
+            ProtocolError::OneTimeAbsent => "one_time_absent",
+            ProtocolError::TooLarge => "too_large",
+            ProtocolError::RecordInvalid => "record_invalid",
+            ProtocolError::AccountLimit => "account_limit",
+            ProtocolError::Internal => "internal",
             ProtocolError::ExchangeFailed => "exchange_failed",
             ProtocolError::RefreshFailed => "refresh_failed",
             ProtocolError::ProviderUnreachable => "provider_unreachable",
-            ProtocolError::Timeout => "timeout",
             ProtocolError::ResponseWithheld => "response_withheld",
-            ProtocolError::TooLarge => "too_large",
+            ProtocolError::OutcomeUnknown => "outcome_unknown",
+            ProtocolError::NotBooted => "not_booted",
+            ProtocolError::Closing => "closing",
             ProtocolError::LogStoreUnavailable => "log_store_unavailable",
             ProtocolError::CapacityUnavailable => "capacity_unavailable",
+            ProtocolError::Timeout => "timeout",
         }
+    }
+
+    /// The HTTP status of the failure response that carries the code.
+    pub const fn status(&self) -> u16 {
+        match self {
+            ProtocolError::InvalidRequest
+            | ProtocolError::UnsupportedVersion
+            | ProtocolError::BadChallenge
+            | ProtocolError::BadSignature
+            | ProtocolError::UserMismatch
+            | ProtocolError::WrongNode
+            | ProtocolError::OpenFailed
+            | ProtocolError::BadPeriod => 400,
+            ProtocolError::NotAllowed | ProtocolError::PeerUnverified => 403,
+            ProtocolError::ProviderUnknown
+            | ProtocolError::StateUnknown
+            | ProtocolError::DefinitionsUnknown => 404,
+            ProtocolError::DelegationAbsent
+            | ProtocolError::KeyMismatch
+            | ProtocolError::SettingChanged
+            | ProtocolError::OneTimeAbsent => 409,
+            ProtocolError::TooLarge => 413,
+            ProtocolError::RecordInvalid => 422,
+            ProtocolError::AccountLimit => 429,
+            ProtocolError::Internal => 500,
+            ProtocolError::ExchangeFailed
+            | ProtocolError::RefreshFailed
+            | ProtocolError::ProviderUnreachable
+            | ProtocolError::ResponseWithheld
+            | ProtocolError::OutcomeUnknown => 502,
+            ProtocolError::NotBooted
+            | ProtocolError::Closing
+            | ProtocolError::LogStoreUnavailable
+            | ProtocolError::CapacityUnavailable => 503,
+            ProtocolError::Timeout => 504,
+        }
+    }
+
+    /// Reads a code string. Any other string is `None`.
+    pub fn parse(code: &str) -> Option<ProtocolError> {
+        ProtocolError::ALL
+            .into_iter()
+            .find(|error| error.code() == code)
     }
 }
 
@@ -361,9 +389,8 @@ impl fmt::Display for ProtocolError {
 
 impl std::error::Error for ProtocolError {}
 
-/// True when `text` satisfies the length rule of protocol.md section 1 for `user_id`,
-/// `provider` and `kind`: 1 to 128 characters, none of them a control character
-/// (U+0000 to U+001F).
+/// True when `text` satisfies the rule of the names `user_id`, `provider` and `kind`: 1 to 128
+/// characters, none of them a control character (U+0000 to U+001F).
 pub fn is_valid_name(text: &str) -> bool {
     let mut count = 0usize;
     for character in text.chars() {
@@ -378,52 +405,31 @@ pub fn is_valid_name(text: &str) -> bool {
     count >= 1
 }
 
+/// True when `text` satisfies the rule of the `context` of a call: at most 256 characters,
+/// none of them a control character (U+0000 to U+001F).
+pub fn is_valid_context(text: &str) -> bool {
+    text.chars().count() <= limits::CONTEXT_CHARS
+        && !text.chars().any(|character| character <= '\u{1f}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
 
     #[test]
-    fn codes_are_unique_and_cover_section_11() {
+    fn the_codes_are_distinct_and_read_back() {
         let codes: HashSet<&str> = ProtocolError::ALL
             .iter()
             .map(|error| error.code())
             .collect();
         assert_eq!(codes.len(), ProtocolError::ALL.len());
-        for code in [
-            "invalid_request",
-            "unsupported_version",
-            "wrong_node",
-            "open_failed",
-            "bad_signature",
-            "bad_challenge",
-            "bad_expiry",
-            "unsupported_policy",
-            "custody_mismatch",
-            "peer_unverified",
-            "user_mismatch",
-            "internal",
-            "not_configured",
-            "closing",
-            "grant_required",
-            "grant_revoked",
-            "grant_expired",
-            "key_mismatch",
-            "record_invalid",
-            "provider_unknown",
-            "not_allowed",
-            "state_unknown",
-            "exchange_failed",
-            "refresh_failed",
-            "provider_unreachable",
-            "timeout",
-            "response_withheld",
-            "too_large",
-            "log_store_unavailable",
-            "capacity_unavailable",
-        ] {
-            assert!(codes.contains(code), "missing code {code}");
+        for error in ProtocolError::ALL {
+            assert_eq!(ProtocolError::parse(error.code()), Some(error));
         }
+        assert_eq!(ProtocolError::parse("grant_required"), None);
+        assert_eq!(ProtocolError::DelegationAbsent.status(), 409);
+        assert_eq!(ProtocolError::CapacityUnavailable.status(), 503);
     }
 
     #[test]
@@ -435,5 +441,9 @@ mod tests {
         assert!(!is_valid_name(&"a".repeat(129)));
         assert!(!is_valid_name("a\nb"));
         assert!(!is_valid_name("a\u{0}b"));
+        assert!(is_valid_context(""));
+        assert!(is_valid_context(&"가".repeat(256)));
+        assert!(!is_valid_context(&"a".repeat(257)));
+        assert!(!is_valid_context("a\tb"));
     }
 }
