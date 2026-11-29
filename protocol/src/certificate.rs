@@ -605,14 +605,8 @@ mod tests {
 
     fn fulcio() -> (Certificate, Certificate) {
         (
-            Certificate::read(&pem_der(include_str!(
-                "../../enclave/release/fulcio-root.pem"
-            )))
-            .unwrap(),
-            Certificate::read(&pem_der(include_str!(
-                "../../enclave/release/fulcio-intermediate.pem"
-            )))
-            .unwrap(),
+            Certificate::read(&pem_der(include_str!("../trust/fulcio-root.pem"))).unwrap(),
+            Certificate::read(&pem_der(include_str!("../trust/fulcio-intermediate.pem"))).unwrap(),
         )
     }
 

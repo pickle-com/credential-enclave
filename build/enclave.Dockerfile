@@ -3,25 +3,23 @@
 # The check above is skipped for the build argument CREDENTIAL_ENCLAVE_RELEASE: it is the
 # release name, and its name alone makes the build check take it for a secret.
 #
-# The enclave image (enclave.md 11.1, step 4): the node program as the only file of an image
-# built `FROM scratch`. `builder/enclave-build.sh` builds this file and turns the image into
-# the enclave image file (EIF) whose measurements identify a release. Do not build it by hand
-# for a release: the measurements depend on the arguments and on the exporter options that
-# the procedure passes.
+# The enclave image: the node program as the only file of an image built `FROM scratch`.
+# `build/build.sh` builds this file and turns the image into the enclave image file (EIF) whose
+# measurement identifies a node release. Do not build it by hand for a release: the measurement
+# depends on the arguments and on the exporter options the script passes.
 #
-# This file is the part of the build a commit decides: how the node program is compiled. It is
-# built by a BuildKit daemon that has no network, so nothing here reaches outside the build
-# context. The build context is three things:
+# This file is built by a BuildKit daemon that has no network, so nothing here reaches outside
+# the build context. The build context is three things:
 #
 #   - the files of the commit;
 #   - `toolchain`: the image `build/inputs.json` of the commit names by digest (Rust
-#     toolchain, C compiler, C library headers). The procedure fetched it by that digest;
-#   - `vendor`: the packages `Cargo.lock` of the commit names, which the procedure downloaded
+#     toolchain, C compiler, C library headers). The script fetched it by that digest;
+#   - `vendor`: the packages `Cargo.lock` of the commit names, which the script downloaded
 #     from crates.io and cargo checked against the checksums of `Cargo.lock`.
 #
-# The measurements cover the time of the node program in the image, which is the commit time.
+# The measurement covers the time of the node program in the image, which is the commit time.
 # Two things keep that time the same on a machine with a layer cache and on one without. The
-# stage `build` sets the time of the file it built. And the procedure builds the stage `image`
+# stage `build` sets the time of the file it built. And the script builds the stage `image`
 # anew at every build: the copy of that stage is found in the layer cache by the bytes of the
 # file, so a commit whose node program has the bytes of an earlier build would otherwise get
 # the layer of that build, with the time that build gave the file.
@@ -35,8 +33,8 @@
 # library (`musl-dev`), which the image `toolchain` contains: the version is asserted below.
 FROM toolchain AS build
 
-# The release name is compiled into the program and is part of the attestation binding. The
-# procedure passes the name of the tag that started the build, or `dev`.
+# The release name is compiled into the node program: it is `release` of its `health` call. The
+# script passes the name of the tag of the build.
 ARG CREDENTIAL_ENCLAVE_RELEASE=dev
 # The time of the commit. The node program gets it as the time of its file, and BuildKit
 # stamps the image with it.
@@ -59,9 +57,9 @@ COPY enclave enclave
 COPY host host
 COPY verify verify
 
-# The packages of `Cargo.lock`, as the procedure vendored them, and the cargo configuration
-# that makes them the source of every crates.io package. The commit holds no cargo
-# configuration of its own (the procedure refuses a commit that does).
+# The packages of `Cargo.lock`, as the script vendored them, and the cargo configuration that
+# makes them the source of every crates.io package. The commit holds no cargo configuration of
+# its own (the script refuses a commit that does).
 COPY --from=vendor / vendor
 RUN mkdir .cargo \
     && printf '[source.crates-io]\nreplace-with = "vendored-sources"\n\n[source.vendored-sources]\ndirectory = "vendor"\n' >.cargo/config.toml
