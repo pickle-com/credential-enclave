@@ -21,6 +21,18 @@ function givenPeriod(value) {
   return isPeriod(days) ? days : null;
 }
 
+/** A flag an action of a screen gave: true, or the string "true". Any other value is false. */
+function givenFlag(value) {
+  return value === true || value === "true";
+}
+
+/** A whole number an action of a screen gave: an integer from 0 to 9999, or the decimal digits of
+ *  one without a leading zero. Any other value is null. */
+function givenInteger(value) {
+  const number = typeof value === "string" && /^(0|[1-9][0-9]{0,3})$/.test(value) ? Number(value) : value;
+  return Number.isInteger(number) && number >= 0 && number <= 9999 ? number : null;
+}
+
 /** The values of the access log screen for one key, from what the device keeps: nothing is read
  *  yet. */
 function keptLogValues(view) {

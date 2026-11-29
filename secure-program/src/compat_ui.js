@@ -481,7 +481,7 @@ async function compatRevealSecret(args, turn) {
  *  and the device cannot change them: invalid_state. */
 async function compatUpdateSecret(args, turn) {
   const name = compatSecretName(args);
-  const sites = readHosts(compatList(args.sites, COMPAT_HOST_SEPARATOR));
+  const sites = readSites(compatList(args.sites, COMPAT_HOST_SEPARATOR));
   if (sites === null || !Array.isArray(sites)) throw fail("invalid_input", "sites");
   const judged = await presentKey(turn);
   const item = await api("GET", VAULT_PATH + "/secret/" + name, null, null, null, turn);

@@ -13,7 +13,8 @@ const PROBED = [
   "isLogStore", "readLocalDocument", "logPrefix", "parseName", "openBody", "currentSetting", "renewCommand",
   "setCommand", "offCommand", "depositCommand", "sealCommand", "readReply", "openSigned", "listRequest",
   "signedAuthorization", "operatorApprovalBytes", "readReleaseStatement", "verifyProof", "verifyOperatorSignature",
-  "verifyNodeFor", "isSiteHost", "isSlot", "readReach", "readSecretPlaintext", "secretPlaintext", "readOneTime",
+  "verifyNodeFor", "isSiteHost", "isSitePhone", "isSlot", "readReach", "readSecretPlaintext", "secretPlaintext",
+  "readOneTime", "originPhone",
   "SECRET_NAME", "VAULT_PADDED_BYTES", "VAULT_VALUE_BYTES", "ONE_TIME_VALUE_BYTES", "REQUEST_VALUE_BYTES_MIN",
   "originHost",
 ];
@@ -191,7 +192,7 @@ export function compareVectors(file) {
   const lister = probe.deriveKeys(lists.master_key);
   for (const item of lists.cases) {
     const asked = item.request;
-    expect("list request: " + item.name, same(probe.listRequest(lister, asked.nonce, asked.family, asked.after, asked.until_ms, asked.max_names), asked.signed));
+    expect("list request: " + item.name, same(probe.listRequest(lister, asked.nonce, asked.family, asked.after, asked.until_ms, asked.max_names, asked.sift), asked.signed));
     expect("list statement: " + item.name, same(probe.openSigned(item.statement.signed, lists.node, lists.statement_context_text), JSON.parse(item.statement.body_text)));
   }
   const begun = vectors.statement;
@@ -248,6 +249,7 @@ export function compareVectors(file) {
   const secrets = vectors.vault_secret;
   for (const item of secrets.names) expect("secret name " + JSON.stringify(item.text), probe.SECRET_NAME.test(item.text) === item.valid);
   for (const item of secrets.hosts) expect("host " + JSON.stringify(item.text), probe.isSiteHost(item.text) === item.valid);
+  for (const item of secrets.phones) expect("phone " + JSON.stringify(item.text), probe.isSitePhone(item.text) === item.valid);
   for (const item of secrets.slots) expect("slot " + JSON.stringify(item.text), probe.isSlot(item.text) === item.valid);
   for (const item of secrets.reaches) {
     const reach = probe.readReach(item.sites, item.slots);
@@ -265,6 +267,15 @@ export function compareVectors(file) {
   // a value. An origin without such a host (an empty one in the file) has no host to compare.
   for (const item of vectors.vault_reach.origins) {
     if (item.valid && item.host !== "") expect("host of the origin " + item.text, probe.originHost(item.text) === item.host);
+    // The number a row shows of the origin of a call is the number the node compares, without "tel:".
+    if (item.valid) {
+      expect("phone of the origin " + item.text,
+        probe.originPhone(item.text) === (item.phone === null ? null : item.phone.slice(4)));
+    }
+  }
+  // The places of the cases of a value that is pressed on a keypad are places this program reads.
+  for (const item of vectors.vault_reach.keypad) {
+    expect("reach of the keypad case " + JSON.stringify([item.sites, item.slots]), probe.readReach(item.sites, item.slots) !== null);
   }
   for (const item of secrets.padding) {
     let length = null;

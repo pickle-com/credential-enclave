@@ -37,7 +37,7 @@ use credential_enclave_protocol::keys::{record_key, AccountKeys, NodeKeys};
 use credential_enclave_protocol::log::{
     body_hash, current_setting, event_name, family_prefix, list_request, list_statement, open_body,
     open_list_request, open_list_statement, prefix, read_event_name, read_setting_name, rtime,
-    seal_body, setting_name, setting_records, tag, Family, Setting,
+    seal_body, setting_name, setting_records, tag, Family, Listed, Setting,
 };
 use credential_enclave_protocol::record::{record_aad, Kind, Record, CUSTODY, VAULT_PROVIDER};
 use credential_enclave_protocol::release::{
@@ -50,7 +50,7 @@ use credential_enclave_protocol::statement::{oauth_begin, open_oauth_begin};
 use credential_enclave_protocol::totp::totp;
 use credential_enclave_protocol::transfer::{open_transfer, seal_transfer, TransferDelegation};
 use credential_enclave_protocol::vault::{
-    device_plaintext, fits_request, is_host, is_name, is_one_time_value, is_stored_value,
+    device_plaintext, fits_request, is_host, is_name, is_one_time_value, is_phone, is_stored_value,
     open_send, operator_app_password_plaintext, operator_password_plaintext,
     operator_secret_plaintext, outgoing_request, padded_length, released_aad, seal_released,
     seal_send, BoundRequest, HeldOneTime, NamedSecret, OneTime, Origin, Reach, Receiver, SealTo,
@@ -1225,10 +1225,20 @@ fn list_section() -> Value {
     })
     .collect();
 
-    let request = list_request(&account, &nonce, Family::Settings, "", 0, 1000);
+    let request = list_request(&account, &nonce, Family::Settings, "", 0, 1000, true);
     let opened =
         open_list_request(&signed_value(&request)).expect("the request of a case verifies");
-    let statement = list_statement(&node, &opened, &names, true, TIME_MS);
+    let statement = list_statement(
+        &node,
+        &opened,
+        &Listed {
+            names: &names,
+            complete: true,
+            scanned: names.iter().max().map_or("", String::as_str),
+            sifted: true,
+        },
+        TIME_MS,
+    );
     let listed =
         open_list_statement(&node.sign_public(), &statement).expect("the list of a case verifies");
     // The node writes the names in their byte order: the record made last stands first.
@@ -1241,10 +1251,23 @@ fn list_section() -> Value {
         &names[0],
         TIME_MS - 30 * DAY_MS,
         5000,
+        false,
     );
     let later_opened =
         open_list_request(&signed_value(&later)).expect("the request of a case verifies");
-    let partial = list_statement(&node, &later_opened, &[], false, TIME_MS);
+    // A list that holds no name and did not end: the node came to a name that is no record,
+    // and the device reads on behind it.
+    let partial = list_statement(
+        &node,
+        &later_opened,
+        &Listed {
+            names: &[],
+            complete: false,
+            scanned: "9999999999999.not-a-record",
+            sifted: false,
+        },
+        TIME_MS,
+    );
 
     let refused = |name: &str, request: Value| {
         let error = open_list_request(&request).expect_err("a refused request does not verify");
@@ -1278,6 +1301,10 @@ fn list_section() -> Value {
             "a nonce of 15 bytes",
             resigned(&|body| body["nonce"] = json!(b64u(&[1u8; 15]))),
         ),
+        refused(
+            "a sift that is no boolean",
+            resigned(&|body| body["sift"] = json!("true")),
+        ),
     ];
 
     json!({
@@ -1296,12 +1323,15 @@ fn list_section() -> Value {
                     "after": "",
                     "until_ms": 0,
                     "max_names": 1000,
+                    "sift": true,
                     "body_text": body_text(&request),
                     "signed": signed_value(&request),
                 },
                 "statement": {
                     "names": listed.names,
                     "complete": true,
+                    "scanned": listed.scanned,
+                    "sifted": true,
                     "time_ms": TIME_MS,
                     "body_text": body_text(&statement),
                     "signed": signed_value(&statement),
@@ -1315,12 +1345,15 @@ fn list_section() -> Value {
                     "after": names[0],
                     "until_ms": TIME_MS - 30 * DAY_MS,
                     "max_names": 5000,
+                    "sift": false,
                     "body_text": body_text(&later),
                     "signed": signed_value(&later),
                 },
                 "statement": {
                     "names": [],
                     "complete": false,
+                    "scanned": "9999999999999.not-a-record",
+                    "sifted": false,
                     "time_ms": TIME_MS,
                     "body_text": body_text(&partial),
                     "signed": signed_value(&partial),
@@ -1878,6 +1911,9 @@ fn vault_secret_section() -> Value {
     let query_65 = format!("query:{}", "a".repeat(65));
     let mut slot_texts: Vec<String> = [
         "field",
+        "keypad",
+        "Keypad",
+        "keypad:1",
         "path",
         "basic:user",
         "basic:password",
@@ -1929,6 +1965,29 @@ fn vault_secret_section() -> Value {
         .map(|stated| json!({"text": stated, "valid": Slot::parse(stated).is_some()}))
         .collect();
 
+    // A phone number in the international form: `tel:+` and 7 to 15 digits, the first not 0.
+    let phones = verdicts(
+        &[
+            "tel:+8215881234",
+            "tel:+6831234",
+            "tel:+123456789012345",
+            "tel:+1234567890123456",
+            "tel:+123456",
+            "tel:+0215881234",
+            "tel:15881234",
+            "tel:+82-1588-1234",
+            "tel:+82 15881234",
+            "tel:+82158812a4",
+            "tel:+",
+            "TEL:+8215881234",
+            "+8215881234",
+            "8215881234",
+            "shop.example",
+            "",
+        ],
+        &is_phone,
+    );
+
     // `sites` and `slots` together. `stored` says whether a record can hold the reach: a value
     // that may go to every host is a one-time value only.
     let nine_hosts: Vec<String> = (0..9).map(|index| format!("h{index}.example")).collect();
@@ -1949,6 +2008,40 @@ fn vault_secret_section() -> Value {
             json!(["basic:user", "basic:password", "path"]),
         ),
         (json!("any"), json!(["field"])),
+        // A value that is pressed on the keypad of a call names phone numbers, and a value of
+        // both slots a place of each kind.
+        (json!(["tel:+8215881234"]), json!(["keypad"])),
+        (
+            json!(["shop.example", "tel:+8215881234"]),
+            json!(["field", "keypad"]),
+        ),
+        (
+            json!(["tel:+8215881234", "shop.example"]),
+            json!(["keypad", "field"]),
+        ),
+        (json!("any"), json!(["keypad"])),
+        (json!("any"), json!(["field", "keypad"])),
+        (json!(["shop.example"]), json!(["keypad"])),
+        (json!(["tel:+8215881234"]), json!(["field"])),
+        (json!(["shop.example"]), json!(["field", "keypad"])),
+        (json!(["tel:+8215881234"]), json!(["field", "keypad"])),
+        (json!(["shop.example", "tel:+8215881234"]), json!(["field"])),
+        (
+            json!(["shop.example", "tel:+8215881234"]),
+            json!(["keypad"]),
+        ),
+        (json!(["tel:+8215881234"]), json!(["path"])),
+        (
+            json!(["api.example.com", "tel:+8215881234"]),
+            json!(["header:x-api-key"]),
+        ),
+        (json!(["tel:+8215881234"]), json!(["keypad", "path"])),
+        (json!("any"), json!(["keypad", "path"])),
+        (
+            json!(["tel:+8215881234", "tel:+8215881234"]),
+            json!(["keypad"]),
+        ),
+        (json!(["tel:15881234"]), json!(["keypad"])),
         (json!(["shop.example"]), json!(["field", "path"])),
         (json!(["shop.example"]), json!(["path", "field"])),
         (json!("any"), json!(["path"])),
@@ -2136,6 +2229,7 @@ fn vault_secret_section() -> Value {
     json!({
         "names": names,
         "hosts": hosts,
+        "phones": phones,
         "slots": slots,
         "reaches": reaches,
         "plaintexts": plaintexts,
@@ -2183,6 +2277,13 @@ fn vault_reach_section() -> Value {
         "https://shop.example\\",
         "https://shop .example",
         "https://shop.example\n",
+        // The origin of a phone call is the phone number of the call.
+        "tel:+8215881234",
+        "tel:+12025550123",
+        "tel:15881234",
+        "tel:+82-1588-1234",
+        "tel:+8215881234/",
+        "tel://+8215881234",
     ]
     .into_iter()
     .map(|stated| {
@@ -2190,8 +2291,76 @@ fn vault_reach_section() -> Value {
         json!({
             "text": stated,
             "valid": origin.is_some(),
-            "host": origin.map(|origin| origin.host().to_string()),
+            "host": origin.as_ref().map(|origin| origin.host().to_string()),
+            "phone": origin.as_ref().and_then(|origin| origin.phone().map(str::to_string)),
         })
+    })
+    .collect();
+
+    // A value that is pressed on the keypad of a call: a number names itself as a whole, and
+    // `"any"` every number. A value is handed out for the origin of a web page by its slot
+    // `field` and for the origin of a phone call by its slot `keypad`.
+    let keypad: Vec<Value> = [
+        (
+            json!(["tel:+8215881234"]),
+            json!(["keypad"]),
+            "tel:+8215881234",
+        ),
+        (
+            json!(["tel:+8215881234"]),
+            json!(["keypad"]),
+            "tel:+8215881235",
+        ),
+        (
+            json!(["tel:+8215881234"]),
+            json!(["keypad"]),
+            "tel:+821588123",
+        ),
+        (
+            json!(["tel:+8215881234", "tel:+12025550123"]),
+            json!(["keypad"]),
+            "tel:+12025550123",
+        ),
+        (
+            json!(["tel:+8215881234"]),
+            json!(["keypad"]),
+            "https://shop.example",
+        ),
+        (json!("any"), json!(["keypad"]), "tel:+12025550123"),
+        (json!("any"), json!(["keypad"]), "https://shop.example"),
+        (json!("any"), json!(["field"]), "tel:+12025550123"),
+        (json!("any"), json!(["field", "keypad"]), "tel:+12025550123"),
+        (
+            json!("any"),
+            json!(["field", "keypad"]),
+            "https://shop.example",
+        ),
+        (json!(["shop.example"]), json!(["field"]), "tel:+8215881234"),
+        (
+            json!(["shop.example", "tel:+8215881234"]),
+            json!(["field", "keypad"]),
+            "tel:+8215881234",
+        ),
+        (
+            json!(["shop.example", "tel:+8215881234"]),
+            json!(["field", "keypad"]),
+            "https://pay.shop.example",
+        ),
+        (
+            json!(["shop.example", "tel:+8215881234"]),
+            json!(["field", "keypad"]),
+            "tel:+8215881235",
+        ),
+    ]
+    .into_iter()
+    .map(|(sites, slots, stated)| {
+        let reach = Reach::from_values(&sites, &slots).expect("the reach of a case has its form");
+        let origin = Origin::parse(stated).expect("the origin of a case has its form");
+        let admits = match origin.phone() {
+            Some(number) => reach.admits_keypad(number),
+            None => reach.admits_field(origin.host()),
+        };
+        json!({"sites": sites, "slots": slots, "origin": stated, "admits": admits})
     })
     .collect();
 
@@ -2311,7 +2480,7 @@ fn vault_reach_section() -> Value {
     })
     .collect();
 
-    json!({ "origins": origins, "field": field, "request": request })
+    json!({ "origins": origins, "field": field, "keypad": keypad, "request": request })
 }
 
 fn vault_release_section() -> Value {

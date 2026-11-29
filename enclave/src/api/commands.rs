@@ -38,6 +38,7 @@ use credential_enclave_protocol::{limits, ProtocolError};
 
 use super::responses::Commanded;
 use super::{json_ok, respond, ApiError, JsonBody};
+use crate::limits::KEY_SETTING_RECORDS;
 use crate::state::{count, AccountFull, Boot, Incoming, Node, DAY_MS};
 use crate::store;
 use crate::vault;
@@ -283,6 +284,7 @@ async fn set(
     let Some(read) = store::read_setting(node, boot, key_id, &name_key).await else {
         return Outcome::failed(ProtocolError::LogStoreUnavailable);
     };
+    let recorded = read.records.len();
     let read = read.current().map(|current| current.setting);
     // 2. The setting the command sets: the generation after the one the screen showed, or
     // the random first generation of the command for a key without a setting record. A first
@@ -315,8 +317,12 @@ async fn set(
         return Outcome::failed_after(ProtocolError::SettingChanged, read);
     }
     // 4. The node records the setting and, once the log store confirmed the record, puts the
-    // delegation in place.
-    if !node.delegations.has_room(key_id, &opened.user_id, now_ms) {
+    // delegation in place. A key that has KEY_SETTING_RECORDS setting records gets no
+    // further one that turns its delegation on: the records of a key that fill more than
+    // the pages a node reads would leave the key without use for the 365 days they stay.
+    if !node.delegations.has_room(key_id, &opened.user_id, now_ms)
+        || recorded >= KEY_SETTING_RECORDS
+    {
         return Outcome::failed_after(ProtocolError::AccountLimit, read);
     }
     if !store::write_setting(node, boot, key_id, &name_key, log_pk, &target, "set").await {

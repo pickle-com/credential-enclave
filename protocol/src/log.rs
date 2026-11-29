@@ -586,12 +586,13 @@ pub fn open_body(log_private: &StaticSecret, body: &[u8]) -> Result<Vec<Value>, 
 ///
 /// ```text
 /// body = UTF-8(JSON {"v":4,"type":"list_request","nonce":"<b64u of 16 to 64 random bytes>",
-///                    "sign_pk":"...","family":"s"|"e","after":"...","until_ms":n,"max_names":n})
+///                    "sign_pk":"...","family":"s"|"e","after":"...","until_ms":n,"max_names":n,
+///                    "sift":true|false})
 /// sig  = Ed25519(account signing key, "pickle.secure.v4.list-request\n" || body)
 /// ```
 ///
 /// The request is one for a `key_id`, not for an account: the node computes the bucket and the
-/// front of the names from `sign_pk`.
+/// front of the names from `sign_pk`. `sift` may be absent, which is `false`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListRequest {
     /// The nonce of the device, as the request carries it. The node writes it into the list.
@@ -606,6 +607,9 @@ pub struct ListRequest {
     pub until_ms: u64,
     /// Most names the device asks for: 1 to 5,000.
     pub max_names: u64,
+    /// Whether the device asks for the names of records only: a node that holds the
+    /// delegation of the key then passes over every name whose tag does not match.
+    pub sift: bool,
 }
 
 impl ListRequest {
@@ -626,6 +630,7 @@ struct ListRequestBody<'a> {
     after: &'a str,
     until_ms: u64,
     max_names: u64,
+    sift: bool,
 }
 
 /// Signs a list request with the account signing key, as the secure program does on the
@@ -637,6 +642,7 @@ pub fn list_request(
     after: &str,
     until_ms: u64,
     max_names: u64,
+    sift: bool,
 ) -> Signed {
     let body = to_json(&ListRequestBody {
         v: VERSION,
@@ -647,11 +653,14 @@ pub fn list_request(
         after,
         until_ms,
         max_names,
+        sift,
     });
     account.sign(purpose::LIST_REQUEST, &body)
 }
 
 /// Longest `after` of a list request, in bytes: the longest name of an object of Amazon S3.
+/// `after` may be any text of that length. A device reads on behind the `scanned` of a list,
+/// and that is the tail of a name whoever can write to the bucket chose.
 const AFTER_BYTES: usize = 1_024;
 
 /// Verifies a list request (`{"body": "...", "sig": "..."}`) and reads it.
@@ -661,7 +670,7 @@ const AFTER_BYTES: usize = 1_024;
 /// | the value is an object with the base64url texts `body` and `sig`, and `body` is a JSON object with a `sign_pk` of 32 bytes | `invalid_request` |
 /// | `sig` is the signature of `sign_pk` over the body bytes as carried | `bad_signature` |
 /// | `v` is 4 | `unsupported_version` |
-/// | `type` is `list_request`, `nonce` is the base64url of 16 to 64 bytes, `family` is `s` or `e`, `after` is a text of at most 1,024 bytes without a control character, `until_ms` is an integer, `max_names` is an integer from 1 to 5,000 | `invalid_request` |
+/// | `type` is `list_request`, `nonce` is the base64url of 16 to 64 bytes, `family` is `s` or `e`, `after` is a text of at most 1,024 bytes, `until_ms` is an integer, `max_names` is an integer from 1 to 5,000, `sift` is absent or a boolean | `invalid_request` |
 pub fn open_list_request(request: &Value) -> Result<ListRequest, ProtocolError> {
     const INVALID: ProtocolError = ProtocolError::InvalidRequest;
     let signed = Signed::from_value(request)?;
@@ -687,10 +696,13 @@ pub fn open_list_request(request: &Value) -> Result<ListRequest, ProtocolError> 
     let nonce_bytes = b64u_decode(nonce)?.len();
     let after = text("after")?;
     let max_names = number("max_names")?;
+    let sift = match body.get("sift") {
+        None => false,
+        Some(sift) => sift.as_bool().ok_or(INVALID)?,
+    };
     if text("type")? != "list_request"
         || !(limits::NONCE_BYTES_MIN..=limits::NONCE_BYTES_MAX).contains(&nonce_bytes)
         || after.len() > AFTER_BYTES
-        || after.chars().any(|character| character <= '\u{1f}')
         || !(1..=limits::LIST_NAMES_MAX).contains(&max_names)
     {
         return Err(INVALID);
@@ -702,6 +714,7 @@ pub fn open_list_request(request: &Value) -> Result<ListRequest, ProtocolError> 
         after: after.to_string(),
         until_ms: number("until_ms")?,
         max_names,
+        sift,
     })
 }
 
@@ -719,13 +732,32 @@ pub struct ListBody {
     pub family: String,
     pub after: String,
     pub until_ms: u64,
-    /// The tails of the names the node read in the range, in byte order, each once.
+    /// The tails of the names the node read in the range, in byte order, each once. With
+    /// `sifted`, those of them whose tag matches under the log name key of the key.
     pub names: Vec<String>,
-    /// Whether the node read to the end of the range. When it is false, the names up to the
-    /// last one are all there is up to that name, and a device reads on behind it.
+    /// Whether the node read to the end of the range.
     pub complete: bool,
+    /// The tail of the last name of the range the node came to, whether it is among `names`
+    /// or not; the `after` of the request when the node came to none. Every name of the
+    /// range up to it was read, and a device reads on behind it when `complete` is false. A
+    /// list of a node that does not state it is read on behind the last of `names`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned: Option<String>,
+    /// Whether the node left out the names that are no record of the key: the request asked
+    /// for it, and the node holds the delegation of the key and with it the log name key.
+    #[serde(default)]
+    pub sifted: bool,
     /// The node time at which the node finished reading.
     pub time_ms: u64,
+}
+
+/// What a node read for a list: the tails of the names, whether the range was read to its
+/// end, the tail the reading came to, and whether the names that are no record were left out.
+pub struct Listed<'a> {
+    pub names: &'a [String],
+    pub complete: bool,
+    pub scanned: &'a str,
+    pub sifted: bool,
 }
 
 /// Signs the list of the names a node read from the log store for `request`.
@@ -733,23 +765,25 @@ pub struct ListBody {
 /// ```text
 /// body      = UTF-8(JSON {"v":4,"type":"list","node":"<node>","nonce":"<the nonce of the device>",
 ///                         "key_id":"...","family":"s"|"e","after":"...","until_ms":n,
-///                         "names":["<tail of a name>", ...],"complete":true|false,"time_ms":n})
+///                         "names":["<tail of a name>", ...],"complete":true|false,
+///                         "scanned":"<tail of a name>","sifted":true|false,"time_ms":n})
 /// statement = {"body": b64u(body), "sig": b64u(Ed25519(node signing key, "pickle.secure.v4.statement\n" || body))}
 /// ```
 ///
 /// `names` are the tails of the names the node read in the range. The function writes them in
-/// byte order and each once. The node judges neither the form nor the tag of a name: it writes
-/// every name it read, and the device tells the records from the other objects. A node
-/// without the delegation of the key signs this list as well, and such a node has no log name
-/// key.
+/// byte order and each once. A node without the delegation of the key signs this list as
+/// well. Such a node has no log name key and writes every name it read, and the device tells
+/// the records from the other objects. A node that holds the delegation leaves the names that
+/// are no record of the key out when the request asks for it, and states so with `sifted`:
+/// whoever can write to the bucket can put objects among the records of a key, and a list
+/// that carries them shows the device fewer records with every such object.
 pub fn list_statement(
     keys: &NodeKeys,
     request: &ListRequest,
-    names: &[String],
-    complete: bool,
+    listed: &Listed<'_>,
     time_ms: u64,
 ) -> Signed {
-    let mut names: Vec<String> = names.to_vec();
+    let mut names: Vec<String> = listed.names.to_vec();
     names.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
     names.dedup();
     let body = to_json(&ListBody {
@@ -762,7 +796,9 @@ pub fn list_statement(
         after: request.after.clone(),
         until_ms: request.until_ms,
         names,
-        complete,
+        complete: listed.complete,
+        scanned: Some(listed.scanned.to_string()),
+        sifted: listed.sifted,
         time_ms,
     });
     keys.sign(purpose::STATEMENT, &body)
@@ -1094,13 +1130,14 @@ mod tests {
     #[test]
     fn a_list_request_is_verified_with_the_key_it_names() {
         let account = AccountKeys::derive(&[0x33; 32]);
-        let signed = list_request(&account, &[5u8; 16], Family::Events, "", 0, 200);
+        let signed = list_request(&account, &[5u8; 16], Family::Events, "", 0, 200, true);
         let value = serde_json::to_value(&signed).unwrap();
         let request = open_list_request(&value).unwrap();
         assert_eq!(request.sign_pk, account.sign_pk());
         assert_eq!(request.key_id(), account.key_id());
         assert_eq!(request.family, Family::Events);
         assert_eq!(request.max_names, 200);
+        assert!(request.sift);
 
         // Signed by another key than the one the body names.
         let other = AccountKeys::derive(&[0x34; 32]);
@@ -1130,11 +1167,21 @@ mod tests {
             |body| body["family"] = serde_json::json!("x"),
             |body| body["type"] = serde_json::json!("list"),
             |body| body["nonce"] = serde_json::json!("AQID"),
-            |body| body["after"] = serde_json::json!("a\nb"),
+            |body| body["after"] = serde_json::json!("a".repeat(1_025)),
             |body| body["until_ms"] = serde_json::json!(-1),
+            |body| body["sift"] = serde_json::json!("true"),
         ] {
             assert_eq!(resign(change), Err(ProtocolError::InvalidRequest));
         }
+        // A request without `sift` asks for every name. An `after` is any text: the tail of
+        // a name whoever can write to the bucket chose.
+        let plain = resign(|body| {
+            body.as_object_mut().unwrap().remove("sift");
+            body["after"] = serde_json::json!("a\nb");
+        })
+        .unwrap();
+        assert!(!plain.sift);
+        assert_eq!(plain.after, "a\nb");
         assert_eq!(
             open_list_request(&serde_json::json!({"body": "e30"})),
             Err(ProtocolError::InvalidRequest)
@@ -1145,17 +1192,33 @@ mod tests {
     fn a_node_signs_the_names_it_read_in_byte_order_and_each_once() {
         let account = AccountKeys::derive(&[0x33; 32]);
         let node = NodeKeys::from_random(&[0x11; 32], &[0x22; 32]);
-        let signed = list_request(&account, &[5u8; 16], Family::Settings, "", 0, 100);
+        let signed = list_request(&account, &[5u8; 16], Family::Settings, "", 0, 100, false);
         let request = open_list_request(&serde_json::to_value(&signed).unwrap()).unwrap();
         let names = vec!["b".to_string(), "a".to_string(), "b".to_string()];
-        let statement = list_statement(&node, &request, &names, true, 77);
+        let listed = Listed {
+            names: &names,
+            complete: true,
+            scanned: "c",
+            sifted: true,
+        };
+        let statement = list_statement(&node, &request, &listed, 77);
         let list = open_list_statement(&node.sign_public(), &statement).unwrap();
         assert_eq!(list.names, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(list.nonce, b64u(&[5u8; 16]));
         assert_eq!(list.key_id, account.key_id());
         assert_eq!(list.family, "s");
         assert!(list.complete);
+        assert_eq!(list.scanned.as_deref(), Some("c"));
+        assert!(list.sifted);
         assert_eq!(list.time_ms, 77);
+        // The list of a node that states neither `scanned` nor `sifted`.
+        let mut body: Value =
+            serde_json::from_slice(&b64u_decode(&statement.body).unwrap()).unwrap();
+        body.as_object_mut().unwrap().remove("scanned");
+        body.as_object_mut().unwrap().remove("sifted");
+        let earlier = node.sign(purpose::STATEMENT, &to_json(&body));
+        let list = open_list_statement(&node.sign_public(), &earlier).unwrap();
+        assert_eq!((list.scanned, list.sifted), (None, false));
         let other = NodeKeys::from_random(&[0x12; 32], &[0x22; 32]);
         assert_eq!(
             open_list_statement(&other.sign_public(), &statement),

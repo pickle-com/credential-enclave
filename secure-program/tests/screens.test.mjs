@@ -441,7 +441,9 @@ test("the confirmation of the key screen makes the key and turns its delegation 
   assert.equal(world.received("set").length, 3);
   assert.ok(world.received("set").every((entry) => entry.command.seen === null && entry.command.days === 30));
   assert.deepEqual(device.kept("delegation." + made.key_id).setting.state, "on");
-  assert.deepEqual(device.state, { key_state: "present", delegation: { state: "on", days: 30 }, key_pending: false });
+  assert.deepEqual(device.state, {
+    key_state: "present", delegation: { state: "on", days: 30 }, key_pending: false, named_secrets: false,
+  });
   assert.equal(device.screens[0].closed, "closed");
   // A device that holds the key of the account makes no other.
   assert.equal(await openFails(device, "create_key", {}), "invalid_state");

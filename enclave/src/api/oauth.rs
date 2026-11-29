@@ -198,9 +198,10 @@ async fn begun(node: &Node, request: Request) -> Result<Response, ApiError> {
         &client.publishable_key,
         &params,
     );
-    // 7. The authorization in progress, for 600 seconds.
+    // 7. The authorization in progress, for 600 seconds. When the key has eight in progress,
+    // the one that began first is forgotten.
     let expires_ms = now_ms.saturating_add(AUTHORIZATION_MS);
-    let kept = node.authorizations.begin(
+    node.authorizations.begin(
         node_state,
         Authorization {
             state: state.clone(),
@@ -216,9 +217,6 @@ async fn begun(node: &Node, request: Request) -> Result<Response, ApiError> {
         },
         now_ms,
     );
-    if !kept {
-        return Err(ProtocolError::AccountLimit.into());
-    }
     let statement = statement::oauth_begin(
         &node.keys,
         user_id,

@@ -288,23 +288,44 @@ async fn a_refused_code_gives_the_status_and_a_word_of_the_provider_and_nothing_
 }
 
 #[tokio::test]
-async fn a_key_has_eight_authorizations_in_progress_at_the_most() {
+async fn a_key_has_eight_authorizations_in_progress_and_the_ninth_takes_the_place_of_the_first() {
     let (harness, device, definitions) = node().await;
+    let mut states = Vec::new();
     for _ in 0..8 {
-        begin(&harness, &device, &definitions, "google_workspace").await;
+        let begun = begin(&harness, &device, &definitions, "google_workspace").await;
+        states.push(begun["state"].as_str().unwrap().to_string());
+        harness.advance(1_000);
     }
-    let ninth = harness
-        .post(
-            "/v4/oauth/begin",
-            json!({"user_id": device.user_id, "key_id": device.key_id(),
-                   "definitions_sha256": definitions, "provider": "google_workspace",
-                   "client": static_client(), "operator_state": "s"}),
-        )
+    assert_eq!(harness.health().await["pending_authorizations"], 8);
+    // The ninth begins: a user who closed the authorization window eight times in ten
+    // minutes still connects. The one that began first is forgotten.
+    let ninth = begin(&harness, &device, &definitions, "google_workspace").await;
+    assert_eq!(harness.health().await["pending_authorizations"], 8);
+    let complete = |state: &str| json!({"user_id": device.user_id, "state": state, "code": "4/code", "client": static_client()});
+    let answer = harness
+        .post("/v4/oauth/complete", complete(&states[0]))
         .await;
     assert_eq!(
-        (ninth.status, ninth.code().as_str()),
-        (429, "account_limit")
+        (answer.status, answer.code().as_str()),
+        (404, "state_unknown")
     );
+    // The second and the ninth are still in progress.
+    let answer = harness
+        .post("/v4/oauth/complete", complete(&states[1]))
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    let answer = harness
+        .post(
+            "/v4/oauth/complete",
+            complete(ninth["state"].as_str().unwrap()),
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    // The authorizations of another key are not counted with those of this key.
+    let other = Device::new("user-2", 2);
+    other.delegate(&harness).await;
+    begin(&harness, &other, &definitions, "google_workspace").await;
+    assert_eq!(harness.health().await["pending_authorizations"], 7);
     // An authorization is gone 600 seconds after it began.
     harness.advance(600_001);
     assert_eq!(harness.health().await["pending_authorizations"], 0);

@@ -1,7 +1,7 @@
 // Pickle secure program. Source: https://github.com/pickle-com/credential-enclave (secure-program/).
 (function () {
   "use strict";
-  const VERSION = 103;
+  const VERSION = 104;
   // ---- bytes.js ----
   // Bytes and their written forms. The bridge speaks base64url without padding; this module parses
   // and writes formats only (base64, UTF-8, hexadecimal, JSON).
@@ -237,6 +237,9 @@
   // The records of one page of the access log, and the names one request for record contents
   // carries.
   const PAGE_ITEMS = 100;
+  // The pages of the list one reading of older records, or of the first content, asks for at most
+  // while it has fewer than PAGE_ITEMS records.
+  const OLDER_PAGES = 12;
   // How long before the first setting record of a key the grant events of the nodes before the
   // rebuild stop being rows of the access log (compatGrantCut). The clocks of two nodes may differ
   // by less than this.
@@ -484,8 +487,9 @@
 
   // ---- What the program publishes to the ordinary screens ----
 
-  /** The values the ordinary screens read: key_state, delegation and key_pending. They are values
-   *  of the operator domain, and the program judges nothing by them. */
+  /** The values the ordinary screens read: key_state, delegation, key_pending and named_secrets
+   *  (whether the vault of named secrets is on for the account, as the backend told the device).
+   *  They are values of the operator domain, and the program judges nothing by them. */
   function publicValues() {
     const judged = judgedKey();
     const kept = readStored("account");
@@ -499,6 +503,7 @@
         ? { state: "on", days: delegation.setting.days } : { state: "off", days: delegation.period_days };
     }
     values.key_pending = keyStorePendingNames().length > 0;
+    values.named_secrets = judged !== null && judged.namedSecrets === true;
     return values;
   }
 
@@ -560,7 +565,9 @@
       closeOpenScreen();
       forgetTransfer();
       forgetJudgedKey();
-      if (has("screenOpen")) native.publish({ state: { key_state: null, delegation: null, key_pending: null } });
+      if (has("screenOpen")) {
+        native.publish({ state: { key_state: null, delegation: null, key_pending: null, named_secrets: null } });
+      }
     } else if (name === "push") {
       onLine("delegation", async function () {
         if (appState().signed_in !== true) return;
@@ -2182,11 +2189,12 @@
   const USE_KINDS = ["mail_request", "provider_request", "secret_release", "secret_request", "totp_code"];
 
   /** The request for a list of record names of a key, signed with its account signing key: {body,
-   *  sig}. nonce is the random value of the device the list must state. */
-  function listRequest(key, nonce, family, after, untilMs, maxNames) {
+   *  sig}. nonce is the random value of the device the list must state. sift asks a node that holds
+   *  the delegation of the key to leave out the names that are no record of the key. */
+  function listRequest(key, nonce, family, after, untilMs, maxNames, sift) {
     const body = jsonBytes({
       v: 4, type: "list_request", nonce: nonce, sign_pk: key.signPk, family: family, after: after,
-      until_ms: untilMs, max_names: maxNames,
+      until_ms: untilMs, max_names: maxNames, sift: sift,
     });
     return {
       body: b64u(body),
@@ -2198,13 +2206,15 @@
    *  e (the event records). The request is signed with the account signing key of the key and is a
    *  request for the key_id, not for an account. The list counts only when the node that signed it
    *  verifies and when it states the nonce, the key_id and the range of the request. Returns
-   *  {names, complete, time_ms}; any step that does not hold is a page that was not read, and the
-   *  failure thrown does not say why to a screen. time_ms is the time of the node, signed: what
-   *  falls into which period is judged by it and never by the clock of the device. */
+   *  {names, complete, time_ms, scanned}; any step that does not hold is a page that was not read,
+   *  and the failure thrown does not say why to a screen. time_ms is the time of the node, signed:
+   *  what falls into which period is judged by it and never by the clock of the device. scanned is
+   *  the tail the reading of the node came to: the next page is asked for behind it. A node that
+   *  does not state it came to the last of its names. */
   async function listPage(key, family, after, untilMs, maxNames, turn) {
     const nonce = native.randomBytes(32);
     const response = await api("POST", "/api/secure/v4/log/list", {
-      request: listRequest(key, nonce, family, after, untilMs, maxNames),
+      request: listRequest(key, nonce, family, after, untilMs, maxNames, true),
     }, null, LIST_TIMEOUT_MS, turn);
     const node = verifyNode(response.node);
     const list = openSigned(response.statement, node.sign_pk, "pickle.secure.v4.statement\n");
@@ -2217,7 +2227,9 @@
     for (const name of list.names) {
       if (typeof name !== "string") throw fail("unavailable", "list");
     }
-    return { names: list.names, complete: list.complete, time_ms: list.time_ms };
+    const scanned = typeof list.scanned === "string" ? list.scanned
+      : list.names.length > 0 ? list.names[list.names.length - 1] : after;
+    return { names: list.names, complete: list.complete, time_ms: list.time_ms, scanned: scanned };
   }
 
   // The beginning P of the record names of each key of this runtime.
@@ -2331,8 +2343,8 @@
       timeMs = read.value.time_ms;
       complete = read.value.complete;
       if (!complete) {
-        if (read.value.names.length === 0) break;
-        after = read.value.names[read.value.names.length - 1];
+        if (!pageRead(read.value, after)) break;
+        after = read.value.scanned;
       }
     }
     if (!complete) {
@@ -2372,20 +2384,26 @@
 
   // Where the reading of the access log of each key stands, in the memory of the runtime only. A new
   // first read replaces it. rest: the tails of the last page that were not looked at; after: the
-  // last tail the node listed; complete: whether the list reached its end; nowMs: the time of the
-  // node at the first page; settings: the rows of the setting records not shown yet, latest first;
-  // earlier: the place of the records of the nodes before the rebuild (compat_log.js).
+  // tail the reading of the node came to; complete: whether the list reached its end; nowMs: the
+  // time of the node at the first page; settings: the rows of the setting records not shown yet,
+  // latest first; unused: the tails of the records whose events a later record of a node says did
+  // not take place; earlier: the place of the records of the nodes before the rebuild (compat_log.js).
   const logPlaces = new Map();
 
-  /** Whether a page of a list {names, complete} was read: a page that holds no name and does not
-   *  say that the list ended tells nothing of the list, and counts as a page that was not read. */
-  function pageRead(page) {
-    return page.complete === true || page.names.length > 0;
+  /** Whether a page of a list {names, complete, scanned} that was asked for behind after was read: a
+   *  page that holds no name, does not say that the list ended and did not come further than after
+   *  tells nothing of the list, and counts as a page that was not read. */
+  function pageRead(page, after) {
+    return page.complete === true || page.names.length > 0 || page.scanned !== after;
   }
 
-  /** Takes up to PAGE_ITEMS records from the names kept in memory. With more true, one more page of
-   *  the list is read when the names run out before that; when that page is not read, the names
-   *  taken go back to where they were and the failure is thrown. */
+  /** Takes up to PAGE_ITEMS records from the names kept in memory. With more true, further pages of
+   *  the list are read while the names run out before that: at most OLDER_PAGES of them, within the
+   *  deadline of the turn. Whoever can write to the buckets can put objects among the records of a
+   *  key; a page then holds few records or none, and the reading goes on by itself instead of
+   *  leaving the user to ask for one page after another. When the first of those pages is not read,
+   *  the names taken go back to where they were and the failure is thrown. When a later one is not
+   *  read, what was taken up to there is the result, and the list has not ended. */
   async function takeRecords(key, place, more, turn) {
     const taken = [];
     const before = place.rest;
@@ -2399,18 +2417,19 @@
       place.rest = place.rest.slice(at);
     };
     pull();
-    if (more && taken.length < PAGE_ITEMS && !place.complete) {
+    for (let pages = 0; more && pages < OLDER_PAGES && taken.length < PAGE_ITEMS && !place.complete; pages += 1) {
       let page = null;
       try {
         page = await listPage(key, "e", place.after, 0, 1000, turn);
-        if (!pageRead(page)) throw fail("unavailable", "list");
+        if (!pageRead(page, place.after)) throw fail("unavailable", "list");
       } catch (error) {
+        if (pages > 0) break;
         place.rest = before;
         throw error;
       }
       place.rest = page.names;
       place.complete = page.complete;
-      if (page.names.length > 0) place.after = page.names[page.names.length - 1];
+      place.after = page.scanned;
       pull();
     }
     return taken;
@@ -2458,7 +2477,11 @@
     if (opened !== null && opened.ok && Array.isArray(opened.value.bodies)) bodies = opened.value.bodies;
     let items = earlier.items;
     records.forEach(function (record, index) {
-      items = items.concat(eventRows(record, openBody(key, record, bodies[index])));
+      const events = openBody(key, record, bodies[index]);
+      noteUnused(place, events);
+      // The record of a call that used no credential: a later record of the node says so.
+      if (place.unused.has(record.tail)) return;
+      items = items.concat(eventRows(record, events));
     });
     const hasMore = more || earlier.more;
     let oldest = 0;
@@ -2479,19 +2502,25 @@
     const turn = newTurn(FIRST_CONTENT_DEADLINE_MS);
     const settingWork = settled(within(FIRST_CONTENT_DEADLINE_MS, readSetting(key, turn)));
     let listed = await settled(listPage(key, "e", "", 0, 1000, turn));
-    if (listed.ok && !pageRead(listed.value)) listed = { ok: false, error: fail("unavailable", "list") };
-    const place = { rest: [], after: "", complete: true, nowMs: 0, settings: [], earlier: null, grantCutMs: 1 };
+    if (listed.ok && !pageRead(listed.value, "")) listed = { ok: false, error: fail("unavailable", "list") };
+    const place = {
+      rest: [], after: "", complete: true, nowMs: 0, settings: [], unused: new Set(), earlier: null, grantCutMs: 1,
+    };
     let first = null;
     let records = [];
     if (listed.ok) {
       first = listed.value;
       place.rest = first.names;
       place.complete = first.complete;
-      place.after = first.names.length > 0 ? first.names[first.names.length - 1] : "";
+      place.after = first.scanned;
       place.nowMs = first.time_ms;
       writeStored("log." + key.keyId, { read_ms: first.time_ms });
       if (typeof onListed === "function") onListed(first);
-      records = await takeRecords(key, place, false, turn);
+      // The first page of a key among whose records other objects were put may hold few records
+      // or none: the reading goes on within the deadline of the first content. A page that is not
+      // read then leaves the first content with what was read.
+      const taken = await settled(takeRecords(key, place, true, turn));
+      records = taken.ok ? taken.value : await takeRecords(key, place, false, turn);
     }
     const settingRead = await settingWork;
     const setting = settingRead.ok && settingRead.value.read ? settingRead.value : null;
@@ -2551,17 +2580,24 @@
       if (record.time_ms < summary.sinceMs) return summary;
       countUses(summary, record);
     }
-    if (!first.complete && first.names.length > 0) {
+    if (!first.complete) {
       summary.done = false;
       summary.truncated = true;
-      summary.after = first.names[first.names.length - 1];
+      summary.after = first.scanned;
     }
     return summary;
   }
 
+  /** Adds the uses the name of a record states to the count. The events `no_<kind>` of a record say
+   *  that as many events of that kind of an earlier record did not take place: they are taken off
+   *  the count. Such a record is made within a moment of the record it names, so the two fall into
+   *  the same period. */
   function countUses(summary, record) {
     for (const item of record.kinds) {
       if (USE_KINDS.indexOf(item.kind) >= 0) summary.uses += item.count;
+      else if (isUnusedKind(item.kind) && USE_KINDS.indexOf(item.kind.slice(UNUSED_PREFIX.length)) >= 0) {
+        summary.uses -= item.count;
+      }
     }
   }
 
@@ -2579,11 +2615,11 @@
       const record = parseName(key, "e", tail);
       if (record !== null && record.time_ms >= summary.sinceMs) countUses(summary, record);
     }
-    if (read.value.complete || read.value.names.length === 0) {
+    if (read.value.complete || !pageRead(read.value, summary.after)) {
       summary.done = true;
       summary.truncated = !read.value.complete;
     } else {
-      summary.after = read.value.names[read.value.names.length - 1];
+      summary.after = read.value.scanned;
       if (summary.requests >= SUMMARY_REQUESTS) summary.done = true;
     }
     return summary;
@@ -2594,7 +2630,7 @@
    *  Returns the last {uses, truncated}. Nothing of the count is kept on the device. */
   async function fillSummary(key, first, onStep) {
     const summary = beginSummary(key, first);
-    const shown = function () { return { uses: summary.uses, truncated: summary.truncated }; };
+    const shown = function () { return { uses: Math.max(0, summary.uses), truncated: summary.truncated }; };
     if (typeof onStep === "function") onStep(shown());
     while (!summary.done) {
       await onLine("read", function () { return stepSummary(key, summary, null); });
@@ -2756,6 +2792,12 @@
     return declaredText(ported === null ? rest : ported[1], DECLARED_CONTEXT_CHARS);
   }
 
+  /** The phone number of an origin that is the phone number of a call ("tel:+" and digits), without
+   *  "tel:", or null for every other origin. The origin is a text the caller of the node stated. */
+  function originPhone(origin) {
+    return typeof origin === "string" && /^tel:\+[0-9]{1,15}$/.test(origin) ? origin.slice(4) : null;
+  }
+
   function textOf(value) {
     return typeof value === "string" ? value : "";
   }
@@ -2768,6 +2810,25 @@
     ["secret_store", "secret_saved"], ["one_time_deposit", "one_time_kept"],
     ["one_time_discard", "one_time_discarded"],
   ]);
+
+  // The beginning of the kind of an event that says that an event of the kind behind it, of the
+  // record its `of` names, did not take place. A node writes such a record when a call ends without
+  // using the credential after the record of the use was stored: the setting it read at the same
+  // time had ended the delegation.
+  const UNUSED_PREFIX = "no_";
+
+  function isUnusedKind(kind) {
+    return typeof kind === "string" && kind.length > UNUSED_PREFIX.length && kind.indexOf(UNUSED_PREFIX) === 0;
+  }
+
+  /** Notes the records the events of an opened record say were not used: place.unused gets the tail
+   *  each such event names. The record that says so is listed in front of the record it names. */
+  function noteUnused(place, events) {
+    if (events === null) return;
+    for (const event of events) {
+      if (isUnusedKind(event.t) && typeof event.of === "string") place.unused.add(event.of);
+    }
+  }
 
   /** An item: what one row shows before the rows of a page are grouped. method and target describe
    *  the one request of a request item; merge names the items that are one row (the discards of one
@@ -2818,10 +2879,12 @@
     } else if (kind === "token_refresh" || kind === "token_merge") {
       item.kind = "signed_in";
     } else if (kind === "secret_release") {
-      item.kind = "filled";
+      // A value that was handed out for the keypad of a call names the number of the call.
+      const phone = originPhone(event.origin);
+      item.kind = phone === null ? "filled" : "pressed";
       item.name = textOf(event.name);
       item.field = textOf(event.field);
-      item.detail = originHost(event.origin);
+      item.detail = phone === null ? originHost(event.origin) : phone;
     } else if (kind === "totp_code") {
       item.kind = "code";
       item.detail = originHost(event.origin);
@@ -2855,8 +2918,9 @@
    *  with no provider and nothing after it. */
   function eventRows(record, events) {
     const base = record.rtime + "." + record.body_hash.slice(0, 8) + ".";
+    // An event that says that another event did not take place is no row.
     if (events === null) {
-      return record.kinds.map(function (entry) {
+      return record.kinds.filter(function (entry) { return !isUnusedKind(entry.kind); }).map(function (entry) {
         const known = ROW_KINDS.get(entry.kind);
         const item = newItem(base + entry.kind, record.time_ms, known === undefined ? "other" : known);
         item.count = entry.count;
@@ -2865,10 +2929,13 @@
         return item;
       });
     }
-    return events.map(function (event, index) {
+    const items = [];
+    events.forEach(function (event, index) {
+      if (isUnusedKind(event.t)) return;
       const time = Number.isSafeInteger(event.time_ms) && event.time_ms > 0 ? event.time_ms : record.time_ms;
-      return eventItem(base + String(index), time, event);
+      items.push(eventItem(base + String(index), time, event));
     });
+    return items;
   }
 
   /** The items of the setting records of a key, latest first: the records that state the same gen,
@@ -3124,14 +3191,34 @@
     return { provider: provider, connection_id: connectionId, kind: kind, enabled: enabled };
   }
 
+  /** The account name of a mail connection as the user entered it: the NAVER ID, with or without
+   *  @naver.com behind it, in any case and with spaces around it. Returns the name without the
+   *  domain in lower case, or null for any other text: an address of another mail service is no
+   *  account of this one. A node reads the name of a record by the same rule. */
+  function mailAccountName(entered) {
+    const lower = textOf(entered).trim().toLowerCase();
+    const name = lower.endsWith("@naver.com") ? lower.slice(0, lower.length - "@naver.com".length) : lower;
+    return /^[a-z0-9_.-]{1,64}$/.test(name) ? name : null;
+  }
+
+  /** Whether a text can be a mail app password of a record: 8 to 256 bytes of UTF-8 without a
+   *  control character. A node reads the password of a record by the same rule. */
+  function isMailAppPassword(password) {
+    const bytes = utf8(password).length;
+    return bytes >= 8 && bytes <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(password);
+  }
+
   /** Encrypts a mail app password the user entered on the device and has the backend connect the
    *  mail service with it. The record is of kind app_password and provider naver_mail; the backend
    *  has a node try the login and answers authentication_failed when the mail service refused it.
-   *  The plaintext goes into the record only. */
+   *  The plaintext goes into the record only: the account as the user entered it, without spaces
+   *  around it and in lower case, and the password. An account that is no NAVER ID and a password
+   *  of another form than a node takes are invalid_input here: no record is made of them, and the
+   *  screen tells the user to check what was entered. */
   async function saveAppPassword(judged, entered, turn) {
     const username = textOf(entered.username).trim().toLowerCase();
     const password = textOf(entered.password);
-    if (username === "" || password === "") throw fail("invalid_input", "mail connection");
+    if (mailAccountName(username) === null || !isMailAppPassword(password)) throw fail("invalid_input", "mail connection");
     const record = sealRecord(judged.key, judged.userId, "app_password", "naver_mail",
       jsonBytes({ username: username, password: password }));
     const body = { record: record, request_id: textOf(entered.request_id) };
@@ -3828,6 +3915,18 @@
     return isPeriod(days) ? days : null;
   }
 
+  /** A flag an action of a screen gave: true, or the string "true". Any other value is false. */
+  function givenFlag(value) {
+    return value === true || value === "true";
+  }
+
+  /** A whole number an action of a screen gave: an integer from 0 to 9999, or the decimal digits of
+   *  one without a leading zero. Any other value is null. */
+  function givenInteger(value) {
+    const number = typeof value === "string" && /^(0|[1-9][0-9]{0,3})$/.test(value) ? Number(value) : value;
+    return Number.isInteger(number) && number >= 0 && number <= 9999 ? number : null;
+  }
+
   /** The values of the access log screen for one key, from what the device keeps: nothing is read
    *  yet. */
   function keptLogValues(view) {
@@ -4224,6 +4323,20 @@
     return /^[a-z]/.test(labels[labels.length - 1]);
   }
 
+  /** Whether text is a phone number as the places of a value and the origin of a call write it:
+   *  "tel:+" and 7 to 15 digits, the first of them not 0 (the international form, without spaces and
+   *  signs). No host has this form. */
+  function isSitePhone(text) {
+    return typeof text === "string" && /^tel:\+[1-9][0-9]{6,14}$/.test(text);
+  }
+
+  /** Whether a slot is one of a value a node hands out to the process that asked for it: field (an
+   *  input of a web page) and keypad (the keypad of a phone call). Every other slot is a slot of a
+   *  request. */
+  function isHandedOutSlot(slot) {
+    return slot === "field" || slot === "keypad";
+  }
+
   /** Whether a code point is a control character or a white space character. */
   function isBlank(code) {
     return code <= 0x20 || (code >= 0x7f && code <= 0xa0) || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) ||
@@ -4238,13 +4351,14 @@
     return true;
   }
 
-  /** Whether a text is a slot: field (an input of a web page), path, basic:user, basic:password,
-   *  header:<name> (1 to 64 characters of a to z, 0 to 9 and "-", and no reserved header),
-   *  query:<name> and form:<name> (1 to 64 unreserved characters), or json:<name> (1 to 64 bytes
-   *  without a control or white space character: object keys joined by "."). */
+  /** Whether a text is a slot: field (an input of a web page), keypad (the keypad of a phone call),
+   *  path, basic:user, basic:password, header:<name> (1 to 64 characters of a to z, 0 to 9 and "-",
+   *  and no reserved header), query:<name> and form:<name> (1 to 64 unreserved characters), or
+   *  json:<name> (1 to 64 bytes without a control or white space character: object keys joined by
+   *  "."). */
   function isSlot(slot) {
     if (typeof slot !== "string") return false;
-    if (slot === "field" || slot === "path" || slot === "basic:user" || slot === "basic:password") return true;
+    if (isHandedOutSlot(slot) || slot === "path" || slot === "basic:user" || slot === "basic:password") return true;
     const colon = slot.indexOf(":");
     if (colon < 0) return false;
     const kind = slot.slice(0, colon);
@@ -4257,35 +4371,46 @@
     return false;
   }
 
-  /** Reads the hosts a value may go to: the text "any" (every host), or 1 to VAULT_SITES_MAX hosts,
-   *  none twice. Returns "any", the hosts, or null for any other form. */
-  function readHosts(sites) {
+  /** Reads the places a value may go to: the text "any" (every place), or 1 to VAULT_SITES_MAX
+   *  places, none twice. A place is a host or a phone number. Returns "any", the places, or null for
+   *  any other form. */
+  function readSites(sites) {
     if (sites === "any") return "any";
     if (!Array.isArray(sites) || sites.length < 1 || sites.length > VAULT_SITES_MAX) return null;
-    const hosts = [];
-    for (const host of sites) {
-      if (!isSiteHost(host) || hosts.indexOf(host) >= 0) return null;
-      hosts.push(host);
+    const places = [];
+    for (const place of sites) {
+      if (!(isSiteHost(place) || isSitePhone(place)) || places.indexOf(place) >= 0) return null;
+      places.push(place);
     }
-    return hosts;
+    return places;
   }
 
-  /** Reads the places a value may be used: sites (readHosts) and slots, 1 to VAULT_SLOTS_MAX slots,
-   *  none twice, that are either the one slot field or slots of a request. A value that may go to
-   *  every host has the one slot field. Returns {sites, slots}, or null for any other form. */
+  /** Reads where a value may be used: sites (readSites) and slots, 1 to VAULT_SLOTS_MAX slots, none
+   *  twice, that are slots of a value that is handed out (field, keypad) or slots of a request, and
+   *  never some of both. The places and the slots belong together: a value with slots of a request
+   *  names hosts only and not "any"; a value that is handed out and names its places names a host
+   *  exactly when it has the slot field and a phone number exactly when it has the slot keypad; a
+   *  value of every place is handed out. Returns {sites, slots}, or null for any other form. */
   function readReach(sites, slots) {
-    const hosts = readHosts(sites);
-    if (hosts === null) return null;
+    const places = readSites(sites);
+    if (places === null) return null;
     if (!Array.isArray(slots) || slots.length < 1 || slots.length > VAULT_SLOTS_MAX) return null;
-    const places = [];
+    const read = [];
     for (const slot of slots) {
-      if (!isSlot(slot) || places.indexOf(slot) >= 0) return null;
-      places.push(slot);
+      if (!isSlot(slot) || read.indexOf(slot) >= 0) return null;
+      read.push(slot);
     }
-    const typed = places.length === 1 && places[0] === "field";
-    if (places.indexOf("field") >= 0 && !typed) return null;
-    if (hosts === "any" && !typed) return null;
-    return { sites: hosts, slots: places };
+    const handedOut = read.every(isHandedOutSlot);
+    if (!handedOut && read.some(isHandedOutSlot)) return null;
+    if (places === "any") return handedOut ? { sites: places, slots: read } : null;
+    const phones = places.some(isSitePhone);
+    const hosts = places.some(function (place) { return !isSitePhone(place); });
+    if (handedOut) {
+      if (hosts !== (read.indexOf("field") >= 0) || phones !== (read.indexOf("keypad") >= 0)) return null;
+    } else if (phones) {
+      return null;
+    }
+    return { sites: places, slots: read };
   }
 
   /** Whether two lists of hosts or of slots name the same members in whatever order; the text "any"
@@ -4324,9 +4449,10 @@
   /** Refuses a value the user entered for places of requests when no node would send it: fewer than
    *  REQUEST_VALUE_BYTES_MIN bytes are left of it without the white space characters, the control
    *  characters and U+FEFF at its ends. A node searches the response of a request for the value it
-   *  put in, and it looks for no shorter form. A value for an input of a web page has no such limit. */
+   *  put in, and it looks for no shorter form. A value that is handed out (for an input of a web
+   *  page, for the keypad of a call) has no such limit. */
   function checkRequestValue(value, reach) {
-    if (typeof value !== "string" || (reach.slots.length === 1 && reach.slots[0] === "field")) return;
+    if (typeof value !== "string" || reach.slots.every(isHandedOutSlot)) return;
     const symbols = Array.from(value);
     const stripped = function (symbol) {
       const code = symbol.codePointAt(0);
@@ -4583,8 +4709,8 @@
       } },
     };
     session = await showScreen("vault_login", {
-      site: name, username: username, has_password: args.has_password === true, has_totp: args.has_totp === true,
-      made_by_vault: args.made_by_vault === true, revealed: null,
+      site: name, username: username, has_password: givenFlag(args.has_password), has_totp: givenFlag(args.has_totp),
+      made_by_vault: givenFlag(args.made_by_vault), revealed: null,
       character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
     }, Object.assign(actions, closingActions(function () { cancelScreen(session); })));
     return session;
@@ -4597,8 +4723,10 @@
     const name = textOf(args.name);
     const requestId = textOf(args.request_id);
     if ((name !== "" && !isVaultItemName(name)) || requestId.length > 255) throw fail("invalid_input", "card");
-    const month = Number.isInteger(args.exp_month) && args.exp_month >= 1 && args.exp_month <= 12 ? args.exp_month : 0;
-    const year = Number.isInteger(args.exp_year) && args.exp_year >= 2000 && args.exp_year <= 2999 ? args.exp_year : 0;
+    const givenMonth = givenInteger(args.exp_month);
+    const givenYear = givenInteger(args.exp_year);
+    const month = givenMonth !== null && givenMonth >= 1 && givenMonth <= 12 ? givenMonth : 0;
+    const year = givenYear !== null && givenYear >= 2000 && givenYear <= 2999 ? givenYear : 0;
     const two = function (value) { return (value < 10 ? "0" : "") + String(value); };
     let session = null;
     const actions = {
@@ -4625,7 +4753,7 @@
       brand: ["visa", "mastercard", "amex", "card"].indexOf(args.brand) >= 0 ? args.brand : "",
       last4: typeof args.last4 === "string" && /^[0-9]{4}$/.test(args.last4) ? args.last4 : "",
       cardholder: declaredText(args.cardholder, 128), postal: declaredText(args.postal, 16),
-      expiry: month === 0 || year === 0 ? "" : two(month) + two(year % 100), has_value: args.has_value === true,
+      expiry: month === 0 || year === 0 ? "" : two(month) + two(year % 100), has_value: givenFlag(args.has_value),
       character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
     }, Object.assign(actions, closingActions(function () { cancelScreen(session); })));
     return session;
@@ -4643,14 +4771,31 @@
     });
   }
 
-  /** What the screen of a named secret shows of where its value may be used. reach is null for a
-   *  value whose places the device does not know. */
+  /** The places a value may go to as a screen shows them: [{site, kind, text}]. kind is host or
+   *  phone, and text what a screen writes of the place: the host, or the phone number without
+   *  "tel:". */
+  function shownSites(sites) {
+    return sites.map(function (site) {
+      return isSitePhone(site) ? { site: site, kind: "phone", text: site.slice(4) } : { site: site, kind: "host", text: site };
+    });
+  }
+
+  /** What the screen of a named secret shows of where its value may be used. use is request for a
+   *  value that is put into requests, call for one that is pressed on the keypad of a call and
+   *  typed into no page, and page for every other; page and call say each for itself whether the
+   *  value is typed into pages and whether it is pressed on a keypad. reach is null for a value
+   *  whose places the device does not know. */
   function shownReach(reach) {
-    if (reach === null) return { use: "page", sites: [], any_site: false, places: [] };
-    const typed = reach.slots.length === 1 && reach.slots[0] === "field";
+    if (reach === null) {
+      return { use: "page", page: true, call: false, sites: [], site_items: [], any_site: false, places: [] };
+    }
+    const handedOut = reach.slots.every(isHandedOutSlot);
+    const page = reach.slots.indexOf("field") >= 0;
+    const call = reach.slots.indexOf("keypad") >= 0;
+    const sites = Array.isArray(reach.sites) ? reach.sites : [];
     return {
-      use: typed ? "page" : "request", sites: Array.isArray(reach.sites) ? reach.sites : [],
-      any_site: reach.sites === "any", places: shownPlaces(reach.slots),
+      use: !handedOut ? "request" : call && !page ? "call" : "page", page: page, call: call,
+      sites: sites, site_items: shownSites(sites), any_site: reach.sites === "any", places: shownPlaces(reach.slots),
     };
   }
 
@@ -4725,7 +4870,7 @@
         null, null, actionTurn);
       read.plain = { value: plain.value, name: name, sites: reach.sites, slots: reach.slots, source: plain.source };
       read.reach = reach;
-      updateScreen(session, { sites: reach.sites });
+      updateScreen(session, { sites: reach.sites, site_items: shownSites(reach.sites) });
       return {};
     };
     const actions = {
@@ -4773,8 +4918,11 @@
       add_site: { confirm: true, run: async function (given, actionTurn) {
         if (read.plain === null) throw fail("invalid_state", "no record of this device");
         const host = textOf(given.host);
-        // A host is not mended: an upper case letter is not made a lower case one.
-        if (!isSiteHost(host) || read.plain.sites.indexOf(host) >= 0 || read.plain.sites.length >= VAULT_SITES_MAX) {
+        // A place is not mended: an upper case letter of a host is not made a lower case one. A
+        // place of a kind the slots of the value do not use (a phone number for a value that is
+        // typed into pages only) is refused where the new places are read.
+        if (!(isSiteHost(host) || isSitePhone(host)) || read.plain.sites.indexOf(host) >= 0 ||
+            read.plain.sites.length >= VAULT_SITES_MAX) {
           throw fail("invalid_input", "host");
         }
         return rebind(read.plain.sites.concat([host]), actionTurn);
@@ -5946,7 +6094,7 @@
    *  and the device cannot change them: invalid_state. */
   async function compatUpdateSecret(args, turn) {
     const name = compatSecretName(args);
-    const sites = readHosts(compatList(args.sites, COMPAT_HOST_SEPARATOR));
+    const sites = readSites(compatList(args.sites, COMPAT_HOST_SEPARATOR));
     if (sites === null || !Array.isArray(sites)) throw fail("invalid_input", "sites");
     const judged = await presentKey(turn);
     const item = await api("GET", VAULT_PATH + "/secret/" + name, null, null, null, turn);

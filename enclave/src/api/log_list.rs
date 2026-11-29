@@ -10,17 +10,28 @@
 //! was made before the device asked. The node reads every object version and every delete
 //! marker, and says whether it read the range to its end.
 //!
-//! This call uses no delegation: a node without the delegation of the key answers it, and it
-//! is answered after the user turned the delegation off. The node judges neither the form nor
-//! the tag of a name, which would take the log name key: it writes every name it read, and the
-//! device tells the records from the other objects. The contents of the records are not given
-//! out here.
+//! This call needs no delegation: a node without the delegation of the key answers it, and it
+//! is answered after the user turned the delegation off. Such a node has no log name key: it
+//! writes every name it read, and the device tells the records from the other objects.
+//!
+//! A node that holds the delegation of the key leaves out the names that are no record of the
+//! key when the request asks for it. Whoever can write to the buckets can put objects among
+//! the records of a key. They are no records, and a device takes none of them for one. But
+//! every such object in a list takes the place of a record, and a device would have to read
+//! as many pages as there are such objects before it came to the records behind them. The
+//! node reads on past them instead, within the pages of one request, and the list states the
+//! name it came to, so that a device reads on from there whether or not the list holds a name.
+//!
+//! The contents of the records are not given out here.
 
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::response::Response;
-use credential_enclave_protocol::log::{is_past_until, list_statement, open_list_request};
+use credential_enclave_protocol::log::{
+    family_prefix, is_past_until, list_statement, open_list_request, read_event_name,
+    read_setting_name, Family, Listed as ListedNames,
+};
 use credential_enclave_protocol::ProtocolError;
 
 use super::responses::Listed;
@@ -49,22 +60,49 @@ async fn listed(node: &Node, request: Request) -> Result<Response, ApiError> {
     // record that was made before that time. The reading ends before the end of the range at
     // the bounds of names, bytes and pages.
     let until_ms = request.until_ms;
+    // 4. The names that are no record of the key are left out when the request asks for it
+    // and the node holds the delegation of the key that signed the request.
+    let name_key = match request.sift {
+        true => node
+            .delegations
+            .view(&key_id, node.now_ms())
+            .filter(|view| view.sign_pk == request.sign_pk)
+            .map(|view| view.name_key),
+        false => None,
+    };
+    let front = family_prefix(&key_id, request.family);
+    let family = request.family;
+    let is_record = |back: &str| match &name_key {
+        None => true,
+        Some(name_key) => {
+            let name = format!("{front}{back}");
+            match family {
+                Family::Settings => read_setting_name(&key_id, name_key, &name).is_some(),
+                Family::Events => read_event_name(&key_id, name_key, &name).is_some(),
+            }
+        }
+    };
     let bounds = Bounds {
         pages: PAGES,
         names: usize::try_from(request.max_names).unwrap_or(usize::MAX),
         bytes: NAME_BYTES,
         outside: &move |back| is_past_until(back, until_ms),
+        keep: &is_record,
     };
     let read = store::read_names(node, boot, &key_id, request.family, &request.after, &bounds)
         .await
         .ok_or(ProtocolError::LogStoreUnavailable)?;
     count(&node.counts.list_reads);
-    // 4. The list, with the node time at which the node finished reading.
+    // 5. The list, with the node time at which the node finished reading.
     let statement = list_statement(
         &node.keys,
         &request,
-        &read.names,
-        read.complete,
+        &ListedNames {
+            names: &read.names,
+            complete: read.complete,
+            scanned: &read.scanned,
+            sifted: name_key.is_some(),
+        },
         node.now_ms(),
     );
     Ok(json_ok(&Listed { statement }))

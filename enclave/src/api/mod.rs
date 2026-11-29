@@ -26,6 +26,7 @@ use axum::routing::{on, MethodFilter, MethodRouter};
 use axum::Router;
 use credential_enclave_protocol::binding::{Binding, Role};
 use credential_enclave_protocol::encoding::{b64u_decode, wipe_json};
+use credential_enclave_protocol::log::{is_event_kind, name_tail, Family};
 use credential_enclave_protocol::record::{Kind, Record};
 use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::verification::{verify_node, Condition, Verifier};
@@ -1179,6 +1180,15 @@ impl<'a> Use<'a> {
     /// Steps 6 to 9: takes the record volume of `events`, writes their record and reads the
     /// setting of the key at the same time, and judges the delegation by the setting. Returns
     /// the name of the record: the call may use the delegation it looked at.
+    ///
+    /// The record is stored before the setting is known, so a call whose delegation the
+    /// setting ends leaves a record of a use that does not take place. The user who turned
+    /// the delegation off would read that record as a use after the turning off. So such a
+    /// call writes one more record: an event `no_<kind>` for every event of the first one,
+    /// each naming that record with `of`. A device shows neither and counts neither. The node
+    /// writes it only here, where the call ends without the credential, so no record of a use
+    /// that took place has one. When the store does not confirm it, the first record stands
+    /// alone: a record states a use too many, never one too few.
     pub async fn record(&self, view: &View, events: Vec<Value>) -> Result<String, ApiError> {
         let node = self.node;
         let lengths: Vec<usize> = events
@@ -1211,10 +1221,47 @@ impl<'a> Use<'a> {
             if erased {
                 node.forget(&view.key_id);
             }
+            let unused = unused_events(&view.key_id, &name, &events, node.now_ms());
+            if !unused.is_empty() {
+                store::write_events(
+                    node,
+                    self.boot,
+                    &view.key_id,
+                    &view.name_key,
+                    &view.log_pk,
+                    &unused,
+                )
+                .await;
+            }
             return Err(ProtocolError::DelegationAbsent.into());
         }
         Ok(name)
     }
+}
+
+/// The events that state that the events of the record `name` did not take place: for every
+/// event one of the kind `no_<kind>`, with the tail of the name of that record as `of` and
+/// the `record_id` of the event when it has one. An event whose kind does not leave room for
+/// the three characters has none.
+fn unused_events(key_id: &str, name: &str, events: &[Value], time_ms: u64) -> Vec<Value> {
+    let Some(tail) = name_tail(key_id, Family::Events, name) else {
+        return Vec::new();
+    };
+    events
+        .iter()
+        .filter_map(|stored| {
+            let kind = format!("no_{}", stored.get("t").and_then(Value::as_str)?);
+            is_event_kind(&kind).then(|| {
+                event(
+                    &kind,
+                    time_ms,
+                    stored.get("record_id").and_then(Value::as_str),
+                    "",
+                    serde_json::json!({"of": tail}),
+                )
+            })
+        })
+        .collect()
 }
 
 /// An event: `t`, `time_ms`, then `record_id` when the call opens or creates a record, then

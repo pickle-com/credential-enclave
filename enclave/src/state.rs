@@ -772,18 +772,37 @@ pub struct Authorizations(NodeLock<HashMap<String, Arc<Authorization>>>);
 
 impl Authorizations {
     /// Keeps an authorization that began at `now_ms` under `node_state`, the first part of
-    /// its `state`. `false` when its key has [`KEY_AUTHORIZATIONS`] in progress.
-    pub fn begin(&self, node_state: String, authorization: Authorization, now_ms: u64) -> bool {
+    /// its `state`. A key has at most [`KEY_AUTHORIZATIONS`] in progress: when it has that
+    /// many, the one that began first is forgotten. An authorization the user gave up (a
+    /// closed authorization window, a refusal on the provider's page) stays in progress until
+    /// its time passes, and nothing tells the node that it was given up, so the one the user
+    /// began just now is the one to keep.
+    pub fn begin(&self, node_state: String, authorization: Authorization, now_ms: u64) {
         let mut authorizations = lock(&self.0);
-        let of_key = authorizations
-            .values()
-            .filter(|other| other.key_id == authorization.key_id && other.until_ms > now_ms)
-            .count();
-        if of_key >= KEY_AUTHORIZATIONS {
-            return false;
+        authorizations
+            .retain(|_, other| other.key_id != authorization.key_id || other.until_ms > now_ms);
+        loop {
+            let of_key = authorizations
+                .values()
+                .filter(|other| other.key_id == authorization.key_id)
+                .count();
+            if of_key < KEY_AUTHORIZATIONS {
+                break;
+            }
+            let first = authorizations
+                .iter()
+                .filter(|(_, other)| other.key_id == authorization.key_id)
+                .min_by(|(left_state, left), (right_state, right)| {
+                    (left.until_ms, left_state.as_str())
+                        .cmp(&(right.until_ms, right_state.as_str()))
+                })
+                .map(|(state, _)| state.clone());
+            match first {
+                Some(first) => authorizations.remove(&first),
+                None => break,
+            };
         }
         authorizations.insert(node_state, Arc::new(authorization));
-        true
     }
 
     /// The authorization of `node_state`, when the node keeps it and its time has not passed.

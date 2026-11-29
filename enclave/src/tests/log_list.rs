@@ -62,6 +62,7 @@ async fn a_node_signs_the_names_it_read_for_the_key_that_signed_the_request() {
         "",
         0,
         100,
+        false,
     );
     let answer = harness
         .post(
@@ -73,4 +74,83 @@ async fn a_node_signs_the_names_it_read_for_the_key_that_signed_the_request() {
         (answer.status, answer.code().as_str()),
         (503, "log_store_unavailable")
     );
+}
+
+#[tokio::test]
+async fn a_node_that_holds_the_delegation_leaves_out_the_names_that_are_no_record() {
+    let harness = Harness::start().await;
+    let device = Device::new("user-1", 1);
+    device.delegate(&harness).await;
+    let key_id = device.key_id();
+    let front = family_prefix(&key_id, Family::Settings);
+    let record: Vec<String> = harness
+        .log
+        .written_of(&key_id)
+        .into_iter()
+        .filter_map(|written| written.name.strip_prefix(&front).map(str::to_string))
+        .collect();
+    assert_eq!(record.len(), 1);
+    // Whoever can write to the bucket puts objects in front of the record of the key and
+    // behind it: 60 names in front, one of them with a line break in it, and one behind.
+    let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
+    let bucket = log.bucket_of(&key_id);
+    for index in 0..59 {
+        let planted = format!("{front}0000000000000.planted-{index:02}");
+        harness.log.plant(&bucket, &planted, b"x");
+    }
+    harness.log.plant(
+        &bucket,
+        &format!("{front}0000000000000.planted\nline"),
+        b"x",
+    );
+    harness
+        .log
+        .plant(&bucket, &format!("{front}9999999999999.behind"), b"x");
+
+    // The node holds the delegation and the request asks for the records only: the list is
+    // the record, and it says so.
+    let list = device.list(&harness, Family::Settings, "").await;
+    assert!(list.sifted);
+    assert_eq!(list.names, record);
+    assert!(list.complete);
+    assert_eq!(list.scanned.as_deref(), Some("9999999999999.behind"));
+
+    // A request reads eight pages. With pages of five entries the node comes to the 40th
+    // object and to no record: the list holds no name, did not end, and states the name the
+    // node came to. The device reads on behind it and comes to the record.
+    harness.log.page_entries(5);
+    let first = device.list(&harness, Family::Settings, "").await;
+    assert!(first.sifted && !first.complete);
+    assert!(first.names.is_empty());
+    let scanned = first.scanned.unwrap();
+    assert!(scanned.starts_with("0000000000000.planted"));
+    let second = device.list(&harness, Family::Settings, &scanned).await;
+    assert_eq!(second.names, record);
+    assert!(second.complete);
+
+    // The versions of one name fill no second page: 100 versions of a name in front of
+    // every other name leave the rest of the pages of the request to the names behind it.
+    harness.log.page_entries(1000);
+    let other = Device::new("user-2", 2);
+    other.delegate(&harness).await;
+    let other_id = other.key_id();
+    let other_front = family_prefix(&other_id, Family::Settings);
+    for _ in 0..100 {
+        let planted = format!("{other_front}0000000000000.many");
+        harness.log.plant(&log.bucket_of(&other_id), &planted, b"x");
+    }
+    harness.log.page_entries(5);
+    let list = other.list(&harness, Family::Settings, "").await;
+    assert_eq!(list.names.len(), 1);
+    assert!(list.complete);
+
+    // A node without the delegation of the key has no log name key: it writes every name it
+    // read, and states the one it came to.
+    harness.log.page_entries(1000);
+    device.off(&harness).await;
+    let list = device.list(&harness, Family::Settings, "").await;
+    assert!(!list.sifted);
+    assert_eq!(list.names.len(), 63);
+    assert_eq!(list.scanned.as_deref(), Some("9999999999999.behind"));
+    assert_eq!(device.settings(&harness).len(), 2);
 }

@@ -3,21 +3,23 @@
 //! is put into by a node of the send role.
 //!
 //! A named secret is one secret value under a name. Its value is bound to where it may be
-//! used: the hosts it may go to (`sites`) and the places it is put into (`slots`). Both are
-//! part of the plaintext of its record, so whoever cannot encrypt under the user key cannot
-//! change them:
+//! used: the hosts and the phone numbers it may go to (`sites`) and the places it is put into
+//! (`slots`). Both are part of the plaintext of its record, so whoever cannot encrypt under
+//! the user key cannot change them:
 //!
 //! ```text
 //! {"value":"...","name":"OPENAI_API_KEY","sites":["api.openai.com"],"slots":["header:authorization"],"source":"device","pad":"..."}
 //! ```
 //!
-//! A value is one of two kinds of use, and its slots say which. A value with the one slot
-//! `field` is typed into an input field of a web page: a node hands it, sealed, to the process
-//! that asked for it. A value with slots of a request is put into an HTTPS request by a node of
-//! the send role, which holds no user key: a node of the call role checks the host and the
-//! slot, writes the record of the use, and seals the value with that one request to a verified
-//! node of the send role. No value has `field` next to a slot of a request, so which of the two
-//! a value is does not depend on the call that asks for it.
+//! A value is one of two kinds of use, and its slots say which. A value with the slot `field`,
+//! the slot `keypad` or both is handed out: a node hands it, sealed, to the process that asked
+//! for it, and that process types it into an input field of a web page (`field`) or presses it
+//! on the keypad of a phone call (`keypad`). A value with slots of a request is put into an
+//! HTTPS request by a node of the send role, which holds no user key: a node of the call role
+//! checks the host and the slot, writes the record of the use, and seals the value with that
+//! one request to a verified node of the send role. No value has `field` or `keypad` next to a
+//! slot of a request, so which of the two a value is does not depend on the call that asks for
+//! it.
 //!
 //! The grammar of this module (names, hosts, slots, the reach of a host) is implemented in
 //! three places that give the same verdict on the same input: here, in the secure program and
@@ -49,8 +51,12 @@ use crate::{is_valid_name, limits, purpose, ProtocolError, VERSION};
 /// one-time value.
 pub const FIELD: &str = "value";
 
-/// The value of `sites` that names every host. Only a one-time value has it.
+/// The value of `sites` that names every place: every host for a value with the slot `field`,
+/// every phone number for a value with the slot `keypad`. Only a one-time value has it.
 const ANY: &str = "any";
+
+/// What a phone number begins with in `sites` and in the origin of a call.
+const PHONE_FRONT: &str = "tel:+";
 
 /// The character the padding of a plaintext is made of.
 const PAD: char = '.';
@@ -126,6 +132,18 @@ pub fn is_at_or_below(host: &str, site: &str) -> bool {
             && host
                 .strip_suffix(site)
                 .is_some_and(|front| front.ends_with('.')))
+}
+
+/// True for a phone number as `sites` and the origin of a call write it: `tel:+` followed by
+/// 7 to 15 digits whose first is not `0` (the international form of a number, without spaces
+/// and signs). A number in a national form is no phone number here: the same digits name
+/// other lines in other countries. No host has this form, so a place is one or the other.
+pub fn is_phone(text: &str) -> bool {
+    text.strip_prefix(PHONE_FRONT).is_some_and(|digits| {
+        (limits::PHONE_DIGITS_MIN..=limits::PHONE_DIGITS_MAX).contains(&digits.len())
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && !digits.starts_with('0')
+    })
 }
 
 /// The request headers a node of the send role does not send for its caller: it writes the
@@ -221,6 +239,7 @@ impl BasicPart {
 /// | Slot | Where the value goes |
 /// | --- | --- |
 /// | `field` | an input field of a web page. The process that received the value types it there |
+/// | `keypad` | the keypad of a phone call. The process that received the value presses it there |
 /// | `header:<name>` | inside the value of the request header `<name>`: 1 to 64 characters of `a` to `z`, `0` to `9` and `-`, and no header a node of the send role drops or refuses |
 /// | `query:<name>` | the whole value of the query parameter `<name>`: 1 to 64 characters of ASCII letters, digits, `-`, `.`, `_` and `~` |
 /// | `form:<name>` | the whole value of the field `<name>` of an `application/x-www-form-urlencoded` body. The name has the form of the name of `query` |
@@ -233,6 +252,7 @@ impl BasicPart {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Slot {
     Field,
+    Keypad,
     Header(String),
     Query(String),
     Form(String),
@@ -246,6 +266,7 @@ impl Slot {
     pub fn parse(text: &str) -> Option<Slot> {
         match text {
             "field" => return Some(Slot::Field),
+            "keypad" => return Some(Slot::Keypad),
             "path" => return Some(Slot::Path),
             _ => {}
         }
@@ -275,12 +296,19 @@ impl Slot {
             _ => None,
         }
     }
+
+    /// True for a slot of a value a node hands out to the process that asked for it: `field`
+    /// and `keypad`. Every other slot is a slot of a request.
+    pub fn is_handed_out(&self) -> bool {
+        matches!(self, Slot::Field | Slot::Keypad)
+    }
 }
 
 impl fmt::Display for Slot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Slot::Field => formatter.write_str("field"),
+            Slot::Keypad => formatter.write_str("keypad"),
             Slot::Path => formatter.write_str("path"),
             Slot::Basic(part) => write!(formatter, "basic:{}", part.name()),
             Slot::Header(name) => write!(formatter, "header:{name}"),
@@ -291,31 +319,34 @@ impl fmt::Display for Slot {
     }
 }
 
-/// `sites`: the hosts a value may go to.
+/// `sites`: the places a value may go to. A place is a host ([`is_host`]) or a phone number
+/// ([`is_phone`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sites {
-    /// The string `"any"`: every host. Only a one-time value has it.
+    /// The string `"any"`: every place. Only a one-time value has it.
     Any,
-    /// 1 to 8 hosts ([`is_host`]), no two of them equal.
-    Hosts(Vec<String>),
+    /// 1 to 8 places, no two of them equal, in the order they were read in.
+    Places(Vec<String>),
 }
 
 impl Sites {
-    /// Reads `sites`: the string `"any"`, or an array of 1 to 8 hosts in which no host stands
+    /// Reads `sites`: the string `"any"`, or an array of 1 to 8 places in which no place stands
     /// twice.
     pub fn from_value(value: &Value) -> Option<Sites> {
         match value {
             Value::String(text) if text == ANY => Some(Sites::Any),
             Value::Array(items) if (1..=limits::VAULT_SECRET_SITES).contains(&items.len()) => {
-                let mut hosts: Vec<String> = Vec::with_capacity(items.len());
+                let mut places: Vec<String> = Vec::with_capacity(items.len());
                 for item in items {
-                    let host = item.as_str().filter(|host| is_host(host))?;
-                    if hosts.iter().any(|listed| listed == host) {
+                    let place = item
+                        .as_str()
+                        .filter(|place| is_host(place) || is_phone(place))?;
+                    if places.iter().any(|listed| listed == place) {
                         return None;
                     }
-                    hosts.push(host.to_string());
+                    places.push(place.to_string());
                 }
-                Some(Sites::Hosts(hosts))
+                Some(Sites::Places(places))
             }
             _ => None,
         }
@@ -325,7 +356,7 @@ impl Sites {
     pub fn to_value(&self) -> Value {
         match self {
             Sites::Any => Value::from(ANY),
-            Sites::Hosts(hosts) => Value::from(hosts.clone()),
+            Sites::Places(places) => Value::from(places.clone()),
         }
     }
 }
@@ -340,10 +371,20 @@ pub struct Reach {
 
 impl Reach {
     /// Reads `sites` and `slots`. `slots` is an array of 1 to 4 slots in which no slot stands
-    /// twice. It is the one slot `field`, or slots of a request: a list that holds `field`
-    /// next to another slot is no list of slots. A value whose `sites` is `"any"` has the one
-    /// slot `field`: a value that may go to every host is typed into a page and is put into
-    /// no request.
+    /// twice. It holds slots of a value that is handed out (`field`, `keypad`), or slots of a
+    /// request: a list that holds one of the first next to one of the second is no list of
+    /// slots.
+    ///
+    /// The places and the slots belong together, so that a value names no place it cannot be
+    /// used at:
+    ///
+    /// - A value with slots of a request names hosts and no phone number, and not `"any"`: a
+    ///   request goes to one host.
+    /// - A value that is handed out and names its places names a host exactly when it has the
+    ///   slot `field`, and a phone number exactly when it has the slot `keypad`.
+    /// - A value whose `sites` is `"any"` is handed out. It may be typed into a page of every
+    ///   host when it has the slot `field`, and pressed on a call to every number when it has
+    ///   the slot `keypad`.
     pub fn from_values(sites: &Value, slots: &Value) -> Option<Reach> {
         let sites = Sites::from_value(sites)?;
         let items = slots
@@ -357,14 +398,25 @@ impl Reach {
             }
             slots.push(slot);
         }
-        let typed = slots.as_slice() == [Slot::Field];
-        if slots.contains(&Slot::Field) && !typed {
+        let handed_out = slots.iter().all(Slot::is_handed_out);
+        if !handed_out && slots.iter().any(Slot::is_handed_out) {
             return None;
         }
-        if sites == Sites::Any && !typed {
-            return None;
-        }
-        Some(Reach { sites, slots })
+        let fitting = match &sites {
+            Sites::Any => handed_out,
+            Sites::Places(places) => {
+                let phones = places.iter().any(|place| is_phone(place));
+                let hosts = places.iter().any(|place| !is_phone(place));
+                match handed_out {
+                    true => {
+                        hosts == slots.contains(&Slot::Field)
+                            && phones == slots.contains(&Slot::Keypad)
+                    }
+                    false => !phones,
+                }
+            }
+        };
+        fitting.then_some(Reach { sites, slots })
     }
 
     /// `sites`.
@@ -382,10 +434,11 @@ impl Reach {
         self.slots.iter().map(ToString::to_string).collect()
     }
 
-    /// True when the value is typed into pages: it has the one slot `field`. The value of
-    /// every other reach is put into requests, and no call hands it out.
-    pub fn is_typed(&self) -> bool {
-        self.slots.as_slice() == [Slot::Field]
+    /// True when the value is handed out to the process that asked for it: its slots are
+    /// `field`, `keypad` or both. The value of every other reach is put into requests, and no
+    /// call hands it out.
+    pub fn is_handed_out(&self) -> bool {
+        self.slots.iter().all(Slot::is_handed_out)
     }
 
     /// True when the value may be typed into an input field of a document of `host`: the
@@ -393,13 +446,27 @@ impl Reach {
     /// lies below. The input field of a site is often in a document of a host below it.
     ///
     /// `host` is the host of the origin a call states ([`Origin::host`]). A text that is no
-    /// host ([`is_host`]) is in no list of hosts. `"any"` is every origin, whatever stands
-    /// in the place of its host.
+    /// host ([`is_host`]) is in no list of places. `"any"` is every origin of a web page,
+    /// whatever stands in the place of its host.
     pub fn admits_field(&self, host: &str) -> bool {
-        self.is_typed()
+        self.slots.contains(&Slot::Field)
             && match &self.sites {
                 Sites::Any => true,
-                Sites::Hosts(hosts) => hosts.iter().any(|site| is_at_or_below(host, site)),
+                Sites::Places(places) => places
+                    .iter()
+                    .any(|site| !is_phone(site) && is_at_or_below(host, site)),
+            }
+    }
+
+    /// True when the value may be pressed on the keypad of a call to `number`: the value has
+    /// the slot `keypad`, and `sites` is `"any"` or holds the number as a whole.
+    ///
+    /// `number` is the phone number of the origin a call states ([`Origin::phone`]).
+    pub fn admits_keypad(&self, number: &str) -> bool {
+        self.slots.contains(&Slot::Keypad)
+            && match &self.sites {
+                Sites::Any => true,
+                Sites::Places(places) => places.iter().any(|site| is_phone(site) && site == number),
             }
     }
 
@@ -410,9 +477,9 @@ impl Reach {
     pub fn admits_request(&self, host: &str, slot: &Slot) -> bool {
         match &self.sites {
             Sites::Any => false,
-            Sites::Hosts(hosts) => {
-                *slot != Slot::Field
-                    && hosts.iter().any(|listed| listed == host)
+            Sites::Places(places) => {
+                !slot.is_handed_out()
+                    && places.iter().any(|listed| listed == host)
                     && self.slots.contains(slot)
             }
         }
@@ -437,8 +504,8 @@ pub fn is_one_time_value(value: &str) -> bool {
 /// | --- | --- |
 /// | `value` | a text: the value. A node uses the whole of it |
 /// | `name` | the name of the named secret ([`is_name`]) |
-/// | `sites` | a list of hosts: 1 to 8, no host twice. A value that may go to every host is no record |
-/// | `slots` | a list of slots: 1 to 4, no slot twice, `["field"]` or slots of a request |
+/// | `sites` | a list of places (hosts and phone numbers): 1 to 8, none twice. A value that may go to every place is no record |
+/// | `slots` | a list of slots: 1 to 4, no slot twice, slots of a value that is handed out (`field`, `keypad`) or slots of a request |
 /// | `source` | `device` for a record the secure program made of a value the user entered, `operator` for a record a node made of a value the operator domain handed it |
 /// | `pad` | only in a record the secure program made: a text of `.` that brings the plaintext to a step of length. A node does not read it |
 ///
@@ -635,8 +702,8 @@ pub fn operator_app_password_plaintext(
 /// | --- | --- |
 /// | `id` | the base64url of the 16 random bytes the secure program made for the value |
 /// | `name` | the name of the named secret |
-/// | `sites` | a list of 1 to 8 hosts, or the string `"any"` for every host |
-/// | `slots` | `["field"]`, or a list of 1 to 4 slots of a request. With `sites` `"any"` it is `["field"]` |
+/// | `sites` | a list of 1 to 8 places (hosts and phone numbers), or the string `"any"` for every place |
+/// | `slots` | slots of a value that is handed out (`field`, `keypad`), or a list of 1 to 4 slots of a request. With `sites` `"any"` they are slots of a value that is handed out |
 /// | `value` | the value: 1 to 1,024 bytes without a control character |
 #[derive(Debug)]
 pub struct OneTime {
@@ -719,9 +786,12 @@ impl HeldOneTime {
     }
 }
 
-/// The origin a call of `vault/release` states for the web page a value is typed into: a text
-/// of at most 512 bytes that begins with `https://` and goes on with one character or more,
-/// none of them a control character, white space or one of `/`, `?`, `#`, `@` and `\`.
+/// The origin a call of `vault/release` states for the place a value is handed out for.
+///
+/// For the web page a value is typed into it is a text of at most 512 bytes that begins with
+/// `https://` and goes on with one character or more, none of them a control character, white
+/// space or one of `/`, `?`, `#`, `@` and `\`. For the phone call a value is pressed on the
+/// keypad of it is the phone number of the call ([`is_phone`]).
 ///
 /// The origin is what the operator domain states, and a node checks this form only: what a
 /// browser gives as the origin of a document goes into a call as it stands. The grammar of a
@@ -733,11 +803,19 @@ impl HeldOneTime {
 pub struct Origin {
     text: String,
     host: String,
+    phone: bool,
 }
 
 impl Origin {
     /// Reads an origin. `None` for every text of another form.
     pub fn parse(text: &str) -> Option<Origin> {
+        if is_phone(text) {
+            return Some(Origin {
+                text: text.to_string(),
+                host: String::new(),
+                phone: true,
+            });
+        }
         let rest = text.strip_prefix("https://")?;
         let formed = !rest.is_empty()
             && text.len() <= limits::ORIGIN_BYTES
@@ -762,6 +840,7 @@ impl Origin {
                 true => host.to_string(),
                 false => String::new(),
             },
+            phone: false,
         })
     }
 
@@ -772,10 +851,18 @@ impl Origin {
 
     /// What a node compares with the `sites` of a value: the text between `https://` and the
     /// port of the origin, as it stands. It is the empty string for an origin in which a `:`
-    /// is followed by anything but a port of 1 to 5 digits. The text is not mended and not
-    /// judged here: one that is no host ([`is_host`]) is in no list of hosts.
+    /// is followed by anything but a port of 1 to 5 digits, and for the origin of a phone
+    /// call. The text is not mended and not judged here: one that is no host ([`is_host`]) is
+    /// in no list of places.
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// The phone number of the origin of a phone call, as `sites` writes a phone number, and
+    /// `None` for the origin of a web page. A node compares it with the `sites` of a value
+    /// ([`Reach::admits_keypad`]).
+    pub fn phone(&self) -> Option<&str> {
+        self.phone.then_some(self.text.as_str())
     }
 }
 
@@ -981,7 +1068,7 @@ pub fn fits_request(value: &str, slot: &Slot) -> bool {
         && searched_text(value).len() >= limits::REQUEST_VALUE_BYTES_MIN;
     sized
         && match slot {
-            Slot::Field => false,
+            Slot::Field | Slot::Keypad => false,
             Slot::Header(_) => !value.chars().any(char::is_control),
             Slot::Basic(part) => part.admits(value),
             Slot::Query(_) | Slot::Form(_) | Slot::Json(_) | Slot::Path => true,
@@ -1217,8 +1304,8 @@ impl BoundRequest {
         let in_path = occurrences(path.as_bytes(), placeholder.as_bytes());
         let in_query = occurrences(query.as_bytes(), placeholder.as_bytes());
         let placed = match &slot {
-            // An input field of a web page is no place of a request.
-            Slot::Field => false,
+            // An input field of a web page and the keypad of a call are no places of a request.
+            Slot::Field | Slot::Keypad => false,
             Slot::Path => {
                 let front = path.split(placeholder).next().unwrap_or_default();
                 in_path == 1 && in_query == 0 && leaves_the_value_alone(front.as_bytes())
@@ -2112,7 +2199,7 @@ mod tests {
     #[test]
     fn a_value_is_typed_into_pages_or_put_into_requests_and_never_both() {
         let typed = reach(json!(["shop.example"]), json!(["field"])).unwrap();
-        assert!(typed.is_typed());
+        assert!(typed.is_handed_out());
         assert!(typed.admits_field("shop.example"));
         assert!(typed.admits_field("pay.shop.example"));
         assert!(!typed.admits_field("notshop.example"));
@@ -2124,7 +2211,7 @@ mod tests {
             json!(["header:authorization", "query:key"]),
         )
         .unwrap();
-        assert!(!sent.is_typed());
+        assert!(!sent.is_handed_out());
         assert!(sent.admits_request("api.openai.com", &Slot::Header("authorization".to_string())));
         // A request goes to one host: the host of a value names no host below it.
         assert!(!sent.admits_request(
@@ -2303,6 +2390,94 @@ mod tests {
             let origin = Origin::parse(origin).unwrap();
             assert!(listed.admits_field(origin.host()), "{}", origin.as_str());
         }
+    }
+
+    #[test]
+    fn a_value_is_pressed_on_the_keypad_of_a_call_to_a_number_it_names() {
+        for number in ["tel:+8215881234", "tel:+6831234", "tel:+123456789012345"] {
+            assert!(is_phone(number), "{number}");
+        }
+        for text in [
+            "tel:15881234",
+            "tel:+0215881234",
+            "tel:+82-1588-1234",
+            "tel:+82 15881234",
+            "tel:+1234567890123456",
+            "tel:+123456",
+            "+8215881234",
+            "TEL:+8215881234",
+            "tel:+82158812a4",
+            "tel:+",
+        ] {
+            assert!(!is_phone(text), "{text}");
+        }
+        assert!(!is_host("tel:+8215881234"));
+
+        let pressed = reach(json!(["tel:+8215881234"]), json!(["keypad"])).unwrap();
+        assert!(pressed.is_handed_out());
+        assert!(pressed.admits_keypad("tel:+8215881234"));
+        assert!(!pressed.admits_keypad("tel:+8215881235"));
+        assert!(!pressed.admits_field("shop.example"));
+        assert!(!pressed.admits_request("shop.example", &Slot::Path));
+
+        // A value of both slots names a place of each kind, and each place admits its own slot.
+        let both = reach(
+            json!(["shop.example", "tel:+8215881234"]),
+            json!(["field", "keypad"]),
+        )
+        .unwrap();
+        assert!(both.admits_field("pay.shop.example"));
+        assert!(both.admits_keypad("tel:+8215881234"));
+        assert!(!both.admits_field("tel:+8215881234"));
+        assert!(!both.admits_keypad("shop.example"));
+
+        // "any" is every place of the slots the value has.
+        let anywhere = reach(json!("any"), json!(["field", "keypad"])).unwrap();
+        assert!(anywhere.admits_field("whatever.example"));
+        assert!(anywhere.admits_keypad("tel:+12025550123"));
+        let typed_anywhere = reach(json!("any"), json!(["field"])).unwrap();
+        assert!(!typed_anywhere.admits_keypad("tel:+12025550123"));
+        let pressed_anywhere = reach(json!("any"), json!(["keypad"])).unwrap();
+        assert!(!pressed_anywhere.admits_field("whatever.example"));
+
+        // A value names no place it cannot be used at.
+        for (sites, slots) in [
+            (json!(["shop.example"]), json!(["keypad"])),
+            (json!(["tel:+8215881234"]), json!(["field"])),
+            (json!(["shop.example"]), json!(["field", "keypad"])),
+            (json!(["tel:+8215881234"]), json!(["field", "keypad"])),
+            (json!(["shop.example", "tel:+8215881234"]), json!(["field"])),
+            (
+                json!(["shop.example", "tel:+8215881234"]),
+                json!(["keypad"]),
+            ),
+            (json!(["tel:+8215881234"]), json!(["path"])),
+            (
+                json!(["api.example.com", "tel:+8215881234"]),
+                json!(["header:x-key"]),
+            ),
+            (json!(["tel:+8215881234"]), json!(["keypad", "path"])),
+            (
+                json!(["tel:+8215881234", "tel:+8215881234"]),
+                json!(["keypad"]),
+            ),
+            (json!(["tel:15881234"]), json!(["keypad"])),
+        ] {
+            assert!(
+                reach(sites.clone(), slots.clone()).is_none(),
+                "{sites} {slots}"
+            );
+        }
+
+        let origin = Origin::parse("tel:+8215881234").unwrap();
+        assert_eq!(
+            (origin.as_str(), origin.host(), origin.phone()),
+            ("tel:+8215881234", "", Some("tel:+8215881234"))
+        );
+        assert_eq!(Origin::parse("https://shop.example").unwrap().phone(), None);
+        assert!(Origin::parse("tel:15881234").is_none());
+        assert!(Origin::parse("tel:+82 1588 1234").is_none());
+        assert!(pressed.admits_keypad(origin.phone().unwrap()));
     }
 
     #[test]

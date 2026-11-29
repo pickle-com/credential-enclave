@@ -172,7 +172,8 @@ test("a value entered for an item is bound to the places its screen showed", asy
   const item = await open(device, "open_secret", { name: "API_KEY", character_name: "Pickle" });
   const screen = device.screen;
   assert.deepEqual(screen.values, {
-    name: "API_KEY", label: "Key", state: "empty", one_time: false, use: "request", sites: ["api.example.com"],
+    name: "API_KEY", label: "Key", state: "empty", one_time: false, use: "request", page: false, call: false,
+    sites: ["api.example.com"], site_items: [{ site: "api.example.com", kind: "host", text: "api.example.com" }],
     any_site: false, places: [{ slot: "header:authorization", kind: "header", name: "authorization" }], source: "",
     openable: false, revealed: null, character_name: "Pickle", character_name_subject: "",
   });
@@ -302,6 +303,31 @@ test("a saved value is shown and its hosts are changed on its screen", async () 
   await open(device, "open_secret", { name: "FULL" });
   await arm(device);
   assert.equal(await failureOf(act(device, "add_site", { host: "h9.example.com" })), "invalid_input");
+});
+
+test("a value for the keypad of a call is deposited with the phone number its screen showed", async () => {
+  const world = new World();
+  const { device, account } = await keyed(world);
+  account.secrets.set("RESIDENT_NUMBER", secret("RESIDENT_NUMBER", { sites: ["tel:+8215881234"], slots: ["keypad"], one_time: true }));
+  const item = await open(device, "open_secret", { name: "RESIDENT_NUMBER" });
+  const screen = device.screen;
+  assert.deepEqual(
+    [screen.values.use, screen.values.page, screen.values.call, screen.values.any_site, screen.values.sites, screen.values.site_items],
+    ["call", false, true, false, ["tel:+8215881234"], [{ site: "tel:+8215881234", kind: "phone", text: "+8215881234" }]]);
+  await arm(device);
+  await act(device, "save", { value: "9001011234567" });
+  assert.deepEqual(await item.ended, { name: "RESIDENT_NUMBER", state: "ready", deleted: false });
+  const deposits = world.received("deposit");
+  assert.equal(deposits.length, 3);
+  const id = deposits[0].command.one_time.id;
+  assert.deepEqual(deposits[0].command.one_time,
+    { id: id, name: "RESIDENT_NUMBER", sites: ["tel:+8215881234"], slots: ["keypad"], value: "9001011234567" });
+  // A value of both slots shows a place of each kind, and places that do not fit the slots open no screen.
+  account.secrets.set("BOTH", secret("BOTH", { sites: ["shop.example", "tel:+8215881234"], slots: ["field", "keypad"], one_time: true }));
+  await open(device, "open_secret", { name: "BOTH" });
+  assert.deepEqual([device.screen.values.use, device.screen.values.page, device.screen.values.call, device.screen.values.site_items], ["page", true, true, [
+    { site: "shop.example", kind: "host", text: "shop.example" }, { site: "tel:+8215881234", kind: "phone", text: "+8215881234" },
+  ]]);
 });
 
 test("a one-time value is deposited with the nodes and kept nowhere on the device", async () => {

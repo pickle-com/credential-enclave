@@ -74,6 +74,7 @@ test("the vault events are rows with the name and the place of the value", async
   const { device, node } = reader(world);
   const now = world.clock.now;
   world.putEvents(node, [{ t: "secret_release", time_ms: now - 900, record_id: "r", kind: "vault_secret", field: "value", origin: "https://pay.shop.example/checkout", name: "SHOP_KEY" }], now - 900);
+  world.putEvents(node, [{ t: "secret_release", time_ms: now - 950, one_time_id: "two", kind: "one_time", field: "value", origin: "tel:+8215881234", name: "RESIDENT_NUMBER" }], now - 950);
   world.putEvents(node, [{ t: "totp_code", time_ms: now - 800, record_id: "r", origin: "https://login.example" }], now - 800);
   world.putEvents(node, [{ t: "secret_request", time_ms: now - 700, record_id: "r", name: "API_KEY", method: "POST", host: "api.example.com", path: "/v1/run", query: "", slot: "header:authorization", body_bytes: 2, body_sha256: "" }], now - 700);
   world.putEvents(node, [{ t: "secret_store", time_ms: now - 600, record_id: "r", kind: "vault_password", provider: "vault" }], now - 600);
@@ -85,7 +86,9 @@ test("the vault events are rows with the name and the place of the value", async
   const log = await device.run("read_log", { limit: 50 });
   const groups = groupsOf(log);
   assert.deepEqual(groups.map((group) => group.kind),
-    ["one_time_discarded", "one_time_kept", "secret_saved", "secret_sent", "code", "filled"]);
+    ["one_time_discarded", "one_time_kept", "secret_saved", "secret_sent", "code", "filled", "pressed"]);
+  // A value that was handed out for the keypad of a call names the number of the call.
+  assert.deepEqual([groups[6].name, groups[6].detail], ["RESIDENT_NUMBER", "+8215881234"]);
   assert.equal(groups[0].time_ms, now - 400);
   // The three nodes of the account each recorded the deposit: one row, at the earliest time.
   assert.equal(groups[1].time_ms, now - 500);
@@ -95,7 +98,7 @@ test("the vault events are rows with the name and the place of the value", async
   assert.equal(groups[2].field, "vault_password");
   assert.equal(groups[5].name, "SHOP_KEY");
   assert.equal(groups[5].detail, "pay.shop.example");
-  assert.deepEqual(log.summary, { uses: 3, truncated: false });
+  assert.deepEqual(log.summary, { uses: 4, truncated: false });
 });
 
 test("the row of a value that was filled in shows the host of the origin as its event wrote it", async () => {
@@ -193,31 +196,88 @@ test("names without the tag of the key are no records: not shown, not counted, n
   assert.equal(JSON.stringify(device.state).indexOf("attention"), -1);
 });
 
-test("pages whose names are no records lead on to the pages behind them", async () => {
-  const world = new World();
-  const { device, node, keys } = reader(world);
-  const now = world.clock.now;
-  // 2,500 names that are no records lie before the one record in the list: later times first.
-  world.putEvents(node, [request(now - 9000000)], now - 9000000);
+/** Puts count names that are no records of the key before its records in the list: their times
+ *  are later than the time of any record a test of this file writes. */
+function putOthers(world, keys, count) {
   const head = logPrefix(keys.keyId);
-  for (let i = 0; i < 2500; i += 1) {
+  const now = world.clock.now;
+  for (let i = 0; i < count; i += 1) {
     const rtime = String(9999999999999 - (now - 1000 - i)).padStart(13, "0");
     world.records.set(head + "/e/" + rtime + ".provider_request-1." + c.b64u(crypto.randomBytes(32)) + "." + c.b64u(crypto.randomBytes(32)), Buffer.alloc(1));
   }
+}
+
+/** The requests for a list of the event records that the reading of the rows made (the count of
+ *  the last seven days asks with a time the list ends at). */
+function rowLists(world) {
+  return world.lists.filter((entry) => entry.family === "e" && entry.until_ms === 0);
+}
+
+test("the reading goes on by itself past the pages whose names are no records", async () => {
+  for (const plain of [false, true]) {
+    const world = new World();
+    world.plainLists = plain;
+    const { device, node, keys } = reader(world);
+    const now = world.clock.now;
+    // 2,500 names that are no records lie before the one record in the list. No node holds the
+    // delegation of the key, so the list carries them and the device tells them from the record.
+    world.putEvents(node, [request(now - 9000000)], now - 9000000);
+    putOthers(world, keys, 2500);
+    const first = await device.run("read_log", { limit: 50 });
+    assert.equal(groupsOf(first).length, 1);
+    assert.equal(first.has_more, false);
+    assert.equal(first.status, "verified");
+    assert.deepEqual(first.summary, { uses: 1, truncated: false });
+    assert.equal(rowLists(world).length, 3);
+    assert.ok(rowLists(world).every((entry) => entry.sifted === false));
+    assert.equal(device.runtime.log_pages.length, 0);
+    assert.equal(JSON.stringify(device.state).indexOf("attention"), -1);
+  }
+});
+
+test("more such names than one reading passes leave the list unended, and the reading goes on from its place", async () => {
+  const world = new World();
+  const { device, node, keys } = reader(world);
+  const now = world.clock.now;
+  world.putEvents(node, [request(now - 9000000)], now - 9000000);
+  putOthers(world, keys, 15000);
+  // The first content reads its first page and twelve more: 13,000 names, none of them a record.
   const first = await device.run("read_log", { limit: 50 });
   assert.equal(groupsOf(first).length, 0);
   assert.equal(first.has_more, true);
   assert.equal(first.status, "verified");
+  assert.equal(rowLists(world).length, 13);
   // The screen of such a build reads on from a place, also behind a page without a row.
   assert.equal(device.runtime.log_pages.length, 1);
   const second = await device.run("read_log_page", { before_ms: device.runtime.log_pages[0].before_ms });
-  assert.deepEqual(second, { has_more: true, days: [] });
-  assert.equal(device.runtime.log_pages.length, 2);
-  assert.ok(device.runtime.log_pages[1].before_ms < device.runtime.log_pages[0].before_ms);
-  const third = await device.run("read_log_page", { before_ms: device.runtime.log_pages[1].before_ms });
-  assert.equal(third.has_more, false);
-  assert.equal(third.days.reduce((sum, day) => sum + day.groups.length, 0), 1);
-  assert.equal(device.runtime.log_pages.length, 2);
+  assert.equal(second.has_more, false);
+  assert.equal(second.days.reduce((sum, day) => sum + day.groups.length, 0), 1);
+  assert.equal(rowLists(world).length, 16);
+  assert.equal(JSON.stringify(device.state).indexOf("attention"), -1);
+});
+
+test("a node that holds the delegation leaves the names that are no records out of the list", async () => {
+  const world = new World();
+  const { device, node, keys } = reader(world);
+  const now = world.clock.now;
+  world.putSetting(node, { gen: 5, state: "on", days: 14 }, now - 5000);
+  for (const one of world.nodes) {
+    one.delegations.set(keys.keyId, {
+      userId: "user-1", signPk: c.b64u(keys.signPk), logPk: c.b64u(keys.logPk), userKey: c.b64u(keys.userKey), days: 14,
+      deadline: now + 14 * DAY_MS, oneTimes: new Map(),
+    });
+  }
+  world.putEvents(node, [request(now - 9000000)], now - 9000000);
+  // 20,000 names that are no records: the node passes 8,000 of them with one request and states
+  // the name it came to, so the three requests of the first content reach the record.
+  putOthers(world, keys, 20000);
+  const first = await device.run("read_log", { limit: 50 });
+  assert.equal(groupsOf(first).filter((group) => group.kind === "request").length, 1);
+  assert.equal(first.has_more, false);
+  assert.equal(first.status, "verified");
+  assert.deepEqual(first.summary, { uses: 1, truncated: false });
+  assert.equal(rowLists(world).length, 3);
+  assert.ok(rowLists(world).every((entry) => entry.sifted === true));
   assert.equal(JSON.stringify(device.state).indexOf("attention"), -1);
 });
 

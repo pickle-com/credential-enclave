@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use credential_enclave_protocol::binding::LogStore;
 use credential_enclave_protocol::command::{renew_payload, set_payload};
-use credential_enclave_protocol::log::{open_body, Setting};
+use credential_enclave_protocol::log::{open_body, setting_name, Setting};
 use serde_json::{json, Value};
 
 use crate::testing::{Device, Harness, Mode, LOG_ACCOUNT, LOG_BUCKETS, LOG_NAME, LOG_REGION};
@@ -276,6 +276,51 @@ async fn a_command_is_taken_once_from_the_account_it_names() {
         (answer.status, answer.code().as_str()),
         (400, "open_failed")
     );
+}
+
+#[tokio::test]
+async fn a_key_with_a_thousand_setting_records_gets_no_further_one_that_turns_it_on() {
+    let harness = Harness::start().await;
+    let device = Device::new("user-1", 1);
+    let first = device.delegate(&harness).await;
+    // 998 earlier setting records of the key, of a lower generation: with the one above the
+    // key has 999.
+    let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
+    let key_id = device.key_id();
+    for time_ms in 1..=998u64 {
+        let name = setting_name(
+            &key_id,
+            &device.keys.name_key(),
+            time_ms,
+            &Setting::on(1, 30),
+            b"content",
+        )
+        .unwrap();
+        harness
+            .log
+            .plant(&log.bucket_of(&key_id), &name, b"content");
+    }
+    // The change of a key with 999 records is recorded.
+    let reply = device.set(&harness, Some(first), 10).await;
+    assert!(reply.ok, "{}", reply.code);
+    let second = reply.setting.unwrap();
+    assert_eq!(harness.log.written_of(&key_id).len(), 2);
+    // The key has 1,000 records: a further change that turns the delegation on is not
+    // recorded, and the reply carries the setting the node read.
+    let reply = device.set(&harness, Some(second), 20).await;
+    assert_eq!((reply.ok, reply.code.as_str()), (false, "account_limit"));
+    assert_eq!(reply.setting, Some(second));
+    assert_eq!(harness.log.written_of(&key_id).len(), 2);
+    // The delegation the node holds stays, and the node still reads the setting of the key:
+    // a renew command is taken.
+    assert!(present(&harness, &device).await.0);
+    let reply = device.renew(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    // The off command is not bound: it erases the user key and records `off`.
+    let reply = device.off(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert!(!present(&harness, &device).await.0);
+    assert_eq!(harness.log.written_of(&key_id).len(), 3);
 }
 
 #[tokio::test]

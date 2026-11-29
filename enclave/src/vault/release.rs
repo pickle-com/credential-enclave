@@ -1,34 +1,37 @@
-//! `POST /v4/vault/release`: one value that is typed into a web page, or one TOTP code, sealed
-//! to a key its caller names.
+//! `POST /v4/vault/release`: one value that is typed into a web page or pressed on the keypad
+//! of a phone call, or one TOTP code, sealed to a key its caller names.
 //!
-//! A value that is typed into a web page reaches a process of the operator domain: the node
-//! cannot prove that the operator domain does not read it. What the node does is this. It
-//! hands the value out only after the record of the use is stored, with the origin of the page
-//! the caller states written into that record, and only for an origin the value is bound to
-//! when it is a named secret. It seals the value to the key the caller named, so the value is
-//! no plaintext on its way through the host program and the gateway. A TOTP seed never leaves:
-//! what leaves is the code the node computes from it.
+//! A value that is typed into a web page or pressed on a keypad reaches a process of the
+//! operator domain: the node cannot prove that the operator domain does not read it. What the
+//! node does is this. It hands the value out only after the record of the use is stored, with
+//! the origin the caller states (the origin of the page, or the phone number of the call)
+//! written into that record, and only for an origin the value is bound to when it is a named
+//! secret. It seals the value to the key the caller named, so the value is no plaintext on its
+//! way through the host program and the gateway. A TOTP seed never leaves: what leaves is the
+//! code the node computes from it.
 //!
 //! | Source of the value | `field` | What is handed out | Event |
 //! | --- | --- | --- | --- |
 //! | a record of kind `vault_password` | `password` | `value` of the plaintext | `secret_release` |
 //! | a record of kind `vault_totp` | `totp` | the 6-digit code of the seed at the node time | `totp_code` |
 //! | a record of kind `vault_card` | `card_number`, `card_cvc` | `number`, or `cvc` | `secret_release` |
-//! | a record of kind `vault_secret` | `value` | `value`, of a value with the slot `field` only | `secret_release` |
-//! | a one-time value | `value` | the value, when its slot is `field` | `secret_release` |
+//! | a record of kind `vault_secret` | `value` | `value`, of a value that is handed out (slots `field`, `keypad`) | `secret_release` |
+//! | a one-time value | `value` | the value, when it is handed out | `secret_release` |
 //!
 //! Where a named secret may be used stands in its plaintext, so that check is made after the
 //! record of the call is stored: a call that states an origin the value is not bound to gets
 //! no value, and the record with that origin stays for the user to see.
 //!
 //! The origin is what the operator domain states. The node checks its form
-//! (`credential_enclave_protocol::vault::Origin`: a text behind `https://` without a path)
-//! and writes it into the record as it is. A password, a card and a TOTP code are bound to no
-//! origin in their record: the node compares the origin of their call with nothing, and a
-//! name a browser takes for a host is no reason to refuse it. A named secret and a one-time
-//! value are handed out for an origin whose host is among their sites. A text in the place of
-//! the host that is no host by the grammar of the sites is in no list of hosts, and a
-//! one-time value of every host goes to every origin.
+//! (`credential_enclave_protocol::vault::Origin`: a text behind `https://` without a path, or
+//! a phone number) and writes it into the record as it is. A password, a card and a TOTP code
+//! are bound to no origin in their record: the node compares the origin of their call with
+//! nothing, and a name a browser takes for a host is no reason to refuse it. A named secret
+//! and a one-time value are handed out for the origin of a web page when they have the slot
+//! `field` and the host of the origin is among their sites, and for the origin of a phone call
+//! when they have the slot `keypad` and the number is among their sites. A text in the place
+//! of the host that is no host by the grammar of the sites is in no list of places, and a
+//! one-time value of every place goes to every origin of the slots it has.
 
 use std::sync::Arc;
 
@@ -38,7 +41,8 @@ use credential_enclave_protocol::encoding::b64u_decode_array;
 use credential_enclave_protocol::keys::is_key_id;
 use credential_enclave_protocol::record::{Kind, VAULT_PROVIDER};
 use credential_enclave_protocol::vault::{
-    read_member, released_member, seal_released, totp_code, NamedSecret, Origin, SealTo, FIELD,
+    read_member, released_member, seal_released, totp_code, NamedSecret, Origin, Reach, SealTo,
+    FIELD,
 };
 use credential_enclave_protocol::ProtocolError;
 use serde_json::{json, Value};
@@ -59,6 +63,15 @@ const KINDS: [Kind; 4] = [
 pub async fn release(State(node): State<Arc<Node>>, request: Request) -> Response {
     let outcome = released(&node, request).await;
     respond_use(&node, outcome)
+}
+
+/// True when a value of `reach` is handed out for `origin`: a web page of a host the value
+/// may be typed into, or a phone call to a number the value may be pressed on the keypad of.
+fn admits(reach: &Reach, origin: &Origin) -> bool {
+    match origin.phone() {
+        Some(number) => reach.admits_keypad(number),
+        None => reach.admits_field(origin.host()),
+    }
 }
 
 /// The `key_id` and the `id` of the one-time value a call names with `one_time`.
@@ -132,7 +145,7 @@ async fn released(node: &Node, request: Request) -> Result<Response, ApiError> {
         let value = match kind {
             Kind::VaultSecret => {
                 let secret = NamedSecret::read(&plaintext)?;
-                if !secret.reach.admits_field(origin.host()) {
+                if !admits(&secret.reach, &origin) {
                     return Err(ApiError::with_message(
                         ProtocolError::NotAllowed,
                         "the value is not bound to this origin",
@@ -183,7 +196,7 @@ async fn released(node: &Node, request: Request) -> Result<Response, ApiError> {
     // A discard in between erased the value: there is nothing to hand out.
     let value = one_time::value_of(node, &view, &id).ok_or(ProtocolError::OneTimeAbsent)?;
     // 10. The reach of a one-time value came with the value, in a command the device signed.
-    if !value.reach.admits_field(origin.host()) {
+    if !admits(&value.reach, &origin) {
         return Err(ApiError::with_message(
             ProtocolError::NotAllowed,
             "the value is not bound to this origin",

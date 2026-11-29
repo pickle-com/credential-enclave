@@ -114,7 +114,7 @@ test("nothing the device keeps names a node, and nothing published tells of a pr
       assert.equal(kept.indexOf(node.route), -1, name);
     }
     for (const key of device.store.keys()) assert.match(key, /^(account|delegation\.[0-9a-f]{16}|log\.[0-9a-f]{16})$/, name);
-    assert.deepEqual(Object.keys(device.state).sort(), ["delegation", "key_pending", "key_state"], name);
+    assert.deepEqual(Object.keys(device.state).sort(), ["delegation", "key_pending", "key_state", "named_secrets"], name);
     assert.ok(device.state.delegation.state === "on" || device.state.delegation.state === "off", name);
     assert.deepEqual(Array.from(device.keyStore.keys()), ["k." + keys.keyId], name);
     assert.deepEqual(device.keyStoreWrites, [], name);

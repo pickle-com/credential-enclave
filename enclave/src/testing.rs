@@ -1291,7 +1291,7 @@ impl Device {
     pub async fn list(&self, harness: &Harness, family: Family, after: &str) -> ListBody {
         let mut nonce = [0u8; 16];
         kernel_random(&mut nonce).unwrap();
-        let request = list_request(&self.keys, &nonce, family, after, 0, 5000);
+        let request = list_request(&self.keys, &nonce, family, after, 0, 5000, true);
         let answer = harness
             .post(
                 "/v4/log/list",

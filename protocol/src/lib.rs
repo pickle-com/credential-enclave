@@ -183,8 +183,11 @@ pub mod limits {
     pub const BODY_BYTES: usize = 67_108_864;
     /// Longest name of a named secret, in characters.
     pub const VAULT_SECRET_NAME_CHARS: usize = 64;
-    /// Most hosts of a named secret.
+    /// Most places (hosts and phone numbers) of a named secret.
     pub const VAULT_SECRET_SITES: usize = 8;
+    /// Fewest and most digits of a phone number in its international form.
+    pub const PHONE_DIGITS_MIN: usize = 7;
+    pub const PHONE_DIGITS_MAX: usize = 15;
     /// Most slots of a named secret.
     pub const VAULT_SECRET_SLOTS: usize = 4;
     /// Longest name inside a slot (the part after `header:`, `query:`, `form:` or `json:`),

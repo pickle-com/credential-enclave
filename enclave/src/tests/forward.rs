@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use credential_enclave_protocol::binding::{LogStore, Role};
-use credential_enclave_protocol::log::{setting_name, Setting};
+use credential_enclave_protocol::log::{family_prefix, setting_name, Family, Setting};
 use credential_enclave_protocol::record::Kind;
 use serde_json::{json, Value};
 
@@ -242,6 +242,26 @@ async fn a_delegation_whose_setting_is_not_on_is_erased_and_its_credential_stays
     let after = harness.post("/v4/delegations/query", query).await.json();
     assert_eq!(after["delegations"][0]["present"], false);
     assert_eq!(harness.health().await["delegations"], 0);
+    // The record of that call was stored before the node read the setting. The call used
+    // nothing, and says so in one more record: an event `no_provider_request` that names
+    // the first record. A device shows neither and counts neither.
+    let front = family_prefix(&device.key_id(), Family::Events);
+    let events = device.events(&harness);
+    let names: Vec<String> = harness
+        .log
+        .written_of(&device.key_id())
+        .into_iter()
+        .filter_map(|written| written.name.strip_prefix(&front).map(str::to_string))
+        .collect();
+    let (stated, unused) = events.last().unwrap();
+    assert_eq!(stated.kinds, vec![("no_provider_request".to_string(), 1)]);
+    assert_eq!(unused.len(), 1);
+    assert_eq!(unused[0]["t"], "no_provider_request");
+    assert_eq!(unused[0]["of"], names[names.len() - 2].as_str());
+    assert_eq!(unused[0]["record_id"], record["id"]);
+    let (first, request_event) = &events[events.len() - 2];
+    assert_eq!(first.kinds, vec![("provider_request".to_string(), 1)]);
+    assert_eq!(request_event[0]["t"], "provider_request");
     // The node holds no delegation of the key now: the next call ends before a record.
     let stored = harness.log.written().len();
     let answer = harness.frame("/v4/forward", request, b"").await;
