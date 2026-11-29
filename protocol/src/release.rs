@@ -135,6 +135,34 @@ impl ReleaseStatement {
         }
     }
 
+    /// The statement as a JSON object with the keys of its kind, in the order of the table of
+    /// the kinds. It holds what a verification read: a key the verification does not read
+    /// (`inputs` of a node release) is not part of it.
+    pub fn to_value(&self) -> Value {
+        let mut statement = serde_json::Map::new();
+        let mut state = |key: &str, value: Value| {
+            statement.insert(key.to_string(), value);
+        };
+        state("kind", Value::from(self.kind().as_str()));
+        state("release", Value::from(self.release.as_str()));
+        state("git_commit", Value::from(self.git_commit.as_str()));
+        match &self.subject {
+            Subject::Node { pcrs } => {
+                for (key, pcr) in ["pcr0", "pcr1", "pcr2"].into_iter().zip(pcrs) {
+                    state(key, Value::from(hex(pcr)));
+                }
+            }
+            Subject::Program { version, sha256 } => {
+                state("version", Value::from(*version));
+                state("sha256", Value::from(hex(sha256)));
+            }
+            Subject::Definitions { sha256 } => {
+                state("sha256", Value::from(hex(sha256)));
+            }
+        }
+        Value::Object(statement)
+    }
+
     /// The subject as an operator signature signs it: `pcr0.pcr1.pcr2` for a node release,
     /// the version in decimal, `.` and the SHA-256 for a program release, and the SHA-256 for
     /// a definition release, each hash in lower-case hexadecimal.
