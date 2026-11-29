@@ -1,0 +1,536 @@
+//! `forward` and `forward/batch`: a request with the credential of a record leaves after its
+//! record is stored and the setting of its key is read, goes to an address of the definition
+//! only, and its response is searched for the credential before it is handed on.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use credential_enclave_protocol::binding::{LogStore, Role};
+use credential_enclave_protocol::log::{setting_name, Setting};
+use credential_enclave_protocol::record::Kind;
+use serde_json::{json, Value};
+
+use crate::testing::{
+    Device, Harness, Mode, Reply, Seen, Setup, LOG_ACCOUNT, LOG_BUCKETS, LOG_HOST, LOG_NAME,
+    LOG_REGION,
+};
+
+const TOKEN: &str = "ya29.a0Af-test-token-0123456789";
+const PROFILE: &str = "https://gmail.googleapis.com/gmail/v1/users/me/profile";
+
+/// A node with the definitions of the tests, a device whose key is delegated to it, and a
+/// record of that key with a token of `google_workspace`.
+async fn google(
+    handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
+) -> (Harness, Device, String, Value) {
+    let setup = Setup {
+        hosts: vec!["gmail.googleapis.com", "oauth2.googleapis.com"],
+        ..Setup::default()
+    };
+    let harness = Harness::start_with(setup, handler).await;
+    let device = Device::new("user-1", 1);
+    device.delegate(&harness).await;
+    let definitions = harness.define().await;
+    let record = device.record(
+        1,
+        Kind::Oauth,
+        "google_workspace",
+        &json!({"token": {"access_token": TOKEN, "refresh_token": "1//refresh-0123456789"},
+                "obtained_ms": 1}),
+    );
+    (harness, device, definitions, record)
+}
+
+fn meta(device: &Device, definitions: &str, record: &Value, method: &str, url: &str) -> Value {
+    json!({
+        "user_id": device.user_id, "record": record, "definitions_sha256": definitions,
+        "method": method, "url": url, "context": "reading the profile",
+    })
+}
+
+fn profile(_: &Seen) -> Reply {
+    Reply::json(200, &json!({"emailAddress": "user@example.com"}))
+}
+
+#[tokio::test]
+async fn a_request_carries_the_credential_to_the_address_of_its_record() {
+    let (harness, device, definitions, record) = google(profile).await;
+    let mut request = meta(&device, &definitions, &record, "GET", PROFILE);
+    request["headers"] = json!([
+        ["Accept", "application/json"],
+        ["authorization", "Bearer of-the-caller"],
+        ["Cookie", "a=b"],
+        ["Range", "bytes=0-1"],
+        ["X-Goog-Api-Client", "pickle"],
+    ]);
+    let answer = harness.frame("/v4/forward", request, b"").await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    let (response, payload) = answer.frame();
+    assert_eq!(response["status"], 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&payload).unwrap(),
+        json!({"emailAddress": "user@example.com"})
+    );
+    // No byte of the token is in what the caller received.
+    assert!(!String::from_utf8_lossy(&answer.body).contains(TOKEN));
+
+    // The request the provider received: the credential of the record, the encoding the
+    // node can search, the headers of the caller without those the node drops.
+    let sent = harness.stand_in.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].server_name, "gmail.googleapis.com");
+    assert_eq!(
+        (sent[0].method.as_str(), sent[0].target.as_str()),
+        ("GET", "/gmail/v1/users/me/profile")
+    );
+    assert_eq!(
+        sent[0].header("authorization"),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+    assert_eq!(sent[0].header("accept-encoding"), Some("identity"));
+    assert_eq!(sent[0].header("x-goog-api-client"), Some("pickle"));
+    assert_eq!(sent[0].header("accept"), Some("application/json"));
+    for dropped in ["cookie", "range"] {
+        assert_eq!(sent[0].header(dropped), None, "{dropped}");
+    }
+
+    // The record of the use: stored before the request left, with the setting of the key
+    // read before it too.
+    let seen = harness.stand_in.seen();
+    let at = |wanted: &dyn Fn(&Seen) -> bool| seen.iter().rposition(wanted).unwrap();
+    let written = at(&|seen| seen.server_name == LOG_HOST && seen.method == "PUT");
+    let read = at(&|seen| seen.server_name == LOG_HOST && seen.method == "GET");
+    let requested = at(&|seen| seen.server_name == "gmail.googleapis.com");
+    assert!(written < requested && read < requested);
+    let events = device.events(&harness);
+    assert_eq!(events.len(), 1);
+    let (name, events) = &events[0];
+    assert_eq!(name.kinds, vec![("provider_request".to_string(), 1)]);
+    let event = &events[0];
+    assert_eq!(event["t"], "provider_request");
+    assert_eq!(event["record_id"], record["id"]);
+    assert_eq!(event["context"], "reading the profile");
+    assert_eq!(
+        (
+            &event["provider"],
+            &event["method"],
+            &event["host"],
+            &event["path"],
+            &event["query"]
+        ),
+        (
+            &json!("google_workspace"),
+            &json!("GET"),
+            &json!("gmail.googleapis.com"),
+            &json!("/gmail/v1/users/me/profile"),
+            &json!("")
+        )
+    );
+    assert_eq!(event["definitions_sha256"], definitions);
+    assert_eq!(event["body_bytes"], 0);
+    let stored = harness.log.written_of(&device.key_id());
+    assert_eq!(response["log_item"], stored.last().unwrap().name);
+
+    let health = harness.health().await;
+    let counts = &health["counts"];
+    assert_eq!(
+        (
+            &counts["calls_received"],
+            &counts["calls_started"],
+            &counts["calls_succeeded"]
+        ),
+        (&json!(1), &json!(1), &json!(1))
+    );
+    assert_eq!(health["slots_in_use"], 0);
+}
+
+#[tokio::test]
+async fn no_request_leaves_before_the_log_store_confirmed_its_record() {
+    let (harness, device, definitions, record) = google(profile).await;
+    let harness = Arc::new(harness);
+    let request = meta(&device, &definitions, &record, "GET", PROFILE);
+
+    // The store confirms late: the request waits for it.
+    harness
+        .log
+        .answer_writes(Mode::Late(Duration::from_millis(600)));
+    let calling = harness.clone();
+    let late = request.clone();
+    let call = tokio::spawn(async move { calling.frame("/v4/forward", late, b"").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(harness.stand_in.requests().is_empty());
+    assert_eq!(call.await.unwrap().status, 200);
+    assert_eq!(harness.stand_in.requests().len(), 1);
+
+    // The store does not confirm: nothing leaves, and the call says that no credential was
+    // used.
+    harness.log.answer_writes(Mode::Status(500));
+    let answer = harness.frame("/v4/forward", request.clone(), b"").await;
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (503, "log_store_unavailable")
+    );
+    assert_eq!(answer.json()["used"], false);
+    assert_eq!(harness.stand_in.requests().len(), 1);
+
+    // The record is stored and the setting cannot be read: nothing leaves either.
+    harness.log.answer_writes(Mode::Confirm);
+    harness.log.answer_reads(Mode::Status(500));
+    let answer = harness.frame("/v4/forward", request, b"").await;
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (503, "log_store_unavailable")
+    );
+    assert_eq!(harness.stand_in.requests().len(), 1);
+}
+
+/// Puts a setting record of the key of `device` into the log store, as another node of the
+/// assignment of its account does when it takes a command.
+fn record_setting(harness: &Harness, device: &Device, setting: Setting) {
+    let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
+    let key_id = device.key_id();
+    let name = setting_name(
+        &key_id,
+        &device.keys.name_key(),
+        harness.node.now_ms(),
+        &setting,
+        b"content",
+    )
+    .unwrap();
+    harness
+        .log
+        .plant(&log.bucket_of(&key_id), &name, b"content");
+}
+
+#[tokio::test]
+async fn a_delegation_whose_setting_is_not_on_is_erased_and_its_credential_stays_unused() {
+    let (harness, device, definitions, record) = google(profile).await;
+    let request = meta(&device, &definitions, &record, "GET", PROFILE);
+    // The user shortened the period on a node that is not this one: the deadline of this
+    // node follows the setting it reads.
+    let query = json!({"user_id": device.user_id, "key_ids": [device.key_id()]});
+    let before = harness
+        .post("/v4/delegations/query", query.clone())
+        .await
+        .json();
+    record_setting(&harness, &device, Setting::on(8, 1));
+    assert_eq!(
+        harness
+            .frame("/v4/forward", request.clone(), b"")
+            .await
+            .status,
+        200
+    );
+    let after = harness
+        .post("/v4/delegations/query", query.clone())
+        .await
+        .json();
+    let deadline = |answer: &Value| answer["delegations"][0]["deadline_ms"].as_u64().unwrap();
+    assert_eq!(deadline(&before) - deadline(&after), 29 * 86_400_000);
+
+    // The user turned the delegation off on another node: this node did not take the off
+    // command, reads the setting, uses nothing and erases the user key.
+    record_setting(&harness, &device, Setting::off(9));
+    let answer = harness.frame("/v4/forward", request.clone(), b"").await;
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (409, "delegation_absent")
+    );
+    assert_eq!(answer.json()["used"], false);
+    assert_eq!(harness.stand_in.requests().len(), 1);
+    let after = harness.post("/v4/delegations/query", query).await.json();
+    assert_eq!(after["delegations"][0]["present"], false);
+    assert_eq!(harness.health().await["delegations"], 0);
+    // The node holds no delegation of the key now: the next call ends before a record.
+    let stored = harness.log.written().len();
+    let answer = harness.frame("/v4/forward", request, b"").await;
+    assert_eq!(answer.code(), "delegation_absent");
+    assert_eq!(harness.log.written().len(), stored);
+}
+
+#[tokio::test]
+async fn an_address_or_a_request_the_definition_does_not_allow_is_refused_without_a_record() {
+    let (harness, device, definitions, record) = google(profile).await;
+    let stored = harness.log.written().len();
+    for (method, url) in [
+        // Another host, the token address, a path outside the prefixes of the host.
+        ("GET", "https://example.com/gmail/v1/users/me/profile"),
+        ("POST", "https://oauth2.googleapis.com/token"),
+        ("GET", "https://gmail.googleapis.com/other/v1/users"),
+        // Notations of a path that another reader would resolve to a place outside the
+        // prefix.
+        ("GET", "https://gmail.googleapis.com/gmail/v1/../../other"),
+        (
+            "GET",
+            "https://gmail.googleapis.com/gmail/v1/%2e%2e/%2e%2e/other",
+        ),
+        (
+            "GET",
+            "https://gmail.googleapis.com/gmail/v1/%252e%252e/other",
+        ),
+        ("GET", "https://gmail.googleapis.com/gmail/v1/..;x/other"),
+        ("GET", "https://gmail.googleapis.com/gmail/v1/a%2fb"),
+        ("GET", "https://gmail.googleapis.com/gmail/v1//users"),
+        ("GET", "https://gmail.googleapis.com:8443/gmail/v1/users"),
+        ("GET", "https://user@gmail.googleapis.com/gmail/v1/users"),
+        ("GET", "http://gmail.googleapis.com/gmail/v1/users"),
+        (
+            "GET",
+            "https://gmail.googleapis.com/gmail/v1/users#fragment",
+        ),
+        // A method the node does not send.
+        ("HEAD", PROFILE),
+    ] {
+        let request = meta(&device, &definitions, &record, method, url);
+        let answer = harness.frame("/v4/forward", request, b"").await;
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (403, "not_allowed"),
+            "{method} {url}"
+        );
+    }
+    // A header that asks the provider for another method than the record names, and an
+    // encoding of the response the node could not search.
+    for header in [
+        json!(["X-HTTP-Method-Override", "DELETE"]),
+        json!(["x_http_method", "DELETE"]),
+        json!(["Accept", "text/plain; charset=utf-16"]),
+    ] {
+        let mut request = meta(&device, &definitions, &record, "GET", PROFILE);
+        request["headers"] = json!([header]);
+        let answer = harness.frame("/v4/forward", request, b"").await;
+        assert_eq!(answer.code(), "not_allowed", "{header}");
+    }
+    // A definition release the node does not hold, and a provider that release does not
+    // define.
+    let mut request = meta(&device, &definitions, &record, "GET", PROFILE);
+    request["definitions_sha256"] = json!("0".repeat(64));
+    let answer = harness.frame("/v4/forward", request, b"").await;
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (404, "definitions_unknown")
+    );
+    let other = device.record(2, Kind::Oauth, "unknown_provider", &json!({"token": {}}));
+    let request = meta(&device, &definitions, &other, "GET", PROFILE);
+    let answer = harness.frame("/v4/forward", request, b"").await;
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (404, "provider_unknown")
+    );
+    assert_eq!(harness.log.written().len(), stored);
+    assert!(harness.stand_in.requests().is_empty());
+
+    // A record of another account, and a record that does not open under the key.
+    let stranger = Device::new("user-2", 1);
+    let foreign = stranger.record(1, Kind::Oauth, "google_workspace", &json!({"token": {}}));
+    let request = meta(&device, &definitions, &foreign, "GET", PROFILE);
+    let answer = harness.frame("/v4/forward", request, b"").await;
+    assert_eq!(answer.code(), "user_mismatch");
+    let mut forged = record.clone();
+    forged["provider"] = json!("microsoft");
+    let request = meta(
+        &device,
+        &definitions,
+        &forged,
+        "GET",
+        "https://graph.microsoft.com/v1.0/me",
+    );
+    let answer = harness.frame("/v4/forward", request, b"").await;
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (422, "record_invalid")
+    );
+    assert_eq!(harness.log.written().len(), stored);
+}
+
+#[tokio::test]
+async fn a_response_that_holds_the_credential_does_not_leave_the_node() {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(TOKEN);
+    let reflected = encoded.clone();
+    let (harness, device, definitions, record) = google(move |seen| match seen.target.as_str() {
+        "/gmail/v1/users/me/profile" => Reply::json(200, &json!({"echo": TOKEN})),
+        "/gmail/v1/users/me/labels" => Reply::json(200, &json!({"echo": reflected})),
+        "/gmail/v1/users/me/drafts" => {
+            Reply::with_body(200, &[("x-debug", &format!("token={TOKEN}"))], b"{}")
+        }
+        "/gmail/v1/users/me/history" => {
+            Reply::with_body(200, &[("content-encoding", "gzip")], b"\x1f\x8b")
+        }
+        _ => Reply::json(401, &json!({"error": "unauthenticated"})),
+    })
+    .await;
+    for path in ["profile", "labels", "drafts", "history"] {
+        let url = format!("https://gmail.googleapis.com/gmail/v1/users/me/{path}");
+        let request = meta(&device, &definitions, &record, "GET", &url);
+        let answer = harness.frame("/v4/forward", request, b"").await;
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (502, "response_withheld"),
+            "{path}"
+        );
+        assert_eq!(answer.json()["used"], true);
+        let text = String::from_utf8_lossy(&answer.body).to_string();
+        assert!(!text.contains(TOKEN) && !text.contains(&encoded));
+    }
+    // A stream is cut in front of the credential, and its end record says so.
+    let mut request = meta(&device, &definitions, &record, "GET", PROFILE);
+    request["stream"] = json!(true);
+    let answer = harness.frame("/v4/forward", request, b"").await;
+    assert_eq!(answer.status, 200);
+    let (_, body, end) = answer.stream();
+    assert!(!String::from_utf8_lossy(&body).contains(TOKEN));
+    assert_eq!(
+        (&end["complete"], &end["code"]),
+        (&json!(false), &json!("response_withheld"))
+    );
+    // The response of a provider that refuses the token goes back as it is.
+    let url = "https://gmail.googleapis.com/gmail/v1/users/me/messages";
+    let answer = harness
+        .frame(
+            "/v4/forward",
+            meta(&device, &definitions, &record, "GET", url),
+            b"",
+        )
+        .await;
+    assert_eq!(answer.frame().0["status"], 401);
+}
+
+#[tokio::test]
+async fn a_stream_hands_the_body_on_in_parts_and_ends_with_its_record() {
+    let (harness, device, definitions, record) = google(|_| {
+        Reply::chunked(
+            200,
+            &[("content-type", "text/plain")],
+            &[b"first part, ", b"second part"],
+            Duration::from_millis(50),
+        )
+    })
+    .await;
+    let mut request = meta(&device, &definitions, &record, "POST", PROFILE);
+    request["stream"] = json!(true);
+    let answer = harness.frame("/v4/forward", request, b"a body").await;
+    assert_eq!(answer.status, 200);
+    let (head, body, end) = answer.stream();
+    assert_eq!(head["status"], 200);
+    assert!(head["log_item"]
+        .as_str()
+        .is_some_and(|name| !name.is_empty()));
+    assert_eq!(body, b"first part, second part");
+    assert_eq!(end, json!({"complete": true}));
+    let sent = harness.stand_in.requests();
+    assert_eq!(sent[0].body, b"a body");
+    assert_eq!(sent[0].header("content-length"), Some("6"));
+    let events = device.events(&harness);
+    assert_eq!(events[0].1[0]["body_bytes"], 6);
+    assert_eq!(harness.health().await["slots_in_use"], 0);
+}
+
+#[tokio::test]
+async fn a_provider_that_cannot_be_reached_left_the_credential_unused() {
+    let (harness, device, definitions, record) = google(profile).await;
+    harness.platform.refuse_host("gmail.googleapis.com");
+    let mut request = meta(&device, &definitions, &record, "GET", PROFILE);
+    request["timeout_ms"] = json!(1000);
+    let answer = harness.frame("/v4/forward", request, b"").await;
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (502, "provider_unreachable")
+    );
+    assert_eq!(answer.json()["used"], false);
+    // The record of the call stays: the log holds no fewer uses than took place.
+    assert_eq!(device.events(&harness).len(), 1);
+}
+
+#[tokio::test]
+async fn a_batch_sends_its_requests_under_one_record() {
+    let (harness, device, definitions, record) = google(|seen| match seen.target.as_str() {
+        "/gmail/v1/users/me/profile" => Reply::json(200, &json!({"n": 1})),
+        "/gmail/v1/users/me/labels" => Reply::Hang,
+        "/gmail/v1/users/me/drafts" => Reply::json(200, &json!({"echo": TOKEN})),
+        _ => Reply::with_body(201, &[], &seen.body),
+    })
+    .await;
+    let url = |path: &str| format!("https://gmail.googleapis.com/gmail/v1/users/me/{path}");
+    let request = json!({
+        "user_id": device.user_id, "record": record, "definitions_sha256": definitions,
+        "timeout_ms": 1000,
+        "requests": [
+            {"method": "GET", "url": url("profile")},
+            {"method": "GET", "url": url("labels")},
+            {"method": "POST", "url": url("messages"), "body_bytes": 5},
+            {"method": "GET", "url": url("drafts")},
+        ],
+    });
+    let answer = harness
+        .frame("/v4/forward/batch", request.clone(), b"hello")
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    let (response, payload) = answer.frame();
+    let results = response["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(
+        (&results[0]["status"], &results[0]["body_bytes"]),
+        (&json!(200), &json!(7))
+    );
+    assert_eq!(results[1], json!({"error": "timeout", "used": true}));
+    assert_eq!(
+        (&results[2]["status"], &results[2]["body_bytes"]),
+        (&json!(201), &json!(5))
+    );
+    assert_eq!(
+        results[3],
+        json!({"error": "response_withheld", "used": true})
+    );
+    assert_eq!(payload, b"{\"n\":1}hello");
+    // One record names all four requests.
+    let events = device.events(&harness);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0.kinds, vec![("provider_request".to_string(), 4)]);
+    assert_eq!(events[0].1[2]["body_bytes"], 5);
+
+    // One request the definition does not allow fails the call, with its index, and
+    // nothing is recorded or sent.
+    let sent = harness.stand_in.requests().len();
+    let mut refused = request;
+    refused["requests"][2]["url"] = json!("https://example.com/");
+    let answer = harness.frame("/v4/forward/batch", refused, b"hello").await;
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (403, "not_allowed")
+    );
+    assert_eq!(answer.json()["index"], 2);
+    assert_eq!(device.events(&harness).len(), 1);
+    assert_eq!(harness.stand_in.requests().len(), sent);
+}
+
+#[tokio::test]
+async fn a_node_of_the_reserve_role_uses_no_credential() {
+    let setup = Setup {
+        role: Role::Reserve,
+        ..Setup::default()
+    };
+    let harness = Harness::start_with(setup, profile).await;
+    for path in [
+        "/v4/definitions",
+        "/v4/oauth/begin",
+        "/v4/oauth/complete",
+        "/v4/oauth/merge",
+        "/v4/refresh",
+        "/v4/revoke",
+        "/v4/forward",
+        "/v4/forward/batch",
+        "/v4/mail/verify",
+        "/v4/mail/read",
+        "/v4/mail/submit",
+    ] {
+        let answer = harness.send("POST", path, b"not a request".to_vec()).await;
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (403, "not_allowed"),
+            "{path}"
+        );
+    }
+    // It takes commands and transfers: a user key is on it.
+    Device::new("user-1", 1).delegate(&harness).await;
+}

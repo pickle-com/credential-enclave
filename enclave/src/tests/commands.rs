@@ -297,3 +297,47 @@ async fn the_ninth_delegation_of_an_account_is_not_made() {
     // Another account is not touched by the bound of this one.
     Device::new("user-2", 20).delegate(&harness).await;
 }
+
+#[tokio::test]
+async fn a_node_that_began_to_end_takes_off_commands_and_no_new_user_key() {
+    let harness = Harness::start().await;
+    let device = Device::new("user-1", 1);
+    device.delegate(&harness).await;
+    let closed = harness.post("/v4/close", json!({})).await;
+    assert_eq!(
+        closed.json(),
+        json!({"closing": true, "slots_in_use": 0, "pending_authorizations": 0})
+    );
+    let health = harness.health().await;
+    assert_eq!(
+        (&health["closing"], &health["ready"]),
+        (&json!(true), &json!(false))
+    );
+    // A renew command and a set command are refused in the signed reply, and the delegation
+    // the node holds stays until an off command or its deadline.
+    let reply = device.renew(&harness).await;
+    assert_eq!((reply.ok, reply.code.as_str()), (false, "closing"));
+    assert!(reply.deadline_ms > 0);
+    let other = Device::new("user-2", 2);
+    let reply = other.set(&harness, None, 30).await;
+    assert_eq!((reply.ok, reply.code.as_str()), (false, "closing"));
+    for path in [
+        "/v4/delegations/query",
+        "/v4/transfer/give",
+        "/v4/transfer/take",
+        "/v4/forward",
+        "/v4/oauth/begin",
+    ] {
+        let answer = harness.send("POST", path, b"{}".to_vec()).await;
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (503, "closing"),
+            "{path}"
+        );
+    }
+    // The user turns the delegation off: the node erases the key and records the off.
+    let reply = device.off(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.deadline_ms, 0);
+    assert_eq!(harness.health().await["delegations"], 0);
+}

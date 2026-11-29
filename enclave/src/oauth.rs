@@ -305,6 +305,7 @@ impl OauthPlaintext {
     }
 
     /// A bound of the room of this parsed plaintext.
+    #[cfg(test)]
     pub fn room(&self) -> usize {
         self.room
     }
@@ -512,23 +513,6 @@ pub struct PublicFields {
     id_token_claims: Map<String, Value>,
     obtained_ms: u64,
     has_refresh_token: bool,
-}
-
-impl PublicFields {
-    /// The scope string among the public fields: the `scope` of the token place, else the
-    /// `scope` of the top level. Empty when the definition lists neither or the provider
-    /// returned none.
-    pub fn scope(&self, definition: &Definition) -> &str {
-        let nested = self
-            .token
-            .get(&definition.token_container)
-            .and_then(|place| place.get("scope"))
-            .and_then(Value::as_str)
-            .filter(|scope| !scope.is_empty());
-        nested
-            .or_else(|| self.token.get("scope").and_then(Value::as_str))
-            .unwrap_or_default()
-    }
 }
 
 #[expect(
@@ -1539,16 +1523,6 @@ pub mod tests {
         TokenResponse(Secret::new(response), room)
     }
 
-    /// Public fields without a value, for the tests of other modules that need the type.
-    pub fn empty_public_fields() -> PublicFields {
-        PublicFields {
-            token: Map::new(),
-            id_token_claims: Map::new(),
-            obtained_ms: 0,
-            has_refresh_token: false,
-        }
-    }
-
     fn public(definition: &Definition, token: Value) -> Value {
         serde_json::to_value(issued(token).public_fields(definition, None).unwrap()).unwrap()
     }
@@ -2217,7 +2191,6 @@ pub mod tests {
             "scope": "bot:scope",
         });
         let fields = issued(token).public_fields(&slack, None).unwrap();
-        assert_eq!(fields.scope(&slack), "chat:write");
         let public = serde_json::to_value(&fields).unwrap();
         assert_eq!(
             public["token"],
@@ -2791,8 +2764,6 @@ pub mod tests {
             log_pk: [2; 32],
             user_key: Secret::new([3; 32]),
             name_key: Secret::new([6; 32]),
-            deadline_ms: 0,
-            period_days: 30,
             instance: 1,
         };
         let sealed = |plaintext: &OauthPlaintext| {

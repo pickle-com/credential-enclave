@@ -48,12 +48,20 @@ use crate::store;
 mod attestation;
 mod boot;
 mod challenge;
+mod close;
 pub mod commands;
 mod credentials;
+pub mod definitions;
 mod delegations;
+pub mod forward;
+mod forward_batch;
 mod health;
 mod log_list;
+mod mail;
+pub mod oauth;
+mod refresh;
 pub mod responses;
+mod revoke;
 mod transfer;
 
 pub use responses::json_ok;
@@ -297,7 +305,6 @@ enum Closing {
 }
 
 struct Route {
-    method: Method,
     path: &'static str,
     of: Of,
     closing: Closing,
@@ -314,9 +321,8 @@ where
     H: axum::handler::Handler<T, Arc<Node>>,
     T: 'static,
 {
-    let filter = MethodFilter::try_from(method.clone()).expect("a route method is GET or POST");
+    let filter = MethodFilter::try_from(method).expect("a route method is GET or POST");
     Route {
-        method,
         path,
         of,
         closing,
@@ -397,22 +403,79 @@ fn routes() -> Vec<Route> {
             transfer::take,
         ),
         route(
-            post,
+            post.clone(),
             "/v4/fill/complete",
             Of::Holding,
             Refused,
             transfer::fill_complete,
         ),
+        route(
+            post.clone(),
+            "/v4/definitions",
+            Of::Use,
+            Refused,
+            definitions::definitions,
+        ),
+        route(
+            post.clone(),
+            "/v4/oauth/begin",
+            Of::Use,
+            Refused,
+            oauth::begin,
+        ),
+        route(
+            post.clone(),
+            "/v4/oauth/complete",
+            Of::Use,
+            Answered,
+            oauth::complete,
+        ),
+        route(
+            post.clone(),
+            "/v4/oauth/merge",
+            Of::Use,
+            Refused,
+            oauth::merge,
+        ),
+        route(
+            post.clone(),
+            "/v4/refresh",
+            Of::Use,
+            Refused,
+            refresh::refresh,
+        ),
+        route(post.clone(), "/v4/revoke", Of::Use, Refused, revoke::revoke),
+        route(
+            post.clone(),
+            "/v4/forward",
+            Of::Use,
+            Refused,
+            forward::forward,
+        ),
+        route(
+            post.clone(),
+            "/v4/forward/batch",
+            Of::Use,
+            Refused,
+            forward_batch::forward_batch,
+        ),
+        route(
+            post.clone(),
+            "/v4/mail/verify",
+            Of::Use,
+            Refused,
+            mail::verify,
+        ),
+        route(post.clone(), "/v4/mail/read", Of::Use, Refused, mail::read),
+        route(
+            post.clone(),
+            "/v4/mail/submit",
+            Of::Use,
+            Refused,
+            mail::submit,
+        ),
+        route(post, "/v4/close", Of::EveryRole, Answered, close::close),
     ]
-}
-
-/// The method and the path of every call, in the order of [`routes`].
-#[cfg(test)]
-pub fn route_list() -> Vec<(Method, &'static str)> {
-    routes()
-        .into_iter()
-        .map(|route| (route.method, route.path))
-        .collect()
 }
 
 /// The rule every call passes before its handler reads anything of the request body: the node
@@ -856,10 +919,9 @@ impl JsonBody {
         Ok(self.reservation.attribute(user_id)?)
     }
 
-    /// The share of the body memory this request holds. A call takes the bytes of what else
-    /// it keeps on top of it.
-    pub fn reservation(&mut self) -> &mut Reservation {
-        &mut self.reservation
+    /// The parsed object.
+    pub fn value(&self) -> &Value {
+        &self.value
     }
 
     /// The value of a key, when present and not `null`.
@@ -1062,19 +1124,13 @@ pub struct Use<'a> {
     pub node: &'a Node,
     pub boot: &'a Boot,
     pub user_id: String,
-    pub context: String,
     _slot: Slot,
 }
 
 impl<'a> Use<'a> {
     /// Step 1: counts the call and takes its slot, for the account `user_id` and the provider
     /// the call goes to.
-    pub fn begin(
-        node: &'a Node,
-        user_id: &str,
-        provider: &str,
-        context: &str,
-    ) -> Result<Use<'a>, ApiError> {
+    pub fn begin(node: &'a Node, user_id: &str, provider: &str) -> Result<Use<'a>, ApiError> {
         count(&node.counts.calls_received);
         let boot = node.boot().ok_or(ProtocolError::NotBooted)?;
         let slot = node.limits.take_slot(user_id, provider)?;
@@ -1082,9 +1138,14 @@ impl<'a> Use<'a> {
             node,
             boot,
             user_id: user_id.to_string(),
-            context: context.to_string(),
             _slot: slot,
         })
+    }
+
+    /// The slot of the call, for a call whose response goes on after its handler returned:
+    /// the body of a stream holds the slot until it has ended.
+    pub fn into_slot(self) -> Slot {
+        self._slot
     }
 
     /// Step 4: the delegation of `key_id`. A node without one whose deadline has not passed

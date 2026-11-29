@@ -163,7 +163,6 @@ pub struct Limits {
     /// 0 until the node received its boot values.
     slots: AtomicUsize,
     body_limit: usize,
-    memory_total: u64,
     counts: Mutex<Counts>,
 }
 
@@ -192,7 +191,6 @@ impl Limits {
     /// The bounds of a node in a kernel with `memory`. The memory for bodies is half of
     /// `MemTotal`.
     pub fn new(memory: Option<Memory>) -> Arc<Limits> {
-        let memory_total = memory.map_or(0, |memory| memory.total);
         let body_limit = match memory {
             Some(memory) => usize::try_from(memory.total / 2).unwrap_or(usize::MAX),
             None => BODY_LIMIT_WITHOUT_MEMINFO,
@@ -200,7 +198,6 @@ impl Limits {
         Arc::new(Limits {
             slots: AtomicUsize::new(0),
             body_limit,
-            memory_total,
             counts: Mutex::new(Counts::default()),
         })
     }
@@ -234,11 +231,6 @@ impl Limits {
     /// The bytes of bodies that are held at this moment.
     pub fn body_in_use(&self) -> usize {
         self.counts().body_in_use
-    }
-
-    /// `MemTotal` of the kernel, 0 when the kernel exposes none.
-    pub fn memory_total(&self) -> u64 {
-        self.memory_total
     }
 
     /// Takes one slot for a call of `user_id` that goes to `provider`. The slot is held until

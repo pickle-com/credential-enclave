@@ -15,7 +15,9 @@
 //! ```
 
 use credential_enclave_protocol::encoding::to_json;
+#[cfg(test)]
 use credential_enclave_protocol::ProtocolError;
+#[cfg(test)]
 use hyper::body::Bytes;
 use serde::Serialize;
 
@@ -67,6 +69,7 @@ pub fn encode_head<T: Serialize>(meta: &T) -> Vec<u8> {
 /// prefix says and a meta above [`META_LIMIT_BYTES`] are `invalid_request`. The meta is not
 /// parsed here: a call parses it under the share of the body budget it takes for it
 /// (`crate::api`), which it computes from these bytes.
+#[cfg(test)]
 pub fn split(frame: &Bytes) -> Result<(Bytes, Bytes), ProtocolError> {
     let prefix: [u8; 4] = frame
         .get(..4)

@@ -29,20 +29,22 @@ use credential_enclave_protocol::command::{
     Reply as CommandReply,
 };
 use credential_enclave_protocol::definitions::Definitions;
-use credential_enclave_protocol::encoding::Signed;
+use credential_enclave_protocol::encoding::{b64u, to_json, Signed};
 use credential_enclave_protocol::keys::AccountKeys;
 use credential_enclave_protocol::log::{
     list_request, open_body, open_list_statement, read_event_name, setting_records, EventRecord,
     Family, ListBody, Setting, SettingRecord,
 };
+use credential_enclave_protocol::record::{Kind, Record};
 use credential_enclave_protocol::release::Trust;
+use credential_enclave_protocol::secret::Secret;
 use hyper::body::{Body as _, Bytes};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
@@ -90,6 +92,8 @@ pub struct TestPlatform {
     connections: Mutex<Vec<(String, u16)>>,
     /// Connections the platform still refuses.
     refusals: Mutex<usize>,
+    /// Hosts the platform opens no connection to.
+    refused_hosts: Mutex<Vec<String>>,
     /// A pause before every connection is opened or refused.
     connect_pause: Mutex<Duration>,
 }
@@ -111,6 +115,11 @@ impl TestPlatform {
     /// or the network refuses the connection.
     pub fn refuse_connections(&self, count: usize) {
         *held(&self.refusals) = count;
+    }
+
+    /// Makes every connection to `host` fail from now on.
+    pub fn refuse_host(&self, host: &str) {
+        held(&self.refused_hosts).push(host.to_string());
     }
 
     /// Makes every connection take `pause` to open, or to be refused.
@@ -161,6 +170,14 @@ impl Platform for TestPlatform {
                     "the test platform refused the connection",
                 ));
             }
+        }
+        if held(&self.refused_hosts)
+            .iter()
+            .any(|refused| refused == host)
+        {
+            return Err(ConnectError::Transport(
+                "the test platform refused the host",
+            ));
         }
         let address = held(&self.routes)
             .get(host)
@@ -843,6 +860,52 @@ impl Answer {
     pub fn code(&self) -> String {
         self.json()["code"].as_str().unwrap_or_default().to_string()
     }
+
+    /// The meta and the payload of a response that is a frame.
+    pub fn frame(&self) -> (Value, Vec<u8>) {
+        assert_eq!(
+            self.header("content-type"),
+            Some(crate::frame::CONTENT_TYPE),
+            "{}",
+            String::from_utf8_lossy(&self.body)
+        );
+        let (meta, payload) = crate::frame::decode(&Bytes::from(self.body.clone())).unwrap();
+        (meta, payload.to_vec())
+    }
+
+    /// The meta, the bytes of the parts and the end record of a response that is a stream.
+    /// The end record is `Null` for a stream that was cut without one.
+    pub fn stream(&self) -> (Value, Vec<u8>, Value) {
+        assert_eq!(
+            self.header("content-type"),
+            Some(crate::frame::STREAM_CONTENT_TYPE)
+        );
+        let number = |at: usize| {
+            self.body
+                .get(at..at + 4)
+                .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()) as usize)
+        };
+        let meta_len = number(0).unwrap();
+        let meta: Value = serde_json::from_slice(&self.body[4..4 + meta_len]).unwrap();
+        let mut at = 4 + meta_len;
+        let mut body = Vec::new();
+        loop {
+            match number(at) {
+                None => return (meta, body, Value::Null),
+                Some(0) => {
+                    let end = serde_json::from_slice(&self.body[at + 4..]).unwrap_or(Value::Null);
+                    return (meta, body, end);
+                }
+                Some(length) => {
+                    let Some(part) = self.body.get(at + 4..at + 4 + length) else {
+                        return (meta, body, Value::Null);
+                    };
+                    body.extend_from_slice(part);
+                    at += 4 + length;
+                }
+            }
+        }
+    }
 }
 
 /// What a test asks of the node it runs.
@@ -851,6 +914,8 @@ pub struct Setup {
     pub slots: u64,
     /// The hosts of the providers the stand-in plays.
     pub hosts: Vec<&'static str>,
+    /// The stand-in of the mail service, when the test has one.
+    pub mail: Option<Arc<MailServer>>,
 }
 
 impl Default for Setup {
@@ -859,6 +924,7 @@ impl Default for Setup {
             role: Role::Call,
             slots: 64,
             hosts: Vec::new(),
+            mail: None,
         }
     }
 }
@@ -885,7 +951,7 @@ impl Harness {
         setup: Setup,
         handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
     ) -> Harness {
-        let harness = Harness::unbooted(&setup.hosts, handler).await;
+        let harness = Harness::unbooted_with(&setup.hosts, handler, setup.mail.clone()).await;
         let booted = harness
             .post("/v4/boot", harness.boot_values(setup.role, setup.slots))
             .await;
@@ -904,6 +970,15 @@ impl Harness {
         hosts: &[&'static str],
         handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
     ) -> Harness {
+        Harness::unbooted_with(hosts, handler, None).await
+    }
+
+    /// A node that did not receive its boot values yet, with the stand-in of a mail service.
+    pub async fn unbooted_with(
+        hosts: &[&'static str],
+        handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
+        mail: Option<Arc<MailServer>>,
+    ) -> Harness {
         let log = Arc::new(LogStore::default());
         let mut names = vec![LOG_HOST];
         names.extend_from_slice(hosts);
@@ -915,12 +990,18 @@ impl Harness {
         .await;
         let platform = Arc::new(TestPlatform::default());
         stand_in.route(&platform);
+        let mut roots = stand_in.roots();
+        if let Some(mail) = &mail {
+            roots.add(mail.certificate.clone()).unwrap();
+            platform.route("imap.naver.com", mail.address);
+            platform.route("smtp.naver.com", mail.address);
+        }
         let clock = Arc::new(Clock::start(platform.as_ref()).unwrap());
         let node = Arc::new(
             Node::start(
                 platform.clone(),
                 clock.clone(),
-                Egress::with_test_roots(clock, stand_in.roots()),
+                Egress::with_test_roots(clock, roots),
                 Trust::embedded().unwrap(),
                 "test",
                 None,
@@ -1011,6 +1092,29 @@ impl Harness {
         self.send("POST", path, body.to_string().into_bytes()).await
     }
 
+    /// A call whose body is a frame: the meta and the payload.
+    pub async fn frame(&self, path: &str, meta: Value, payload: &[u8]) -> Answer {
+        let mut body = crate::frame::encode_head(&meta);
+        body.extend_from_slice(payload);
+        self.send("POST", path, body).await
+    }
+
+    /// Gives the node the definitions of the tests and returns the SHA-256 a call names
+    /// them by.
+    pub async fn define(&self) -> String {
+        let answer = self
+            .post(
+                "/v4/definitions",
+                json!({"definitions": b64u(definitions_bytes())}),
+            )
+            .await;
+        assert_eq!(answer.status, 200, "{}", answer.json());
+        answer.json()["definitions_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
     /// A call without a body.
     pub async fn get(&self, path: &str) -> Answer {
         self.send("GET", path, Vec::new()).await
@@ -1066,6 +1170,32 @@ impl Device {
 
     pub fn key_id(&self) -> String {
         self.keys.key_id()
+    }
+
+    /// A credential record of this key with the plaintext `plaintext`, as the secure program
+    /// or a node of this key makes it. `id` names the record.
+    pub fn record(&self, id: u8, kind: Kind, provider: &str, plaintext: &Value) -> Value {
+        let mut nonce = [0u8; 12];
+        kernel_random(&mut nonce).unwrap();
+        Record::seal(
+            &self.keys.user_key(),
+            &[id; 16],
+            &nonce,
+            &self.user_id,
+            &self.key_id(),
+            kind,
+            provider,
+            &Secret::new(to_json(plaintext)),
+        )
+        .unwrap()
+        .to_value()
+    }
+
+    /// The plaintext of a record of this key.
+    pub fn open(&self, record: &Value) -> Value {
+        let record = Record::from_value(record).unwrap();
+        let plaintext = record.open(&self.keys.user_key()).unwrap();
+        serde_json::from_slice(plaintext.expose_secret()).unwrap()
     }
 
     /// Asks the node for a challenge, seals the command `payload` writes to it and reads the
@@ -1210,5 +1340,310 @@ impl Device {
                 Some((record, events))
             })
             .collect()
+    }
+}
+
+/// What the stand-in of the mail service does besides answering as a mail server does.
+#[derive(Clone, Default)]
+pub struct MailScript {
+    /// The tagged completion of `LOGIN`, when it is not `OK`.
+    pub login_reply: Option<&'static str>,
+    /// The reply to `RCPT TO` of an address that begins with `refused@`.
+    pub recipient_reply: Option<&'static str>,
+    /// The server ends the connection once it received the message of `DATA`, without a
+    /// final reply.
+    pub drop_after_data: bool,
+    /// The message of the mailbox holds the password of the last sign-in.
+    pub reflect_password: bool,
+    /// The reply to `LIST` declares a literal far above any input bound and sends nothing
+    /// after it.
+    pub oversized_list: bool,
+    /// The first connections the server ends when their sign-in arrives, without an answer.
+    pub drop_logins: usize,
+}
+
+/// The stand-in of the mail service: a TLS server for `imap.naver.com` and `smtp.naver.com`
+/// that answers the commands of a mail call. Its mailbox `INBOX` has the `UIDVALIDITY` 42 and
+/// holds one message, of the UID 7. It opens no other mailbox.
+pub struct MailServer {
+    pub address: SocketAddr,
+    pub certificate: CertificateDer<'static>,
+    /// The password of every sign-in the server received, IMAP and SMTP, in order.
+    passwords: Arc<Mutex<Vec<String>>>,
+    /// Every message the server received.
+    submissions: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// The connections the server accepted.
+    connections: Arc<AtomicUsize>,
+}
+
+/// The message of the mailbox of the stand-in.
+pub const MAIL_MESSAGE: &[u8] =
+    b"From: friend@example.com\r\nSubject: a test\r\nMessage-ID: <one@pickle.com>\r\n\r\nhello\r\n";
+
+impl MailServer {
+    pub async fn start(script: MailScript) -> Arc<MailServer> {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate =
+            rcgen::CertificateParams::new(vec!["imap.naver.com".into(), "smtp.naver.com".into()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![certificate.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+                )
+                .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Arc::new(MailServer {
+            address: listener.local_addr().unwrap(),
+            certificate: certificate.der().clone(),
+            passwords: Arc::new(Mutex::new(Vec::new())),
+            submissions: Arc::new(Mutex::new(Vec::new())),
+            connections: Arc::new(AtomicUsize::new(0)),
+        });
+        let serving = server.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let number = serving.connections.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let serving = serving.clone();
+                let script = script.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let smtp = tls.get_ref().1.server_name() == Some("smtp.naver.com");
+                    let dropped = number < script.drop_logins;
+                    match smtp {
+                        true => serving.smtp(BufReader::new(tls), &script, dropped).await,
+                        false => serving.imap(BufReader::new(tls), &script, dropped).await,
+                    }
+                });
+            }
+        });
+        server
+    }
+
+    /// The password of every sign-in the server received so far.
+    pub fn passwords(&self) -> Vec<String> {
+        held(&self.passwords).clone()
+    }
+
+    /// Every message the server received so far.
+    pub fn submissions(&self) -> Vec<Vec<u8>> {
+        held(&self.submissions).clone()
+    }
+
+    /// The connections the server accepted so far.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    async fn smtp<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        mut io: BufReader<IO>,
+        script: &MailScript,
+        dropped: bool,
+    ) {
+        if io.get_mut().write_all(b"220 mail ready\r\n").await.is_err() {
+            return;
+        }
+        // 0 outside the sign-in, 1 for the name, 2 for the password.
+        let mut signing = 0;
+        loop {
+            let mut line = String::new();
+            if io.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let reply: Vec<u8> = if signing == 1 {
+                if dropped {
+                    return;
+                }
+                signing = 2;
+                b"334 UGFzc3dvcmQ6\r\n".to_vec()
+            } else if signing == 2 {
+                let decoded =
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, line.trim())
+                        .unwrap();
+                let password = String::from_utf8(decoded).unwrap();
+                signing = 0;
+                let refused = script.login_reply.is_some();
+                held(&self.passwords).push(password);
+                match refused {
+                    true => b"535 authentication failed\r\n".to_vec(),
+                    false => b"235 authenticated\r\n".to_vec(),
+                }
+            } else if line.starts_with("EHLO") {
+                b"250-mail\r\n250-SIZE 67108864\r\n250 AUTH LOGIN\r\n".to_vec()
+            } else if line.starts_with("AUTH LOGIN") {
+                signing = 1;
+                b"334 VXNlcm5hbWU6\r\n".to_vec()
+            } else if line.starts_with("RCPT TO:<refused@") {
+                script
+                    .recipient_reply
+                    .unwrap_or("250 ok\r\n")
+                    .as_bytes()
+                    .to_vec()
+            } else if line.starts_with("DATA") {
+                io.get_mut().write_all(b"354 send data\r\n").await.unwrap();
+                let mut body = Vec::new();
+                loop {
+                    let mut data = String::new();
+                    if io.read_line(&mut data).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if data == ".\r\n" {
+                        break;
+                    }
+                    body.extend_from_slice(data.strip_prefix('.').unwrap_or(&data).as_bytes());
+                }
+                held(&self.submissions).push(body);
+                if script.drop_after_data {
+                    return;
+                }
+                b"250 accepted\r\n".to_vec()
+            } else if line.starts_with("QUIT") {
+                let _ = io.get_mut().write_all(b"221 bye\r\n").await;
+                return;
+            } else {
+                b"250 ok\r\n".to_vec()
+            };
+            if io.get_mut().write_all(&reply).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn imap<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        mut io: BufReader<IO>,
+        script: &MailScript,
+        dropped: bool,
+    ) {
+        if io
+            .get_mut()
+            .write_all(b"* OK mail ready\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut password = String::new();
+        loop {
+            let mut line = String::new();
+            if io.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let Some((tag, command)) = line.trim_end().split_once(' ') else {
+                return;
+            };
+            let mut reply = Vec::new();
+            let mut completion = "OK completed".to_string();
+            if let Some(arguments) = command.strip_prefix("LOGIN ") {
+                if dropped {
+                    return;
+                }
+                // The two arguments are quoted strings without a quote inside in these
+                // tests.
+                password = arguments.rsplit('"').nth(1).unwrap_or_default().to_string();
+                held(&self.passwords).push(password.clone());
+                if let Some(refusal) = script.login_reply {
+                    completion = refusal.to_string();
+                }
+            } else if command.starts_with("LIST ") {
+                if script.oversized_list {
+                    let _ = io
+                        .get_mut()
+                        .write_all(b"* LIST () \"/\" {600000000}\r\n")
+                        .await;
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    return;
+                }
+                reply.extend_from_slice(b"* LIST () \"/\" \"INBOX\"\r\n");
+                reply.extend_from_slice(b"* LIST () \"/\" \"Sent Messages\"\r\n");
+            } else if command.starts_with("EXAMINE ") {
+                match command == "EXAMINE \"INBOX\"" {
+                    true => reply.extend_from_slice(
+                        b"* 1 EXISTS\r\n* OK [UIDVALIDITY 42] valid\r\n* OK [UIDNEXT 8] next\r\n",
+                    ),
+                    false => completion = "NO [NONEXISTENT] no such mailbox".to_string(),
+                }
+            } else if command.starts_with("UID SEARCH") {
+                let mut tail = command.to_string();
+                while tail.ends_with('}') {
+                    let count: usize = tail
+                        .rsplit_once('{')
+                        .unwrap()
+                        .1
+                        .trim_end_matches('}')
+                        .parse()
+                        .unwrap();
+                    io.get_mut().write_all(b"+ send literal\r\n").await.unwrap();
+                    let mut literal = vec![0; count];
+                    io.read_exact(&mut literal).await.unwrap();
+                    tail.clear();
+                    io.read_line(&mut tail).await.unwrap();
+                    tail = tail.trim_end().to_string();
+                }
+                reply.extend_from_slice(b"* SEARCH 7\r\n");
+            } else if let Some(fetch) = command.strip_prefix("UID FETCH ") {
+                let mut body = MAIL_MESSAGE.to_vec();
+                if script.reflect_password {
+                    body.extend_from_slice(password.as_bytes());
+                    body.extend_from_slice(b"\r\n");
+                }
+                let known = fetch.starts_with("7 ");
+                if !known {
+                    // A message the mailbox does not hold: no data, and the command
+                    // completes.
+                } else if fetch.ends_with(" (UID BODY.PEEK[])") {
+                    reply.extend_from_slice(
+                        format!("* 1 FETCH (UID 7 BODY[] {{{}}}\r\n", body.len()).as_bytes(),
+                    );
+                    reply.extend_from_slice(&body);
+                    reply.extend_from_slice(b")\r\n");
+                } else if fetch.ends_with(" (UID RFC822.SIZE BODY.PEEK[HEADER])") {
+                    let header = b"Subject: a test\r\nMessage-ID: <one@pickle.com>\r\n\r\n";
+                    reply.extend_from_slice(
+                        b"* 2 FETCH (FLAGS (\\Seen))\r\n* 3 FETCH (UID 99 FLAGS (\\Seen))\r\n",
+                    );
+                    reply.extend_from_slice(
+                        format!(
+                            "* 1 FETCH (UID 7 RFC822.SIZE {} BODY[HEADER] {{{}}}\r\n",
+                            body.len(),
+                            header.len()
+                        )
+                        .as_bytes(),
+                    );
+                    reply.extend_from_slice(header);
+                    reply.extend_from_slice(b")\r\n");
+                } else if fetch.ends_with(" (UID RFC822.SIZE)") {
+                    reply.extend_from_slice(
+                        format!("* 1 FETCH (UID 7 RFC822.SIZE {})\r\n", body.len()).as_bytes(),
+                    );
+                } else {
+                    completion = "BAD invalid fetch items".to_string();
+                }
+            } else if command == "LOGOUT" {
+                let _ = io
+                    .get_mut()
+                    .write_all(format!("* BYE\r\n{tag} OK bye\r\n").as_bytes())
+                    .await;
+                return;
+            }
+            reply.extend_from_slice(format!("{tag} {completion}\r\n").as_bytes());
+            if io.get_mut().write_all(&reply).await.is_err() {
+                return;
+            }
+        }
     }
 }

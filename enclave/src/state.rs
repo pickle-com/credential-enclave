@@ -34,6 +34,7 @@ use tokio::sync::watch;
 use crate::clock::Clock;
 use crate::egress::Egress;
 use crate::limits::{Limits, Memory, ACCOUNT_DELEGATIONS, KEY_AUTHORIZATIONS};
+use crate::mail_sessions::MailSessions;
 use crate::oauth::{PkceVerifier, ProviderError};
 use crate::platform::{PlatformError, SharedPlatform};
 use crate::store::Store;
@@ -104,8 +105,6 @@ pub struct View {
     pub log_pk: [u8; 32],
     pub user_key: Secret<[u8; 32]>,
     pub name_key: Secret<[u8; 32]>,
-    pub deadline_ms: u64,
-    pub period_days: u64,
     pub instance: u64,
 }
 
@@ -272,8 +271,6 @@ impl Delegations {
             log_pk: delegation.log_pk,
             user_key: delegation.user_key.clone(),
             name_key: delegation.name_key.clone(),
-            deadline_ms: delegation.deadline_ms,
-            period_days: delegation.period_days,
             instance: delegation.instance,
         })
     }
@@ -323,11 +320,6 @@ impl Delegations {
                 Ok(false)
             }
         }
-    }
-
-    /// Erases the delegation of `key_id` at once. Returns whether the node held one.
-    pub fn remove(&self, key_id: &str) -> bool {
-        lock(&self.0).remove(key_id)
     }
 
     /// Judges the delegation a call looked at against the setting the call read for its key,
@@ -380,16 +372,6 @@ impl Delegations {
             .by_key
             .get(key_id)
             .is_some_and(|delegation| delegation.instance == instance)
-    }
-
-    /// The deadline of the delegation of `key_id`, 0 when the node holds none.
-    pub fn deadline_ms(&self, key_id: &str, now_ms: u64) -> u64 {
-        let mut table = lock(&self.0);
-        table.expire(key_id, now_ms);
-        table
-            .by_key
-            .get(key_id)
-            .map_or(0, |delegation| delegation.deadline_ms)
     }
 
     /// Whether the node holds a delegation of `key_id` of the account `user_id`, and its
@@ -757,6 +739,11 @@ pub struct Authorization {
     /// token of the authorization is encrypted under the user key of that key and no other.
     pub sign_pk: [u8; 32],
     pub provider: String,
+    /// The client id of a dynamically registered client: the caller registers a client for
+    /// one authorization and gives its id when the authorization begins, and the call that
+    /// completes the authorization does not carry it again. `None` for a client the operator
+    /// registered once: every call carries the id of such a client.
+    pub dynamic_client_id: Option<String>,
     /// The definition release the authorization began with.
     pub release: Arc<DefinitionRelease>,
     /// The PKCE verifier, for a provider whose authorization uses PKCE. It stays in the
@@ -801,6 +788,12 @@ impl Authorizations {
         lock(&self.0)
             .remove(node_state)
             .filter(|authorization| authorization.until_ms > now_ms)
+    }
+
+    /// Puts back an authorization a call took out, when no byte of the request to the token
+    /// address left the node: the authorization was not used.
+    pub fn restore(&self, node_state: String, authorization: Arc<Authorization>) {
+        lock(&self.0).insert(node_state, authorization);
     }
 
     /// Forgets the authorizations of `key_id`: its delegation is gone.
@@ -1103,6 +1096,8 @@ pub struct Node {
     pub challenges: Challenges,
     pub authorizations: Authorizations,
     pub refreshes: Arc<Refreshes>,
+    /// The signed-in IMAP connections the node keeps between the reads of a record.
+    pub mail_sessions: Arc<MailSessions>,
     pub documents: VerifiedDocuments,
     pub definitions: DefinitionReleases,
     /// The numbers of the envelopes a node of the send role used.
@@ -1147,6 +1142,7 @@ impl Node {
             challenges: Challenges::default(),
             authorizations: Authorizations::default(),
             refreshes: Arc::new(Refreshes::default()),
+            mail_sessions: Arc::new(MailSessions::default()),
             documents: VerifiedDocuments::default(),
             definitions: DefinitionReleases::default(),
             send_nonces: UsedNonces::default(),
@@ -1172,6 +1168,7 @@ impl Node {
     pub fn forget(&self, key_id: &str) {
         self.authorizations.forget_key(key_id);
         self.refreshes.forget_key(key_id);
+        self.mail_sessions.end_key(key_id);
     }
 
     /// Erases what passed its time at the node time: delegations and their one-time values,
@@ -1188,6 +1185,7 @@ impl Node {
         self.challenges.sweep(now_ms);
         self.authorizations.sweep(now_ms);
         self.refreshes.sweep(now_ms);
+        self.mail_sessions.sweep(now_ms);
         self.send_nonces.sweep(now_ms);
         self.limits.sweep(now_ms);
         self.store.end_idle(now_ms);
