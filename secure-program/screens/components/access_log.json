@@ -622,24 +622,17 @@
                         "repeat": {"source": "tail_day.rows", "item_name": "tail_row", "id_field": "id"},
                         "visible": "tail_row_last",
                         "props": {"axis": "v"},
-                        "style": {"max_width": "fill", "height": 24},
-                        "on": {"seen": [{"action": "secure_run", "procedure": "load_older"}]}
+                        "style": {"max_width": "fill"},
+                        "on": {"seen": [{"action": "secure_run", "procedure": "load_older"}]},
+                        "children": [
+                          {"type": "access_log_older_button"}
+                        ]
                       }
                     ]
                   },
                   {
-                    "type": "button",
-                    "visible": "params.read_state == 'read' && params.days.length == 0 && params.has_more && params.older_state == 'idle'",
-                    "props": {"haptic": "light_impact"},
-                    "style": {"max_width": "fill"},
-                    "on": {"tap": [{"action": "secure_run", "procedure": "load_older"}]},
-                    "children": [
-                      {
-                        "type": "text",
-                        "props": {"content": {"$m": "credentialActivity.load_older_activity"}},
-                        "style": {"font_size": 15, "color": "@accentBlue", "text_align": "center", "max_width": "fill", "fixed_size": "vertical", "padding_vertical": 24}
-                      }
-                    ]
+                    "type": "access_log_older_button",
+                    "visible": "params.read_state == 'read' && params.days.length == 0 && params.has_more && params.older_state == 'idle'"
                   },
                   {
                     "type": "stack",
