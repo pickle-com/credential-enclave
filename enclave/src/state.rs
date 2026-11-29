@@ -138,7 +138,8 @@ impl Outgoing {
 pub enum Taken {
     /// The node created the delegation.
     Created,
-    /// The node held the delegation and took the later deadline of the transfer.
+    /// The node held the delegation and took the values of the later command of the device,
+    /// which the transfer brought.
     Changed,
     /// The node kept its own delegation as it was.
     Kept,
@@ -475,8 +476,17 @@ impl Delegations {
         }
     }
 
-    /// Takes one delegation of a transfer. The deadline of the transfer is kept as it is: a
-    /// transfer never moves a deadline back beyond what a command of the device gave.
+    /// Takes one delegation of a transfer. A delegation the node does not hold is created
+    /// with the values it came with: a transfer gives no delegation a deadline that no command
+    /// of the device gave.
+    ///
+    /// Of a delegation the node holds already, the one of the later command of the device
+    /// stays ([`commanded_ms`]), with its deadline and its period as they are. The later
+    /// deadline is not the measure. A node that missed the command that shortened the period
+    /// holds the later deadline of an earlier command: taken in the place of the delegation of
+    /// the later command, it would keep the user key beyond the period the user set, until a
+    /// call reads the setting, and that reading would then move the deadline forward to a time
+    /// before the one the later command gave.
     pub fn take(&self, key_id: &str, incoming: Incoming, now_ms: u64) -> Taken {
         if incoming.deadline_ms <= now_ms {
             return Taken::Refused;
@@ -487,7 +497,7 @@ impl Delegations {
             (
                 held.sign_pk == incoming.sign_pk,
                 held.user_id.clone(),
-                held.deadline_ms,
+                commanded_ms(held.deadline_ms, held.period_days),
             )
         });
         match held {
@@ -498,8 +508,9 @@ impl Delegations {
                 table.create(key_id, incoming);
                 Taken::Created
             }
-            Some((same_key, user_id, deadline_ms)) => {
-                if !same_key || incoming.deadline_ms <= deadline_ms {
+            Some((same_key, user_id, commanded)) => {
+                let brought = commanded_ms(incoming.deadline_ms, incoming.period_days);
+                if !same_key || brought <= commanded {
                     return Taken::Kept;
                 }
                 if user_id != incoming.user_id {
@@ -566,6 +577,15 @@ impl Delegations {
             delegation.one_time.retain(|held| held.is_held(now_ms));
         }
     }
+}
+
+/// The node time of the command of the device a delegation has its deadline and its period
+/// from: the deadline less the period. A renew command and a set command give a delegation
+/// the deadline of their node time plus the period, and neither a transfer nor the setting a
+/// call reads changes the difference of the two: a setting with a shorter period moves the
+/// deadline forward by as many days as it takes from the period.
+fn commanded_ms(deadline_ms: u64, period_days: u64) -> u64 {
+    deadline_ms.saturating_sub(period_days.saturating_mul(DAY_MS))
 }
 
 fn outgoing(delegation: &Delegation, now_ms: u64) -> Outgoing {
