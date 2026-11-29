@@ -67,13 +67,6 @@ const SELECT_STEP: usize = 256;
 #[derive(Default)]
 pub struct NodeLock<T>(Mutex<T>);
 
-impl<T> NodeLock<T> {
-    /// A lock around `state`.
-    pub fn new(state: T) -> NodeLock<T> {
-        NodeLock(Mutex::new(state))
-    }
-}
-
 /// Waits for a lock of the node and returns the state it guards.
 pub fn lock<T>(lock: &NodeLock<T>) -> MutexGuard<'_, T> {
     lock.0.lock().unwrap_or_else(PoisonError::into_inner)
