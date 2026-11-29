@@ -1,19 +1,20 @@
 # Every hour: the transparency logs and the certificate authorities of the trusted root of the
-# public instance of Sigstore must be the ones this repository knows. A node takes the public
-# build proof of another release only under values that are compiled into it: the two
-# certificates of the certificate authority of Sigstore and the key of the transparency log
-# rekor.sigstore.dev (docs/protocol.md 9.3). A test ties those values to the copy of the trusted
-# root in protocol/tests/fixtures/sigstore-trusted-root.json (docs/enclave.md 11.1). A release
-# that is built after the certificate authority changed its certificates, or after that log
-# stopped taking entries or changed its key, has no proof a node in service takes, so a release
-# that holds the new values has to be built and deployed while the proofs of new releases still
-# verify under the values of the nodes in service (docs/protocol.md 10.3). A trusted root that
-# names a log or a certificate authority the copy does not name, no longer names one of the
-# copy, or states another value for one (the end of its validity among them) opens an issue.
-# A run that could not complete the comparison (the TUF repository of Sigstore could not be read)
-# fails without that issue, and opens another issue only when the comparison stayed incomplete
-# for six runs in a row. A run in which the logs and the certificate authorities are the ones of
-# the copy closes the open issues of this monitor.
+# public instance of Sigstore must be the ones this repository knows. A node and a device take
+# the proof of a release only under values that are compiled into them. For the node program
+# they are the files protocol/trust/trust.json names: the certificates of the certificate
+# authority of Sigstore and the key of the transparency log. A release that is built after the
+# certificate authority changed its certificates, or after that log stopped taking entries or
+# changed its key, has no proof a node in service takes, so a release that holds the values in
+# use and the new values has to be built and deployed while the proofs of new releases still
+# verify under the values of the nodes in service.
+#
+# scripts/trusted-root.py makes the comparison. A value of protocol/trust/ that the trusted root
+# does not name or names with an end of its validity, and a trusted root that names a log or a
+# certificate authority the copy scripts/sigstore-trusted-root.json does not name, no longer
+# names one of the copy, or states another value for one, opens an issue. A run that could not
+# complete the comparison (the TUF repository of Sigstore could not be read) fails without that
+# issue, and opens another issue only when the comparison stayed incomplete for six runs in a
+# row. A run in which both comparisons hold closes the open issues of this monitor.
 name: trusted-root-monitor
 on:
   schedule:
@@ -43,7 +44,7 @@ jobs:
         id: compare
         run: |
           status=0
-          python3 secure-program/monitor.py --trusted-root --report report.md || status=$?
+          python3 scripts/trusted-root.py --report report.md || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
       - name: Open the issue of a trusted root with other logs or certificate authorities, or bring its text up to date
         if: steps.compare.outputs.status == '1'
