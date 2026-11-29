@@ -1,0 +1,293 @@
+// The reading of the credential log: the names that are records, the rows, the pages, the uses of
+// the last seven days, and what the device shows when the backend gives no contents.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import test from "node:test";
+
+import * as c from "./crypto.mjs";
+import { DAY_MS, World, buildSource, failureOf, logPrefix, register } from "./harness.mjs";
+import { EarlierDevice, earlierEntry } from "./earlier.mjs";
+
+const SOURCE = buildSource();
+const DEFINITIONS = "ab".repeat(32);
+
+/** A device of an app build without protected screens that holds the key the account uses and
+ *  knows that no setting is recorded. */
+function reader(world, options) {
+  const device = new EarlierDevice(world, Object.assign({ userId: "user-1" }, options || {}));
+  const keys = device.holdEarlierKey();
+  register(world, device.userId, keys);
+  device.store.set("delegation." + keys.keyId, JSON.stringify({ v: 1, setting: null, off_pending: false, period_days: 30 }));
+  device.load(SOURCE);
+  return { device: device, keys: keys, node: { keyId: keys.keyId, nameKey: keys.nameKey, logPk: keys.logPk } };
+}
+
+function request(timeMs, more) {
+  return Object.assign({
+    t: "provider_request", time_ms: timeMs, record_id: "r", provider: "google_workspace", definitions: "definitions-v1",
+    definitions_sha256: DEFINITIONS, method: "GET", host: "gmail.googleapis.com", path: "/gmail/v1/users/me/messages",
+    query: "", body_bytes: 0, body_sha256: "", context: "cli:task",
+  }, more || {});
+}
+
+function groupsOf(log) {
+  return log.days.reduce((all, day) => all.concat(day.groups), []);
+}
+
+test("the rows are made from the contents of the records, and requests that follow one another are one row", async () => {
+  const world = new World();
+  const { device, node } = reader(world);
+  const now = world.clock.now;
+  world.putEvents(node, [request(now - 3000), request(now - 2000, { path: "/gmail/v1/users/me/messages/abc/def" })], now - 2000);
+  world.putEvents(node, [request(now - 1000, { method: "POST", path: "/gmail/v1/users/me/messages/send" })], now - 1000);
+  world.putEvents(node, [{ t: "token_refresh", time_ms: now - 500, provider: "slack", host: "slack.com", path: "/api/oauth.v2.access" }], now - 500);
+  world.putEvents(node, [{ t: "brand_new_kind", time_ms: now - 400 }], now - 400);
+  world.putSetting(node, { gen: 5, state: "on", days: 14 }, now - 100);
+  const log = await device.run("read_log", { limit: 50 });
+  assert.equal(log.status, "verified");
+  assert.equal(log.verified_ms, now);
+  assert.equal(log.has_more, false);
+  const groups = groupsOf(log);
+  assert.deepEqual(groups.map((group) => group.kind), ["grant_renewed", "other", "signed_in", "request", "request"]);
+  const sent = groups[3];
+  assert.equal(sent.action, "send_mail");
+  assert.equal(sent.service, "gmail");
+  assert.equal(sent.service_name, "Gmail");
+  assert.equal(sent.icon_image, "ui_image/product-gmail");
+  assert.equal(sent.context_kind, "task");
+  assert.equal(sent.verified, true);
+  const read = groups[4];
+  assert.equal(read.action, "read");
+  assert.equal(read.count, 2);
+  assert.deepEqual(read.requests.map((one) => one.time_ms), [now - 3000, now - 2000]);
+  assert.equal(read.requests[0].target, "gmail.googleapis.com/gmail/v1/users/me/messages");
+  assert.equal(read.requests[1].target_short, String.fromCharCode(0x2026) + "/abc/def");
+  assert.equal(groups[2].provider_name, "Slack");
+  assert.equal(groups[0].detail, "");
+  // The uses of the last seven days: the requests, and not the refresh of a token.
+  assert.deepEqual(log.summary, { uses: 3, truncated: false });
+  assert.equal(device.state.log.status, "verified");
+});
+
+test("the vault events are rows with the name and the place of the value", async () => {
+  const world = new World();
+  const { device, node } = reader(world);
+  const now = world.clock.now;
+  world.putEvents(node, [{ t: "secret_release", time_ms: now - 900, record_id: "r", kind: "vault_secret", field: "value", origin: "https://pay.shop.example/checkout", name: "SHOP_KEY" }], now - 900);
+  world.putEvents(node, [{ t: "totp_code", time_ms: now - 800, record_id: "r", origin: "https://login.example" }], now - 800);
+  world.putEvents(node, [{ t: "secret_request", time_ms: now - 700, record_id: "r", name: "API_KEY", method: "POST", host: "api.example.com", path: "/v1/run", query: "", slot: "header:authorization", body_bytes: 2, body_sha256: "" }], now - 700);
+  world.putEvents(node, [{ t: "secret_store", time_ms: now - 600, record_id: "r", kind: "vault_password", provider: "vault" }], now - 600);
+  world.putEvents(node, [{ t: "one_time_deposit", time_ms: now - 500, one_time_id: "one", name: "OTP_VALUE", sites: "any", slots: ["field"] }], now - 500);
+  world.putEvents(node, [{ t: "one_time_discard", time_ms: now - 300, one_time_id: "one", name: "OTP_VALUE" }], now - 300);
+  world.putEvents(node, [{ t: "one_time_discard", time_ms: now - 400, one_time_id: "one", name: "OTP_VALUE" }], now - 400);
+  const log = await device.run("read_log", { limit: 50 });
+  const groups = groupsOf(log);
+  assert.deepEqual(groups.map((group) => group.kind),
+    ["one_time_discarded", "one_time_kept", "secret_saved", "secret_sent", "code", "filled"]);
+  assert.equal(groups[0].time_ms, now - 400);
+  assert.equal(groups[3].name, "API_KEY");
+  assert.equal(groups[3].detail, "api.example.com");
+  assert.equal(groups[3].requests[0].target, "api.example.com/v1/run");
+  assert.equal(groups[2].field, "vault_password");
+  assert.equal(groups[5].name, "SHOP_KEY");
+  assert.equal(groups[5].detail, "pay.shop.example");
+  assert.deepEqual(log.summary, { uses: 3, truncated: false });
+});
+
+test("a backend that gives no contents takes no record off the screen and changes no count", async () => {
+  const build = (withhold) => {
+    const world = new World();
+    world.withholdBodies = withhold;
+    const made = reader(world);
+    const now = world.clock.now;
+    for (let i = 0; i < 12; i += 1) world.putEvents(made.node, [request(now - 1000 * (i + 1)), request(now - 1000 * (i + 1))], now - 1000 * (i + 1));
+    world.putEvents(made.node, [{ t: "token_refresh", time_ms: now - 50, provider: "slack" }], now - 50);
+    return made;
+  };
+  const full = await build(false).device.run("read_log", { limit: 50 });
+  const bare = await build(true).device.run("read_log", { limit: 50 });
+  assert.deepEqual(bare.summary, full.summary);
+  assert.equal(full.summary.uses, 24);
+  const count = (log) => groupsOf(log).reduce((sum, group) => sum + group.count, 0);
+  assert.equal(count(bare), count(full));
+  assert.equal(groupsOf(bare).length, 13);
+  assert.ok(groupsOf(bare).every((group) => group.kind === "other" && group.provider === ""));
+});
+
+test("a content with another hash and a content that does not open are rows from the name", async () => {
+  const world = new World();
+  const { device, node, keys } = reader(world);
+  const now = world.clock.now;
+  const tail = world.putEvents(node, [request(now - 1000)], now - 1000);
+  const name = logPrefix(keys.keyId) + "/e/" + tail;
+  world.records.set(name, crypto.randomBytes(80));
+  const other = world.putEvents({ keyId: keys.keyId, nameKey: keys.nameKey, logPk: c.x25519PublicKey(crypto.randomBytes(32)) }, [request(now - 500)], now - 500);
+  assert.equal(typeof other, "string");
+  const log = await device.run("read_log", { limit: 50 });
+  const groups = groupsOf(log);
+  assert.equal(groups.length, 2);
+  assert.ok(groups.every((group) => group.kind === "other"));
+  assert.equal(log.summary.uses, 2);
+});
+
+test("names without the tag of the key are no records: not shown, not counted, no problem", async () => {
+  const world = new World();
+  const { device, node, keys } = reader(world);
+  const now = world.clock.now;
+  world.putEvents(node, [request(now - 1000)], now - 1000);
+  const head = logPrefix(keys.keyId);
+  for (let i = 0; i < 5000; i += 1) {
+    const rtime = String(9999999999999 - (now - 2000 - i)).padStart(13, "0");
+    world.records.set(head + "/e/" + rtime + ".provider_request-9." + c.b64u(crypto.randomBytes(32)) + "." + c.b64u(crypto.randomBytes(32)), Buffer.alloc(1));
+  }
+  world.records.set(head + "/s/" + String(9999999999999 - now).padStart(13, "0") + ".99.on.30." + c.b64u(crypto.randomBytes(32)) + "." + c.b64u(crypto.randomBytes(32)), Buffer.alloc(1));
+  world.records.set(head + "/e/not-a-name", Buffer.alloc(1));
+  const log = await device.run("read_log", { limit: 50 });
+  assert.equal(groupsOf(log).length, 1);
+  assert.equal(log.summary.uses, 1);
+  assert.equal(device.state.log.status, "verified");
+  assert.equal(device.state.grant.state, "off");
+  assert.equal(JSON.stringify(device.state).indexOf("attention"), -1);
+});
+
+test("the uses of the last seven days are judged by the time of the node", async () => {
+  for (const skew of [-2 * 365 * DAY_MS, 2 * 365 * DAY_MS]) {
+    const world = new World();
+    const { device, node } = reader(world, { clockSkewMs: skew });
+    const now = world.clock.now;
+    world.putEvents(node, [request(now - 6 * DAY_MS)], now - 6 * DAY_MS);
+    world.putEvents(node, [request(now - 8 * DAY_MS), request(now - 8 * DAY_MS)], now - 8 * DAY_MS);
+    world.putEvents(node, [{ t: "mail_request", time_ms: now - DAY_MS, provider: "naver_mail", action: "search", host: "imap.naver.com", port: 993, recipients: 0 }], now - DAY_MS);
+    const log = await device.run("read_log", { limit: 50 });
+    assert.deepEqual(log.summary, { uses: 2, truncated: false });
+    assert.equal(groupsOf(log).length, 3);
+    // Today and yesterday are judged by the time of the node as well.
+    assert.equal(log.days[0].offset, 1);
+  }
+});
+
+test("the uses beyond the first page are read with more requests, three at most", async () => {
+  const world = new World();
+  const { device, node } = reader(world);
+  const now = world.clock.now;
+  for (let i = 0; i < 40; i += 1) world.putEvents(node, [request(now - 60000 * (i + 1))], now - 60000 * (i + 1));
+  world.listLimit = 10;
+  const log = await device.run("read_log", { limit: 50 });
+  // The first page counts 10 names and three more requests 10 each.
+  assert.deepEqual(log.summary, { uses: 40, truncated: false });
+  const short = new World();
+  const made = reader(short);
+  for (let i = 0; i < 60; i += 1) short.putEvents(made.node, [request(short.clock.now - 60000 * (i + 1))], short.clock.now - 60000 * (i + 1));
+  short.listLimit = 10;
+  const cut = await made.device.run("read_log", { limit: 50 });
+  assert.deepEqual(cut.summary, { uses: 40, truncated: true });
+});
+
+test("the older records are read page by page from where the reading stands", async () => {
+  const world = new World();
+  const { device, node } = reader(world);
+  const now = world.clock.now;
+  for (let i = 0; i < 250; i += 1) {
+    world.putEvents(node, [{ t: "token_refresh", time_ms: now - 60000 * (i + 1), provider: "slack" }], now - 60000 * (i + 1));
+  }
+  const first = await device.run("read_log", { limit: 50 });
+  assert.equal(first.has_more, true);
+  assert.equal(groupsOf(first).length, 100);
+  assert.equal(device.runtime.log_pages.length, 1);
+  const place = device.runtime.log_pages[0];
+  assert.equal(place.opened, false);
+  assert.equal(place.rows, 100);
+  const calling = device.call("read_log_page", { before_ms: String(place.before_ms) });
+  assert.equal(device.runtime.log_pages[0].opened, true);
+  const second = await world.clock.until(calling);
+  assert.equal(second.has_more, true);
+  assert.equal(second.days.reduce((sum, day) => sum + day.groups.length, 0), 100);
+  assert.equal(device.runtime.log_pages.length, 2);
+  // The same page asked for again is given as it was read, with no request.
+  const requests = world.requests.length;
+  assert.deepEqual(await device.run("read_log_page", { before_ms: place.before_ms }), second);
+  assert.equal(world.requests.length, requests);
+  const third = await device.run("read_log_page", { before_ms: device.runtime.log_pages[1].before_ms });
+  assert.equal(third.has_more, false);
+  assert.equal(third.days.reduce((sum, day) => sum + day.groups.length, 0), 50);
+  assert.equal(device.runtime.log_pages.length, 2);
+  const times = groupsOf(first).concat(groupsOf(second), groupsOf(third)).map((group) => group.time_ms);
+  assert.equal(new Set(times).size, 250);
+  assert.deepEqual(times, times.slice().sort((a, b) => b - a));
+});
+
+test("the records the nodes before the rebuild wrote are rows among the others, in the order of their time", async () => {
+  const world = new World();
+  const { device, node, keys } = reader(world);
+  const now = world.clock.now;
+  world.putEvents(node, [request(now - 1000)], now - 1000);
+  world.earlier.entries.set("user-1", [
+    earlierEntry(keys, "user-1", [{ t: "provider_request", time_ms: now - 5000, provider: "slack", method: "POST", host: "slack.com", path: "/api/chat.postMessage", context: "cli:x" }], now - 5000, 2),
+    earlierEntry(keys, "user-1", [{ t: "grant_accepted", not_after_ms: now - 9000 + 14 * DAY_MS }], now - 9000, 1),
+    earlierEntry(keys, "user-1", [{ t: "credential_opened", time_ms: now - 7000, provider: "notion" }], now - 7000, 3),
+    earlierEntry(c.deriveKeys(crypto.randomBytes(32)), "user-1", [{ t: "grant_revoked" }], now - 6000, 1),
+    { time_ms: now - 4000, body: "not a record" },
+  ]);
+  const log = await device.run("read_log", { limit: 50 });
+  const groups = groupsOf(log);
+  assert.deepEqual(groups.map((group) => group.kind), ["request", "request", "used", "grant_renewed"]);
+  assert.equal(groups[1].action, "send_message");
+  assert.equal(groups[1].provider_name, "Slack");
+  assert.equal(groups[3].detail, "");
+  // The uses of the last seven days count the names the node listed only.
+  assert.deepEqual(log.summary, { uses: 1, truncated: false });
+  // A failure of that route shows the log without those rows.
+  const failing = new World();
+  const made = reader(failing);
+  failing.putEvents(made.node, [request(failing.clock.now - 1000)], failing.clock.now - 1000);
+  failing.fault({ path: "/api/secure/earlier-log" }, { status: 503, detail: "unavailable" });
+  const without = await made.device.run("read_log", { limit: 50 });
+  assert.equal(groupsOf(without).length, 1);
+  assert.equal(without.status, "verified");
+});
+
+test("a list that cannot be read is a failure of the read and no state of a problem", async () => {
+  const world = new World();
+  const { device } = reader(world);
+  await device.event("session_ready");
+  world.fault({ path: "/api/secure/v4/log/list" }, { status: 429, detail: "too_many_requests" });
+  assert.equal(await failureOf(device.run("read_log", { limit: 50 })), "log_store_unreachable");
+  world.clearFaults();
+  world.fault({ path: "/api/secure/v4/log/list" }, { transport: true });
+  assert.equal(await failureOf(device.run("read_log", { limit: 50 })), "log_store_unreachable");
+  assert.equal(device.state.log.status, "pending");
+  assert.equal(JSON.stringify(device.state).indexOf("attention"), -1);
+  assert.deepEqual(Array.from(device.store.keys()).sort(), ["account", "delegation." + device.state.key_id].sort());
+});
+
+test("a read whose answers do not come ends by its time and holds no procedure of the user back", async () => {
+  const world = new World();
+  const { device, keys } = reader(world);
+  await device.event("session_ready");
+  world.fault({ path: "/api/secure/v4/log/list" }, { delayMs: 60000 });
+  const started = world.clock.now;
+  const reading = device.call("read_log", { limit: 50 });
+  await world.clock.flush();
+  // The turning on and off of the delegation does not wait for the read.
+  await device.run("set_delegation", { enabled: true });
+  await device.run("set_delegation", { enabled: false });
+  assert.equal(world.clock.now, started);
+  assert.equal(device.kept("delegation." + keys.keyId).setting.state, "off");
+  assert.equal(await failureOf(world.clock.until(reading)), "log_store_unreachable");
+  assert.ok(world.clock.now - started <= 10000);
+});
+
+test("a list a node signed for another request is not read", async () => {
+  const world = new World();
+  const { device, node } = reader(world);
+  world.putEvents(node, [request(world.clock.now - 1000)], world.clock.now - 1000);
+  // The backend gives the list of an earlier request again.
+  let kept = null;
+  const original = world.nodes[0].list.bind(world.nodes[0]);
+  world.nodes[0].list = (asked) => {
+    if (kept === null) kept = original(asked);
+    return kept;
+  };
+  await device.run("read_log", { limit: 50 }).catch(() => null);
+  assert.equal(await failureOf(device.run("read_log", { limit: 50 })), "log_store_unreachable");
+});

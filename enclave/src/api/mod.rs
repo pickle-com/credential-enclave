@@ -30,7 +30,7 @@ use credential_enclave_protocol::record::{Kind, Record};
 use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::verification::{verify_node, Condition, Verifier};
 use credential_enclave_protocol::{is_valid_context, is_valid_name, ProtocolError, FORMAT};
-use hyper::body::{Body as HttpBody, Bytes, Incoming};
+use hyper::body::{Body as HttpBody, Bytes};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use serde_json::Value;
@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 use crate::limits::{parsed_bound, Refusal, Reservation, Slot, REQUEST_BOUND_LIMIT_BYTES};
 use crate::oauth::ProviderError;
 use crate::platform::Listener;
-use crate::state::{count, lock, Boot, Node, NodeLock, View};
+use crate::state::{count, Boot, Node, View};
 use crate::store;
 
 mod attestation;
@@ -69,8 +69,10 @@ use responses::{json_error, ErrorBody};
 
 /// Longest JSON body of a call: 1 MiB.
 pub const JSON_BODY_LIMIT_BYTES: usize = 1024 * 1024;
-/// The time a request has to arrive whole, from the moment the node began to wait for it on
-/// its connection: 30 seconds. A caller that sends slowly does not hold a slot for longer.
+/// The time the body of a request has to arrive in, from the moment its head arrived: 30
+/// seconds. A caller that sends slowly does not hold a slot for longer. The head of a request
+/// has the same time from the moment the node began to wait for it on its connection, so a
+/// connection that carries no request ends after it.
 pub const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 /// The longest time a write of a response waits for the caller to take a byte.
 const RESPONSE_STALL_LIMIT: Duration = Duration::from_secs(60);
@@ -515,10 +517,6 @@ fn admit(node: &Node, of: Of, closing: Closing) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The moment up to which the request of a call has to arrive whole.
-#[derive(Clone, Copy)]
-pub struct Deadline(pub Instant);
-
 /// The router of every call. Each call passes [`admit`] before its handler runs. A path that
 /// is not defined is answered with the status 404 and a method a path does not accept with
 /// 405, both with the code `invalid_request`.
@@ -655,36 +653,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedStream<S> {
     }
 }
 
-/// The service of one connection: the router, and the moment the node began to wait for the
-/// request it serves next. Every request gets the [`Deadline`] that follows from that moment.
-struct Connection<S> {
-    service: S,
-    waiting_since: Arc<NodeLock<Instant>>,
-}
-
-impl<S> hyper::service::Service<hyper::Request<Incoming>> for Connection<S>
-where
-    S: hyper::service::Service<hyper::Request<Incoming>>,
-    S::Future: Send + 'static,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<S::Response, S::Error>> + Send>>;
-
-    fn call(&self, mut request: hyper::Request<Incoming>) -> Self::Future {
-        let deadline = *lock(&self.waiting_since) + REQUEST_LIMIT;
-        request.extensions_mut().insert(Deadline(deadline));
-        let served = self.service.call(request);
-        let waiting_since = self.waiting_since.clone();
-        Box::pin(async move {
-            let response = served.await;
-            // From here the node waits for the next request of the connection.
-            *lock(&waiting_since) = Instant::now();
-            response
-        })
-    }
-}
-
 /// Serves HTTP/1.1 on every connection of the listener. A connection accepted while the node
 /// holds as many as it has places for is closed without a byte.
 pub async fn serve(listener: Listener, router: Router, node: Arc<Node>) {
@@ -712,17 +680,15 @@ pub async fn serve(listener: Listener, router: Router, node: Arc<Node>) {
 /// Serves HTTP/1.1 on one connection until it ends. A panic of a call ends the task of its
 /// connection, and so the connection, without a response: the node goes on.
 ///
-/// The head of a request that has not arrived within [`REQUEST_LIMIT`] ends the connection.
-/// A head of more than 32 KiB is answered with the status 431. The handler of a call reads
-/// the body up to the [`Deadline`] of the request.
+/// The head of a request has [`REQUEST_LIMIT`] from the moment the node began to wait for it:
+/// a connection whose next head has not arrived by then ends without a response, and so does
+/// a connection that carries no request. A head of more than 32 KiB is answered with the
+/// status 431. The handler of a call reads the body within [`REQUEST_LIMIT`] of the arrival of
+/// the head ([`Reading`]): the time a connection waited for a request is no part of it.
 pub async fn serve_connection<S>(stream: S, router: Router)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let service = Connection {
-        service: TowerToHyperService::new(router),
-        waiting_since: Arc::new(NodeLock::new(Instant::now())),
-    };
     // No `Date` header: it would be the only value a node takes from the system clock instead
     // of its own clock.
     let _ = hyper::server::conn::http1::Builder::new()
@@ -732,7 +698,7 @@ where
         .header_read_timeout(REQUEST_LIMIT)
         .serve_connection(
             TokioIo::new(TimedStream::new(stream, RESPONSE_STALL_LIMIT)),
-            service,
+            TowerToHyperService::new(router),
         )
         .await;
 }
@@ -744,14 +710,6 @@ fn declared_length(request: &Request) -> Option<u64> {
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
-}
-
-/// The deadline of a request: the one its connection gave it.
-fn deadline_of(request: &Request) -> Instant {
-    request
-        .extensions()
-        .get::<Deadline>()
-        .map_or_else(|| Instant::now() + REQUEST_LIMIT, |deadline| deadline.0)
 }
 
 /// The failure of a request that did not arrive whole within its time: the node answers and
@@ -766,6 +724,8 @@ fn late() -> ApiError {
 /// The body of a request while it is read.
 pub struct Reading {
     body: axum::body::Body,
+    /// The moment up to which the body has to arrive: [`REQUEST_LIMIT`] from the arrival of
+    /// the head of the request.
     deadline: Instant,
     /// Bytes that arrived and were not handed out yet.
     held: Bytes,
@@ -776,8 +736,10 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// The body of a request whose head has just arrived: the handler of a call asks for it
+    /// before it waits for anything.
     fn of(request: Request) -> Reading {
-        let deadline = deadline_of(&request);
+        let deadline = Instant::now() + REQUEST_LIMIT;
         let declared_rest =
             declared_length(&request).and_then(|length| usize::try_from(length).ok());
         Reading {

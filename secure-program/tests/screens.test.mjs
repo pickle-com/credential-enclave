@@ -1,0 +1,626 @@
+// The protected screens of an app build that has them: what the program hands each screen and
+// takes from it, the confirmation that comes too early, the screen that goes away, the access log
+// screen, the screen that makes the key, the screen of the mail app password and the screens of
+// the transfer of a master key.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import test from "node:test";
+
+import * as c from "./crypto.mjs";
+import {
+  CONTRACT, DAY_MS, Device, World, act, arm, bareScreens, buildSource, failureOf, gate, open, openFails, register,
+} from "./harness.mjs";
+
+const SOURCE = buildSource({ screens: bareScreens() });
+
+/** A device that holds the key the account uses. */
+function keyed(world, options) {
+  const device = new Device(world, Object.assign({ userId: "user-1" }, options || {}));
+  const keys = device.holdKey((options || {}).masterKey);
+  register(world, device.userId, keys);
+  device.load(SOURCE);
+  return { device: device, keys: keys };
+}
+
+function nodeKeys(keys) {
+  return { keyId: keys.keyId, nameKey: keys.nameKey, logPk: keys.logPk };
+}
+
+function setting(gen, state, days) {
+  return { gen: gen, state: state, days: days };
+}
+
+/** A device that holds the key the account uses and knows that its delegation is on. */
+async function delegated(world, days, options) {
+  const made = keyed(world, options);
+  world.putSetting(nodeKeys(made.keys), setting(41, "on", days === undefined ? 7 : days), world.clock.now - DAY_MS);
+  await made.device.event("start");
+  return made;
+}
+
+function request(timeMs, more) {
+  return Object.assign({
+    t: "provider_request", time_ms: timeMs, record_id: "r", provider: "google_workspace", definitions: "definitions-v1",
+    definitions_sha256: "ab".repeat(32), method: "GET", host: "gmail.googleapis.com", path: "/gmail/v1/users/me/messages",
+    query: "", body_bytes: 0, body_sha256: "", context: "cli:task",
+  }, more || {});
+}
+
+function rowsOf(screen) {
+  return screen.values.days.reduce((all, day) => all.concat(day.rows), []);
+}
+
+function keyIdOf(entry) {
+  return c.keyIdOf(c.bytes(entry.command.sign_pk));
+}
+
+// ---- What every screen is handed and takes ----
+
+test("every screen is opened with the values and the actions the contract names", async () => {
+  const seen = {};
+  const look = async (prepare, name, args) => {
+    const world = new World();
+    const device = await prepare(world);
+    const procedure = await open(device, name, args);
+    assert.notEqual(device.screen, null, name + " opened no screen");
+    seen[device.screen.screen] = {
+      values: Object.keys(device.screen.values).sort(), actions: Object.keys(device.screen.actions).sort(),
+    };
+    device.closeScreen("dismissed");
+    await world.clock.advance(0);
+    return procedure.ended;
+  };
+  const withKey = async (world) => (await delegated(world)).device;
+  const waiting = async (world) => {
+    const device = new Device(world, { userId: "user-1" });
+    register(world, "user-1", c.deriveKeys(crypto.randomBytes(32)));
+    device.load(SOURCE);
+    return device;
+  };
+  const fresh = async (world) => {
+    const device = new Device(world, { userId: "user-1" });
+    device.load(SOURCE);
+    return device;
+  };
+  assert.deepEqual(await look(withKey, "open_access_log", { character_name: "Pickle" }), {});
+  assert.equal(await failureOf(look(fresh, "create_key", {})), "cancelled");
+  assert.equal(await failureOf(look(withKey, "enter_app_password", { identity: "someone@naver.com" })), "cancelled");
+  assert.equal(await failureOf(look(waiting, "begin_transfer", {})), "cancelled");
+  assert.equal(await failureOf(look(withKey, "open_login", { name: "shop.example" })), "cancelled");
+  assert.equal(await failureOf(look(withKey, "open_card", { name: "" })), "cancelled");
+  assert.deepEqual(await look(withKey, "open_secret", { name: "API_KEY" }), { name: "API_KEY", state: "absent", deleted: false });
+  assert.equal(await failureOf(look(withKey, "open_secret_add", {})), "cancelled");
+  const wanted = {};
+  for (const screen of Object.keys(CONTRACT)) {
+    wanted[screen] = { values: CONTRACT[screen].values.slice().sort(), actions: CONTRACT[screen].actions.slice().sort() };
+  }
+  assert.deepEqual(seen, wanted);
+});
+
+test("a confirmation within 500 of the moment a screen came to the display does nothing", async () => {
+  const world = new World();
+  const device = new Device(world, { userId: "user-1" });
+  device.load(SOURCE);
+  const procedure = await open(device, "create_key", {});
+  assert.equal(await failureOf(act(device, "confirm")), "too_early");
+  await world.clock.advance(499);
+  assert.equal(await failureOf(act(device, "confirm")), "too_early");
+  assert.equal(world.sent("/api/secure/v4/account/key").length, 0);
+  assert.equal(world.commands.length, 0);
+  assert.deepEqual(Array.from(device.keyStore.keys()), []);
+  // The app comes back to the screen: the same time is counted once more.
+  await world.clock.advance(60000);
+  await device.event("foreground");
+  assert.equal(await failureOf(act(device, "confirm")), "too_early");
+  assert.equal(world.sent("/api/secure/v4/account/key").length, 0);
+  await world.clock.advance(500);
+  await act(device, "confirm");
+  assert.equal((await procedure.ended).key_state, "present");
+  assert.equal(world.received("set").length, 3);
+});
+
+test("closing is no confirmation, and a screen the app took away ends its procedure as cancelled", async () => {
+  const world = new World();
+  const { device, keys } = await delegated(world);
+  const before = world.commands.length;
+  // A confirmation of the access log screen that comes too early sends no command.
+  const log = await open(device, "open_access_log", {});
+  assert.equal(await failureOf(act(device, "set_delegation", { enabled: false })), "too_early");
+  assert.equal(await failureOf(act(device, "set_days", { days: 3 })), "too_early");
+  assert.equal(world.commands.length, before);
+  assert.equal(device.kept("delegation." + keys.keyId).setting.state, "on");
+  // close and back are taken at once.
+  await act(device, "back");
+  assert.equal(device.screens[0].closed, "closed");
+  assert.deepEqual(await log.ended, {});
+  const login = await open(device, "open_login", { name: "shop.example" });
+  await act(device, "close");
+  assert.equal(await failureOf(login.ended), "cancelled");
+  // The end of the session closes the open screen.
+  const card = await open(device, "open_card", { name: "" });
+  device.signedIn = false;
+  await device.event("session", { signed_in: false });
+  await world.clock.advance(0);
+  assert.equal(device.screen, null);
+  assert.equal(await failureOf(card.ended), "cancelled");
+});
+
+test("the action that closed a screen decides how its procedure ends", async () => {
+  const world = new World();
+  const { device } = await delegated(world);
+  // The app tells of the closing a moment after the program asked for it.
+  device.screenCloseMs = 50;
+  const login = await open(device, "open_login", { name: "shop.example", username: "me" });
+  await arm(device);
+  const saving = device.action("save", { username: "me", password: "pw one-1", totp: "" });
+  const closing = device.action("close");
+  closing.catch(() => {});
+  await world.clock.until(saving);
+  assert.equal(await failureOf(world.clock.until(closing)), "screen_closed");
+  assert.deepEqual(await world.clock.until(login.ended), { name: "shop.example" });
+  assert.equal(world.sent("/api/secure/v4/vault/login", "PUT").length, 1);
+});
+
+test("one protected screen is open at a time, and an app build without the screen says so", async () => {
+  const world = new World();
+  const { device } = await delegated(world);
+  const log = await open(device, "open_access_log", {});
+  assert.equal(await openFails(device, "open_login", { name: "shop.example" }), "screen_busy");
+  await act(device, "close");
+  await log.ended;
+  // The app is not on the screen.
+  device.foreground = false;
+  assert.equal(await openFails(device, "open_access_log", {}), "screen_unavailable");
+  // A program whose definition holds no screen opens none.
+  const plain = new Device(world, { userId: "user-1" });
+  plain.keyStore.set(Array.from(device.keyStore.keys())[0], Array.from(device.keyStore.values())[0]);
+  plain.load(buildSource());
+  assert.equal(await openFails(plain, "open_access_log", {}), "screen_unavailable");
+});
+
+// ---- access_log ----
+
+test("the access log screen is drawn from what the device keeps and filled as the records are read", async () => {
+  const world = new World();
+  const { device, keys } = await delegated(world, 14);
+  const now = world.clock.now;
+  world.putEvents(nodeKeys(keys), [request(now - 3000)], now - 3000);
+  world.putEvents(nodeKeys(keys), [request(now - 1000, { method: "POST", path: "/gmail/v1/users/me/messages/send" })], now - 1000);
+  const hold = gate();
+  world.fault({ path: "/api/secure/v4/log/list" }, { gate: hold }, 1);
+  const procedure = await open(device, "open_access_log", { character_name: "Pickle\nA", character_name_subject: "피클이" });
+  const screen = device.screen;
+  assert.equal(screen.screen, "access_log");
+  assert.deepEqual(screen.values.keys, [{ key_id: keys.keyId, short: keys.keyId.slice(0, 4), current: true }]);
+  assert.equal(screen.values.selected, keys.keyId);
+  assert.equal(screen.values.selected_current, true);
+  assert.equal(screen.values.read_state, "reading");
+  assert.deepEqual(screen.values.setting, { state: "on", days: 14 });
+  assert.equal(screen.values.setting_read, false);
+  assert.equal(screen.values.off_pending, false);
+  assert.deepEqual(screen.values.days, []);
+  assert.equal(screen.values.summary, null);
+  assert.equal(screen.values.character_name, "PickleA");
+  assert.equal(screen.values.character_name_subject, "피클이");
+  hold.open();
+  await world.clock.advance(0);
+  assert.equal(screen.values.read_state, "read");
+  assert.equal(screen.values.setting_read, true);
+  assert.equal(typeof screen.values.read_text, "string");
+  assert.deepEqual(rowsOf(screen).map((row) => row.kind), ["request", "request", "access_on"]);
+  assert.equal(rowsOf(screen)[0].icon_image, "definition_image/product-gmail");
+  assert.deepEqual(screen.values.summary, { uses: 2, truncated: false });
+  assert.equal(screen.values.has_more, false);
+  assert.equal(device.kept("log." + keys.keyId).read_ms, world.clock.now);
+  // The refresh reads the first content anew.
+  world.putEvents(nodeKeys(keys), [request(world.clock.now)], world.clock.now);
+  await act(device, "refresh");
+  await world.clock.advance(0);
+  assert.equal(rowsOf(screen).filter((row) => row.kind === "request").length, 3);
+  assert.deepEqual(screen.values.summary, { uses: 3, truncated: false });
+  await act(device, "close");
+  assert.deepEqual(await procedure.ended, {});
+});
+
+test("the older records are read into the screen page by page", async () => {
+  const world = new World();
+  const { device, keys } = await delegated(world);
+  const now = world.clock.now;
+  for (let i = 0; i < 130; i += 1) {
+    world.putEvents(nodeKeys(keys), [{ t: "token_refresh", time_ms: now - 1000 * (i + 1), provider: "slack", host: "slack.com", path: "/api/oauth.v2.access" }], now - 1000 * (i + 1));
+  }
+  await open(device, "open_access_log", {});
+  const screen = device.screen;
+  assert.equal(screen.values.read_state, "read");
+  assert.equal(screen.values.has_more, true);
+  assert.equal(rowsOf(screen).length, 100);
+  await act(device, "load_older");
+  await world.clock.advance(0);
+  assert.equal(screen.values.older_state, "idle");
+  assert.equal(screen.values.has_more, false);
+  assert.equal(rowsOf(screen).length, 131);
+  assert.ok(screen.updates.some((values) => values.older_state === "reading"));
+  // A page that cannot be read says so and leaves the rows.
+  world.fault({ path: "/api/secure/v4/log/list" }, { status: 503, detail: "unavailable" });
+  await act(device, "refresh");
+  await world.clock.advance(0);
+  assert.equal(screen.values.read_state, "unread");
+});
+
+test("the setting is changed on the access log screen, and the screen follows what the device keeps", async () => {
+  const world = new World();
+  const { device, keys } = await delegated(world, 7);
+  await open(device, "open_access_log", {});
+  const screen = device.screen;
+  await arm(device);
+  assert.equal(await failureOf(act(device, "set_days", { days: 31 })), "invalid_input");
+  await act(device, "set_days", { days: 3 });
+  assert.deepEqual(screen.values.setting, { state: "on", days: 3 });
+  assert.equal(screen.values.setting_read, true);
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(42, "on", 3));
+  assert.equal(world.received("set").length, 3);
+  // Turning off: the device keeps off before the commands are carried.
+  await act(device, "set_delegation", { enabled: false });
+  assert.deepEqual(screen.values.setting, { state: "off", days: 3 });
+  assert.equal(screen.values.off_pending, false);
+  assert.equal(world.received("off").length, 3);
+  assert.equal(device.kept("delegation." + keys.keyId).setting.state, "off");
+  assert.equal(await failureOf(act(device, "set_days", { days: 5 })), "invalid_state");
+  // Turning on again with the period the screen shows.
+  await act(device, "set_delegation", { enabled: true });
+  assert.deepEqual(screen.values.setting, { state: "on", days: 3 });
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(44, "on", 3));
+  await world.clock.advance(0);
+  // The rows of the setting records are read anew after an operation.
+  assert.deepEqual(rowsOf(screen).map((row) => row.kind), ["access_on", "access_off", "access_on", "access_on"]);
+  assert.equal(screen.values.setting_read, true);
+  // On such a build no procedure changes the setting: an ordinary screen cannot turn the delegation on.
+  const sent = world.commands.length;
+  for (const name of ["set_delegation", "set_grant_days", "reset_key", "store_secret", "approve_transfer"]) {
+    assert.equal(await failureOf(device.call(name, { enabled: true, days: 30 })), "unknown_procedure");
+  }
+  assert.equal(world.commands.length, sent);
+});
+
+test("an operation another device overtook ends as setting_changed and shows the setting of the answer", async () => {
+  const world = new World();
+  const { device, keys } = await delegated(world, 7);
+  await open(device, "open_access_log", {});
+  const screen = device.screen;
+  await arm(device);
+  // Another device recorded a shorter period in the meantime.
+  world.putSetting(nodeKeys(keys), setting(42, "on", 1), world.clock.now);
+  assert.equal(await failureOf(act(device, "set_days", { days: 5 })), "setting_changed");
+  assert.deepEqual(screen.values.setting, { state: "on", days: 1 });
+  assert.equal(screen.values.setting_read, true);
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(42, "on", 1));
+  // An operation no answer confirmed: the screen shows what the device keeps, and the command is
+  // not sent again by itself.
+  world.loseReplies = true;
+  const sent = world.received("set").length;
+  assert.equal(await failureOf(act(device, "set_days", { days: 9 })), "change_unconfirmed");
+  world.loseReplies = false;
+  assert.equal(world.received("set").length, sent + 3);
+  await world.clock.advance(11 * 60000);
+  await device.event("foreground");
+  assert.equal(world.received("set").length, sent + 3);
+});
+
+test("a read that a turning off overtook does not turn the screen or the device on again", async () => {
+  const world = new World();
+  const { device, keys } = await delegated(world, 7);
+  const hold = gate();
+  world.fault({ path: "/api/secure/v4/log/list" }, { gate: hold }, 1);
+  await open(device, "open_access_log", {});
+  const screen = device.screen;
+  assert.equal(screen.values.read_state, "reading");
+  await arm(device);
+  await act(device, "set_delegation", { enabled: false });
+  assert.equal(screen.values.setting.state, "off");
+  // The list the first read asked for says on: it was made before the turning off.
+  hold.open();
+  await world.clock.advance(0);
+  assert.equal(screen.values.setting.state, "off");
+  assert.equal(device.kept("delegation." + keys.keyId).setting.state, "off");
+  assert.equal(device.state.delegation.state, "off");
+  assert.equal(screen.values.read_state, "read");
+});
+
+test("the screen shows every master key of the device, whatever key the backend names", async () => {
+  const world = new World();
+  const device = new Device(world, { userId: "user-1" });
+  const one = device.holdKey();
+  const other = device.holdKey();
+  // The backend names a key that is on no device.
+  register(world, "user-1", c.deriveKeys(crypto.randomBytes(32)));
+  device.load(SOURCE);
+  const now = world.clock.now;
+  for (const keys of [one, other]) {
+    world.putSetting(nodeKeys(keys), setting(7, "on", 7), now - DAY_MS);
+    world.putEvents(nodeKeys(keys), [request(now - 2000)], now - 2000);
+  }
+  await device.event("start");
+  assert.equal(world.commands.length, 0);
+  await open(device, "open_access_log", {});
+  const screen = device.screen;
+  const ordered = [one.keyId, other.keyId].sort();
+  assert.deepEqual(screen.values.keys.map((key) => key.key_id), ordered);
+  assert.ok(screen.values.keys.every((key) => key.current === false));
+  assert.equal(screen.values.selected, ordered[0]);
+  assert.equal(screen.values.selected_current, false);
+  assert.equal(screen.values.read_state, "read");
+  assert.equal(rowsOf(screen).filter((row) => row.kind === "request").length, 1);
+  assert.deepEqual(screen.values.setting, { state: "on", days: 7 });
+  await act(device, "select_key", { key_id: ordered[1] });
+  await world.clock.advance(0);
+  assert.equal(screen.values.selected, ordered[1]);
+  assert.equal(screen.values.read_state, "read");
+  assert.equal(rowsOf(screen).filter((row) => row.kind === "request").length, 1);
+  assert.equal(await failureOf(act(device, "select_key", { key_id: "0000000000000000" })), "invalid_input");
+  // The delegation of a key the account does not use is not turned on and its period not changed;
+  // it is turned off.
+  await arm(device);
+  assert.equal(await failureOf(act(device, "set_delegation", { enabled: true })), "invalid_state");
+  assert.equal(await failureOf(act(device, "set_days", { days: 3 })), "invalid_state");
+  assert.equal(world.commands.length, 0);
+  await act(device, "set_delegation", { enabled: false });
+  assert.equal(world.received("off").length, 3);
+  assert.ok(world.received("off").every((entry) => keyIdOf(entry) === ordered[1]));
+  assert.equal(world.received("renew").length + world.received("set").length, 0);
+  assert.equal(screen.values.setting.state, "off");
+  // No master key was removed or changed.
+  assert.equal(device.keyStore.size, 2);
+});
+
+test("a screen on a device without a master key shows no key and reads nothing", async () => {
+  const world = new World();
+  const device = new Device(world, { userId: "user-1" });
+  device.load(SOURCE);
+  const procedure = await open(device, "open_access_log", {});
+  assert.deepEqual(device.screen.values.keys, []);
+  assert.equal(device.screen.values.selected, null);
+  assert.equal(device.screen.values.read_state, "read");
+  assert.equal(world.sent("/api/secure/v4/log/").length, 0);
+  await act(device, "refresh");
+  await act(device, "close");
+  assert.deepEqual(await procedure.ended, {});
+});
+
+test("a read whose answers do not come says so within 10 seconds and holds no operation back", async () => {
+  const world = new World();
+  const { device, keys } = await delegated(world, 7);
+  world.fault({ path: "/api/secure/v4/log/" }, { delayMs: 60000 });
+  await open(device, "open_access_log", {});
+  const screen = device.screen;
+  assert.equal(screen.values.read_state, "reading");
+  // The operations of the user do not wait for the read.
+  await arm(device);
+  const started = world.clock.now;
+  device.webAuth = (args) => "pickle://secure/callback?status=connected&provider=slack&connection_id=c-1&state=" +
+    world.authorizations[world.authorizations.length - 1].state;
+  const connected = await device.run("connect", { target: "slack" });
+  assert.equal(connected.connection_id, "c-1");
+  await act(device, "set_days", { days: 3 });
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(42, "on", 3));
+  assert.ok(world.clock.now - started < 1000);
+  assert.equal(screen.values.read_state, "reading");
+  await world.clock.advance(10000 - (world.clock.now - started) - 500);
+  assert.equal(screen.values.read_state, "unread");
+  assert.deepEqual(screen.values.setting, { state: "on", days: 3 });
+  // Nothing the device shows or keeps tells of a problem.
+  assert.equal(JSON.stringify(device.state).indexOf("attention"), -1);
+});
+
+// ---- key_create ----
+
+test("the confirmation of the key screen makes the key and turns its delegation on", async () => {
+  const world = new World();
+  const device = new Device(world, { userId: "user-1" });
+  device.load(SOURCE);
+  await device.event("start");
+  const procedure = await open(device, "create_key", { character_name: "Pickle", character_name_subject: "피클이" });
+  assert.deepEqual(device.screen.values, { mode: "first", period_days: 30, character_name: "Pickle", character_name_subject: "피클이" });
+  assert.equal(world.commands.length, 0);
+  await arm(device);
+  // A registration that fails leaves the screen open and makes no item.
+  world.fault({ method: "PUT", path: "/api/secure/v4/account/key" }, { status: 503, detail: "unavailable" }, 1);
+  assert.equal(await failureOf(act(device, "confirm")), "unavailable");
+  assert.notEqual(device.screen, null);
+  assert.equal(device.keyStore.size, 0);
+  await act(device, "confirm");
+  const made = await procedure.ended;
+  assert.equal(made.key_state, "present");
+  assert.equal(made.delegation, "on");
+  assert.deepEqual(Array.from(device.keyStore.keys()), ["k." + made.key_id]);
+  assert.equal(world.account("user-1").keyId, made.key_id);
+  assert.equal(world.received("set").length, 3);
+  assert.ok(world.received("set").every((entry) => entry.command.seen === null && entry.command.days === 30));
+  assert.deepEqual(device.kept("delegation." + made.key_id).setting.state, "on");
+  assert.deepEqual(device.state, { key_state: "present", delegation: { state: "on", days: 30 }, key_pending: false });
+  assert.equal(device.screens[0].closed, "closed");
+  // A device that holds the key of the account makes no other.
+  assert.equal(await openFails(device, "create_key", {}), "invalid_state");
+});
+
+test("a key that replaces the key of the account removes no item, and an unconfirmed delegation says so", async () => {
+  const world = new World();
+  const device = new Device(world, { userId: "user-1" });
+  const old = device.holdKey();
+  register(world, "user-1", c.deriveKeys(crypto.randomBytes(32)));
+  device.load(SOURCE);
+  const procedure = await open(device, "create_key", {});
+  assert.equal(device.screen.values.mode, "replace");
+  await arm(device);
+  world.loseReplies = true;
+  await act(device, "confirm");
+  const made = await procedure.ended;
+  assert.equal(made.delegation, "unconfirmed");
+  assert.equal(world.account("user-1").keyId, made.key_id);
+  assert.deepEqual(Array.from(device.keyStore.keys()).sort(), ["k." + old.keyId, "k." + made.key_id].sort());
+  assert.equal(device.keyStore.get("k." + old.keyId), c.b64u(old.masterKey));
+  // The program does not send that set command again by itself.
+  world.loseReplies = false;
+  const sent = world.received("set").length;
+  await world.clock.advance(11 * 60000);
+  await device.event("foreground");
+  assert.equal(world.received("set").length, sent);
+});
+
+// ---- mail_app_password ----
+
+test("the mail app password comes from its screen and leaves the device as a record only", async () => {
+  const world = new World();
+  const { device, keys } = await delegated(world);
+  const procedure = await open(device, "enter_app_password", { identity: "someone@naver.com" });
+  assert.deepEqual(device.screen.values, { identity: "someone@naver.com" });
+  await arm(device);
+  assert.equal(await failureOf(act(device, "submit", { username: "someone", password: "" })), "invalid_input");
+  world.mailRefuses = true;
+  assert.equal(await failureOf(act(device, "submit", { username: " Someone ", password: "abcd efgh ijkl mnop" })), "authentication_failed");
+  assert.notEqual(device.screen, null);
+  world.mailRefuses = false;
+  await act(device, "submit", { username: " Someone ", password: "abcd efgh ijkl mnop" });
+  assert.deepEqual(await procedure.ended, { provider: "naver_mail", connection_id: "mail-1", identity: "someone@naver.com" });
+  const record = world.account("user-1").connections[0].record;
+  assert.deepEqual(c.openRecord(keys, record), { username: "someone", password: "abcd efgh ijkl mnop" });
+  const outside = JSON.stringify([world.requests, device.state, Array.from(device.store.values()), device.logs]);
+  assert.equal(outside.indexOf("abcd efgh"), -1);
+  // An account name that is too long or holds a line break is not shown.
+  await open(device, "enter_app_password", { identity: "a\nb@naver.com" });
+  assert.equal(device.screen.values.identity, "");
+});
+
+test("a delegation that is off is told before the mail screen opens", async () => {
+  const world = new World();
+  const { device, keys } = keyed(world);
+  world.putSetting(nodeKeys(keys), setting(8, "off", 0), world.clock.now - DAY_MS);
+  await device.event("start");
+  assert.equal(await openFails(device, "enter_app_password", {}), "delegation_off");
+  assert.equal(device.screens.length, 0);
+  const without = new Device(world, { userId: "user-2" });
+  without.load(SOURCE);
+  assert.equal(await openFails(without, "enter_app_password", {}), "key_required");
+});
+
+// ---- key_transfer ----
+
+/** Two devices of one account: giver holds the key the account uses, taker does not. */
+async function pair(world) {
+  const giver = new Device(world, { userId: "user-1", model: "Giver" });
+  const keys = giver.holdKey();
+  register(world, "user-1", keys);
+  giver.store.set("delegation." + keys.keyId, JSON.stringify({ v: 1, setting: null, off_pending: false, period_days: 30 }));
+  giver.load(SOURCE);
+  await giver.event("start");
+  const taker = new Device(world, { userId: "user-1", model: "Taker" });
+  taker.load(SOURCE);
+  await taker.event("start");
+  return { giver: giver, taker: taker, keys: keys };
+}
+
+test("the key moves between two devices through their transfer screens", async () => {
+  const world = new World();
+  const { giver, taker, keys } = await pair(world);
+  const procedure = await open(taker, "begin_transfer", {});
+  assert.deepEqual(taker.screen.values, { role: "requesting", stage: "requested", code: null, failure: null, device: null });
+  assert.equal(world.sent("/api/secure/v4/transfers", "POST").length, 1);
+  // The device with the key learns of the request and opens the screen of the approval.
+  await giver.event("push");
+  await world.clock.advance(0);
+  assert.deepEqual(giver.screen.values, { role: "approving", stage: "pending_approval", code: null, failure: null, device: "Taker" });
+  assert.equal(await failureOf(act(giver, "approve")), "too_early");
+  assert.equal(giver.ownerAuths.length, 0);
+  await arm(giver);
+  giver.ownerAuth = false;
+  assert.equal(await failureOf(act(giver, "approve")), "auth_failed");
+  assert.equal(giver.screen.values.code, null);
+  giver.ownerAuth = true;
+  await act(giver, "approve");
+  assert.equal(giver.screen.values.stage, "approved");
+  const code = giver.screen.values.code;
+  assert.match(code, /^[0-9]{6}$/);
+  await world.clock.advance(2500);
+  assert.equal(taker.screen.values.stage, "code_entry");
+  assert.equal(await failureOf(act(taker, "submit_code", { code: "12" })), "invalid_input");
+  await act(taker, "submit_code", { code: code });
+  assert.equal(taker.screen.values.stage, "done");
+  assert.equal(taker.keyStore.get("k." + keys.keyId), c.b64u(keys.masterKey));
+  await act(taker, "close");
+  assert.deepEqual(await procedure.ended, { key_state: "present" });
+  await world.clock.advance(2500);
+  assert.equal(giver.screen.values.stage, "done");
+  assert.equal(giver.screen.values.code, null);
+  await act(giver, "close");
+  assert.equal(giver.screen, null);
+  // The code is nowhere but on the screen of the device that gave the key.
+  const outside = JSON.stringify([world.requests, giver.state, taker.state, Array.from(giver.store.values()), Array.from(taker.store.values()), taker.screens]);
+  assert.equal(outside.indexOf(code), -1);
+  assert.equal(JSON.stringify(world.requests).indexOf(c.b64u(keys.masterKey)), -1);
+});
+
+test("a wrong code ends the transfer on both screens, and leaving a screen ends the transfer", async () => {
+  const world = new World();
+  const { giver, taker } = await pair(world);
+  const procedure = await open(taker, "begin_transfer", {});
+  await giver.event("push");
+  await world.clock.advance(500);
+  await act(giver, "approve");
+  const code = giver.screen.values.code;
+  await world.clock.advance(2500);
+  await act(taker, "submit_code", { code: code === "000000" ? "000001" : "000000" });
+  assert.equal(taker.screen.values.stage, "failed");
+  assert.equal(taker.screen.values.failure, "code_mismatch");
+  await world.clock.advance(2500);
+  assert.equal(giver.screen.values.stage, "failed");
+  assert.equal(giver.screen.values.failure, "code_mismatch");
+  assert.equal(giver.screen.values.code, null);
+  await act(taker, "close");
+  assert.equal(await failureOf(procedure.ended), "cancelled");
+  assert.equal(taker.keyStore.size, 0);
+  await act(giver, "close");
+  // A new request that the device with the key declines.
+  const again = await open(taker, "begin_transfer", {});
+  await giver.event("push");
+  await world.clock.advance(0);
+  assert.equal(giver.screen.values.stage, "pending_approval");
+  await act(giver, "decline");
+  assert.equal(giver.screen, null);
+  await world.clock.advance(2500);
+  assert.equal(taker.screen.values.stage, "declined");
+  assert.equal(taker.screen.values.failure, "declined");
+  await act(taker, "back");
+  assert.equal(await failureOf(again.ended), "cancelled");
+  // A request the asking device cancels is gone at the backend.
+  const third = await open(taker, "begin_transfer", {});
+  await act(taker, "cancel");
+  assert.equal(await failureOf(third.ended), "cancelled");
+  assert.equal(Array.from(world.transfers.values()).filter((transfer) => transfer.phase === "requested").length, 0);
+});
+
+test("a request that finds another screen open is taken up at the next wake", async () => {
+  const world = new World();
+  const { giver, taker } = await pair(world);
+  const log = await open(giver, "open_access_log", {});
+  await open(taker, "begin_transfer", {});
+  await giver.event("push");
+  await world.clock.advance(0);
+  assert.equal(giver.screen.screen, "access_log");
+  await act(giver, "close");
+  await log.ended;
+  await giver.event("foreground");
+  await world.clock.advance(0);
+  assert.equal(giver.screen.screen, "key_transfer");
+  assert.equal(giver.screen.values.stage, "pending_approval");
+  // A screen of the approval that the app took away is opened again at the next wake.
+  giver.closeScreen("dismissed");
+  await world.clock.advance(0);
+  await giver.event("foreground");
+  await world.clock.advance(0);
+  assert.equal(giver.screen.values.stage, "pending_approval");
+  // A device that cannot show the screen asks for no transfer.
+  const hidden = new Device(world, { userId: "user-1", foreground: false });
+  hidden.load(SOURCE);
+  const before = world.sent("/api/secure/v4/transfers", "POST").length;
+  assert.equal(await openFails(hidden, "begin_transfer", {}), "screen_unavailable");
+  assert.equal(world.sent("/api/secure/v4/transfers", "POST").length, before);
+});
