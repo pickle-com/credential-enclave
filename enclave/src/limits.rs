@@ -33,6 +33,15 @@ pub const EVENT_BYTES_PER_UNIT: usize = 2_048;
 pub const ACCOUNT_DELEGATIONS: usize = 8;
 /// Authorizations in progress of one `key_id`.
 pub const KEY_AUTHORIZATIONS: usize = 8;
+/// The setting records of one `key_id` at which a node records no further setting that turns
+/// the delegation on: 1,000. A node reads the names of the setting records of a key before
+/// every use of its delegation, up to four pages of 1,000 entries, and uses no credential of a
+/// key whose names it cannot read to their end. A setting record cannot be deleted for 365
+/// days. So a key with more than four pages of setting records would be of no use for a year,
+/// and nothing could undo it. A user changes the setting a few times a year; a faulty screen
+/// or a faulty program that repeats the change stops here. The off command is not bound: it
+/// erases the user key first, and records `off` only when the setting is not `off` already.
+pub const KEY_SETTING_RECORDS: usize = 1_000;
 /// Bytes of bodies the calls of one `user_id` hold at the same time: 192 MiB.
 pub const ACCOUNT_BODY_BYTES: usize = 192 * 1024 * 1024;
 /// The largest share of the body memory one parsed JSON request may take: 64 MiB. A request
