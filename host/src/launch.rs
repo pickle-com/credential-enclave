@@ -248,6 +248,7 @@ mod tests {
 
     #[test]
     fn a_program_that_fails_or_is_missing_is_an_error() {
+        let _alone = crate::testing::CHILD_PROCESSES.blocking_lock();
         let arguments = ["run-enclave".to_string()];
         assert_eq!(run("true", &arguments), Ok(()));
         let failure = run("false", &arguments).unwrap_err();
@@ -264,6 +265,7 @@ mod tests {
 
     #[test]
     fn the_output_of_a_program_is_one_line() {
+        let _alone = crate::testing::CHILD_PROCESSES.blocking_lock();
         let arguments = [
             "[\n  {\n    \"EnclaveID\": \"i-0\",\n    \"State\": \"RUNNING\"\n  }\n]\n".to_string(),
         ];
@@ -313,6 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_development_node_is_a_child_process_that_ends_on_its_own_or_is_ended() {
+        let _alone = crate::testing::CHILD_PROCESSES.lock().await;
         // A program that ends at once: what `--platform local` means to it does not matter.
         let mut ended = LocalNode::start("true").unwrap();
         assert!(ended.ended().await.starts_with("ended with exit"));

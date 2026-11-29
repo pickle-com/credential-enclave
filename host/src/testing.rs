@@ -12,6 +12,16 @@ use hyper_util::rt::TokioIo;
 
 use crate::relay::{BoxFuture, NodeConnector, Stream};
 
+/// Held by a test while it starts a child process, and by a test that expects that a listener
+/// it closed takes no connection. No two of these tests run at once.
+///
+/// A process that is being started holds a copy of every descriptor of this process until the
+/// system closes the ones marked close-on-exec for it. A listener a test closes in that time
+/// stays open in the child, and a caller that connects to it then gets a connection. That time
+/// is short on Linux. On macOS it is long enough that such a test fails often beside a test
+/// that starts processes.
+pub static CHILD_PROCESSES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// One call the stand-in received.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
