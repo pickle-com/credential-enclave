@@ -1,0 +1,60 @@
+// The constants of the program. Times and lengths without a unit are milliseconds. These are
+// values of the source of the program, not runtime settings.
+
+// The format number of the credential log this program reads. The program hands the user key only
+// to a node that writes records of this number.
+const LOG_FORMAT = 4;
+// The period of the delegation a new encryption key starts with, and the period a screen offers on
+// a device that keeps none: the longest period.
+const FIRST_PERIOD_DAYS = 30;
+// The shortest interval between two renewals of one key in one runtime.
+const RENEW_INTERVAL_MS = 600000;
+// The shortest interval between two checks of the served program in one runtime.
+const PROGRAM_CHECK_INTERVAL_MS = 600000;
+// The most sources one check of the served program receives.
+const PROGRAM_CANDIDATES = 3;
+// How long the judgement of the key of the account stays in the memory of the runtime.
+const KEY_JUDGE_TTL_MS = 60000;
+// The most pages one read of the setting records of a key reads.
+const SETTING_READ_PAGES = 2;
+// The records of one page of the access log, and the names one request for record contents
+// carries.
+const PAGE_ITEMS = 100;
+// The length of the use summary of the access log, in days.
+const SUMMARY_DAYS = 7;
+// The most further requests the read that fills the use summary sends.
+const SUMMARY_REQUESTS = 3;
+// How long after a protected screen was shown its confirming actions are not taken.
+const SCREEN_ARM_MS = 500;
+// The interval at which the state of a master key transfer in progress is read.
+const TRANSFER_POLL_MS = 2000;
+// The length limits of a text of the operator domain handed to a protected screen.
+const DECLARED_TEXT_CHARS = 64;
+const DECLARED_CONTEXT_CHARS = 256;
+const DECLARED_IDENTITY_CHARS = 254;
+// How long a protected screen shows a stored vault value.
+const REVEAL_MS = 60000;
+// The limits of the reader of DER and CBOR: the depth of a value and the number of its elements.
+const DER_MAX_DEPTH = 16;
+const DER_MAX_ITEMS = 256;
+
+// ---- Time limits ----
+
+// One request to the backend that names no other limit.
+const REQUEST_TIMEOUT_MS = 15000;
+// The request for the verification material of the nodes.
+const NODES_TIMEOUT_MS = 10000;
+// The transport of commands: the backend carries the command to the node, and the node reads the
+// setting records and stores one (the store of one record ends within 10 seconds on the node).
+const COMMAND_TIMEOUT_MS = 40000;
+// The whole of a change of the setting and of a turning off, the wait for the gate included.
+const CHANGE_DEADLINE_MS = 45000;
+// One page of a list of record names.
+const LIST_TIMEOUT_MS = 6000;
+// The whole of the first content of the access log.
+const FIRST_CONTENT_DEADLINE_MS = 10000;
+// The whole of one page of older records.
+const OLDER_DEADLINE_MS = 10000;
+// The whole of one procedure and of one action of a protected screen, without the time the user
+// spends.
+const PROCEDURE_DEADLINE_MS = 90000;

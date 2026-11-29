@@ -5,9 +5,14 @@ calendar, signs in to sites, calls APIs. To do that it holds the user's credenti
 repository is the public source of the part of Pickle that keeps and uses those credentials, the
 credential enclave.
 
-We built it so that nobody has to take our word for how we treat them. The company that runs
-Pickle, and every person in it, is the party this design defends against. Two sentences are to
-hold even if all of us acted in bad faith together:
+We built it so that nobody has to take our word for how we treat them. For a user it means
+three things. To change a program that handles the user's key, we first have to publish the new
+program in this repository. Before a node uses a credential of the user, it writes that use to
+a record we cannot delete or change for a year. And the user reads that record on their own
+device.
+
+The company that runs Pickle, and every person in it, is the party this design defends against.
+Two sentences are to hold even if all of us acted in bad faith together:
 
 - **Principle 1.** It is structurally proven that the operator cannot obtain the plaintext of a
   credential without the user knowing.
@@ -88,38 +93,27 @@ operator domain                               node (AWS Nitro Enclave, state in 
   Object Lock in compliance mode, 365 days), over a TLS connection that ends inside the node. It
   uses the credential only after the store itself confirmed the write. The device reads the
   list of records through a node that signs it, and shows it on a screen the operator cannot
-  define.
+  define (a protected screen: see [What is in effect today](#what-is-in-effect-today)).
 - **The user decides how long the user key stays at a node.** A delegation is turned on only by
-  the user on a protected screen, is extended only when the user opens the app, and ends when
-  the user turns it off.
+  the user on a protected screen (see [What is in effect today](#what-is-in-effect-today)), is
+  extended only when the user opens the app, and ends when the user turns it off.
 
 ## What the source guarantees
 
-The table states for each kind of credential whether Principle 1 is proven. Read it as the
-scope of the guarantee: where a row says "not proven", this design does not claim it.
+The table states for each kind of credential whether Principle 1 is proven. It is the scope of
+the guarantee: where a row does not say "proven", this design does not claim it.
 
 | Credential | Principle 1 | Why |
 | --- | --- | --- |
-| OAuth tokens | Proven for providers whose authorization uses PKCE and gives the registered client itself no access to the user's resources. Not yet proven for `slack`, `notion` and `github`: see below | The provider issues the token to the node directly, and it is never in plaintext outside the node |
+| OAuth tokens | Proven. For `slack`, `notion` and `github` only after two follow-up changes: see [What is in effect today](#what-is-in-effect-today) | The provider issues the token to the node directly: only the node that began an authorization holds the secret that turns its result into a token (PKCE). The token is never in plaintext outside the node, and the node sends it only to the addresses the public provider definitions name |
 | A vault value the user entered on the device and that is used inside an HTTP request (an API key) | Proven | It is encrypted on the device, and a node sends it only to the host it is bound to |
-| A vault value that is used by typing it into a web page (a site password, a card number and CVC) | Not proven, and cannot be | At the moment of use it is in plaintext in a browser the operator runs |
-| A TOTP seed | The seed never leaves a node. For the login made with its codes: not proven | The code is used for a login in a browser the operator runs, and the access that login opens is in the operator domain |
-| A mail app password | Not claimed | A mail service shows the mailbox, and issues new app passwords, to whoever holds the web login of that mail account, and that web login is a value typed into a web page |
+| A value that is used by typing it into a web page, and a login such a value opens: a site password, a card number and its CVC, a login made with TOTP codes, a mail app password | Not proven | At the moment of use the value, or the login it opens, is in a browser the operator runs. A mail app password is in this row because the web login of the mail account, a value of this kind, opens the same mailbox and issues new app passwords. A TOTP seed itself never leaves a node |
 | A value the operator domain handed to a node for storage (a value the agent obtained while working, or one backend code made) | Does not hold | The operator domain knew the value before it was stored |
 
-For `slack`, `notion` and `github`, Principle 1 is not proven until two follow-up changes are
-made. The authorization of `slack` and `notion` does not use PKCE, so whoever sees the
-authorization code can exchange it with the client secret, which the operator holds. And the
-connection method used for these three providers gives the registered client itself access to
-resources of the user who authorized it (a GitHub App can mint a token for the repositories it
-is installed on, and Slack and Notion deliver events of the user's resources to an address in
-the client's registration). The follow-up changes move these connections to a method without
-such access and deliver the authorization response to the device, which seals the code to the
-node. Providers are added only with an authorization that uses PKCE and a connection method
-without such access.
-
-**Principle 2 holds for every row**, for every use that passes a node: the values for which
-Principle 1 cannot be proven are stored, opened and used by the same path, and each use is
+**Principle 2 holds for every row**, for every use that passes a node. The values of the last
+two rows are stored and used by the same path as the others: they are encrypted under the user
+key and opened only inside a node, a value that is typed into a page is handed, sealed, to the
+process that types it and is not put into the input of the agent's model, and each use is
 recorded before it happens.
 
 The proof rests on the following, and on nothing else:
@@ -134,34 +128,42 @@ The proof rests on the following, and on nothing else:
 | What a provider does | What a provider publicly does with its own service: to whom it issues a token for an authorization. Anyone can check it with a client of their own |
 | Cryptographic algorithms | The properties of the signature, key agreement, key derivation, authenticated encryption, message authentication and hash algorithms in use |
 | The device's operating system and the platform's account storage | The operating system does not hand a value an app put into the platform secret storage to another app or to the operator, and the platform (Apple, Google) gives that value only to that user's devices |
-| An assumption about the app | The Android app installed through the store and its test channels is a build of its published source in its published build configuration. The iOS app implements the same structure. A way to check from outside that the iOS binary is a build of published source is outside this design |
+| An assumption about the app | The app on the device is a build of published source: it runs the secure program unchanged and keeps the master key to itself. See [What is in effect today](#what-is-in-effect-today) |
+
+### What is in effect today
+
+- **Protected screens.** The screens the operator cannot define, where a value is entered, the
+  access log is shown and a delegation is turned on, take effect with the app release that
+  draws them. On an app build before that release the backend serves those screens, and a
+  value entered there is stored as a value that came through the operator domain: its record
+  says so.
+- **`slack`, `notion` and `github`.** Principle 1 covers their tokens only after two follow-up
+  changes. Today the authorization of `slack` and `notion` does not use PKCE, and the
+  connection method of all three gives the registered client itself access to the user's
+  resources, so the operator, who owns that client, can get that access without the node.
+- **The source of the app.** It is not public yet. Until it is, "the app is a build of
+  published source" is an assumption, and an app that is not the published one could give out
+  the master key.
 
 ## What it does not guarantee
 
-- **It does not stop the operator from sending calls while a delegation is valid.** A node
-  cannot tell a call that comes from the user's request from one the operator made up. What the
-  structure guarantees is that every such use is in the user's credential log, and that the
-  user decides how long a delegation lasts.
-- **It guarantees that an act cannot be hidden, not that someone looks.** What the operator does
-  shows in one of three places: the tags of this repository and the public ledger (a program
-  that would give out a user key or a plaintext, or a provider definition that would send a
-  credential elsewhere), the user's credential log (every use of that user's credentials by a
-  node), and the user's own browser (an authorization the operator starts on its own to get a
-  token past the node, which a provider grants only through a browser logged in to that user's
-  account). A published release is known only if someone reads it, and a record is seen only
-  when the user opens the access log screen.
-- **It does not cover what Principle 1 is not proven for.** The rows above marked "not proven",
-  "not claimed" and "does not hold", and the connections of `slack`, `notion` and `github` until
-  the follow-up changes, are outside Principle 1. A use of such a value after it left the node
-  (a password once it is typed into a page) is not recorded either.
-- **It does not control what a provider does.** If an API of a provider returns a credential in
-  another form, issues a new credential in a response, or opens access that lasts outside the
-  node (sharing a resource, a mail forwarding rule), the node cannot prevent it. A request to
-  such an API is in the credential log with its address.
+A guarantee can be checked only when its end is stated. This is where this one ends.
 
-The operator can also refuse to answer: a device reaches a node only through the operator
-domain. The device then does not get wrong records. It gets none, and the access log screen
-says that the records could not be read.
+- **Calls while a delegation is valid.** The structure does not stop the operator from sending
+  calls to a node while a delegation is valid: a node cannot tell such a call from one the user
+  asked for. Every such use is in the user's credential log, and the user decides how long a
+  delegation lasts and can turn it off.
+- **Being visible is not being seen.** What the operator does shows in the tags of this
+  repository and the public ledger, in the user's credential log, or, when the operator starts
+  an authorization of its own at a provider, in the user's browser: the structure guarantees
+  that it cannot be hidden there, not that someone reads a release or that the user opens the
+  access log. The operator can also leave a request of a device unanswered, since a device
+  reaches a node only through the operator domain: the device then shows that the records
+  could not be read, never a wrong list.
+- **What a provider does.** What a provider does with its own service is outside this
+  structure: a node cannot prevent an API that returns a credential in another form, issues a
+  new one, or opens access that lasts outside the node (sharing a resource, a mail forwarding
+  rule). A request to such an API is in the credential log with its address.
 
 ## Verify it yourself
 
@@ -239,6 +241,8 @@ proof records. [docs/build.md](docs/build.md) describes the build and its inputs
 | `egress/secret-access.tsv` | Every function of the node program that reads the bytes of a secret, with where what it read goes. `scripts/secret-access.sh --check` compares the list with the source |
 | `docs/` | [The formats](docs/protocol.md), [the calls a node takes](docs/node.md), [the build](docs/build.md) |
 
-## License
+## License and security
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).
+
+To report a security problem, write to `contact@pickle.com`.

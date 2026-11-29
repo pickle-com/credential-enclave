@@ -1,0 +1,46 @@
+{
+  "access_log": {
+    "values": [
+      "keys", "selected", "selected_current", "read_state", "read_text", "setting", "setting_read", "off_pending",
+      "days", "has_more", "older_state", "summary", "character_name", "character_name_subject"
+    ],
+    "actions": ["close", "back", "refresh", "load_older", "select_key", "set_delegation", "set_days"]
+  },
+  "key_create": {
+    "values": ["mode", "period_days", "character_name", "character_name_subject"],
+    "actions": ["confirm", "close", "back"]
+  },
+  "mail_app_password": {
+    "values": ["identity"],
+    "actions": ["submit", "close", "back"]
+  },
+  "key_transfer": {
+    "values": ["role", "stage", "code", "failure", "device"],
+    "actions": ["approve", "decline", "submit_code", "cancel", "close", "back"]
+  },
+  "vault_login": {
+    "values": [
+      "site", "username", "has_password", "has_totp", "made_by_vault", "revealed", "character_name",
+      "character_name_subject"
+    ],
+    "actions": ["save", "show_password", "hide", "close", "back"]
+  },
+  "vault_card": {
+    "values": [
+      "existing", "brand", "last4", "cardholder", "postal", "expiry", "has_value", "character_name",
+      "character_name_subject"
+    ],
+    "actions": ["save", "delete", "close", "back"]
+  },
+  "vault_secret": {
+    "values": [
+      "name", "label", "state", "one_time", "use", "sites", "any_site", "places", "source", "openable", "revealed",
+      "character_name", "character_name_subject"
+    ],
+    "actions": ["save", "show", "hide", "add_site", "remove_site", "delete", "close", "back"]
+  },
+  "vault_secret_add": {
+    "values": ["character_name", "character_name_subject"],
+    "actions": ["save", "close", "back"]
+  }
+}

@@ -1,0 +1,379 @@
+// The delegation of a key: the setting the device keeps, the commands to the nodes, the renewal,
+// the change of the setting, the turning off, and the requests that need a delegation at a node.
+
+// ---- The kept setting ----
+
+/** The kept setting of a key {setting, off_pending, period_days}, or null on a device that does
+ *  not know the setting of the delegation of that key. */
+function keptDelegation(keyId) {
+  return readStored("delegation." + keyId);
+}
+
+/** Whether the device knows that the delegation of the key is on: the kept setting is on and no
+ *  turning off of this device waits for its confirmation. Only such a device, and a device whose
+ *  user just pressed turning on or a period, makes a command that carries the user key. */
+function knowsOn(kept) {
+  return kept !== null && kept.off_pending === false && kept.setting !== null && kept.setting.state === "on";
+}
+
+/** Whether two settings (a setting or null: no record of a setting) are the same. */
+function sameSetting(a, b) {
+  if (a === null || b === null) return a === b;
+  return a.gen === b.gen && a.state === b.state && a.days === b.days;
+}
+
+/** Whether setting a leads setting b: the higher gen leads; with the same gen off leads on; with
+ *  both on the fewer days lead. A setting leads "no record of a setting". */
+function leads(a, b) {
+  if (a === null) return false;
+  if (b === null) return true;
+  if (a.gen !== b.gen) return a.gen > b.gen;
+  if (a.state !== b.state) return a.state === "off";
+  return a.state === "on" && a.days < b.days;
+}
+
+/** Changes the kept setting of a key to a setting the device learned from a value a verified node
+ *  signed (known: a setting, or null for no record of a setting) and publishes the values anew.
+ *  The program does not ask whether known is later than what it kept: a record of on turns into
+ *  off of the same gen when its time passes, and the setting is gone when the records are removed.
+ *  A device that never kept a setting of the key does not keep "no record" here: keepNoRecord is
+ *  the one place that does. */
+function follow(keyId, known) {
+  const kept = keptDelegation(keyId);
+  if (kept === null && known === null) return;
+  const next = {
+    setting: known === null ? null : { gen: known.gen, state: known.state, days: known.days },
+    off_pending: kept === null ? false : kept.off_pending,
+    period_days: kept === null ? FIRST_PERIOD_DAYS : kept.period_days,
+  };
+  if (known !== null && known.state === "on") next.period_days = known.days;
+  if (known === null || known.state === "off") next.off_pending = false;
+  writeStored("delegation." + keyId, next);
+  publishState();
+}
+
+// What the runtime remembers of each key, in memory only: running (the commands in progress),
+// started (a count that rises with every command that starts), gate (the commandGate: the commands
+// of one key run one after another), renewedAt (when the last renewal came to a result), settling
+// (the work of keepNoRecord in progress) and deadlineMs (the latest end of the delegation the
+// nodes stated in their answers to the last command; 0 when none stated one).
+const commandStates = new Map();
+
+function commandState(keyId) {
+  let state = commandStates.get(keyId);
+  if (state === undefined) {
+    state = { running: 0, started: 0, gate: Promise.resolve(), renewedAt: null, settling: null, deadlineMs: 0 };
+    commandStates.set(keyId, state);
+  }
+  return state;
+}
+
+/** Keeps "no record of a setting" for a key on a device that never kept a setting of it, after a
+ *  read by a verified node found no record (timeMs: the time that node wrote into the list). It is
+ *  the one place that does, and only for the key the account uses. What the user set before the
+ *  rebuilt structure is moved first (compatMigrate): nothing is kept while the earlier setting
+ *  could not be read or its command was not confirmed, so the next read does this again. */
+function keepNoRecord(key, timeMs) {
+  const state = commandState(key.keyId);
+  if (state.settling !== null) return state.settling;
+  const judged = judgedKey();
+  if (judged === null || judged.keyId !== key.keyId || keptDelegation(key.keyId) !== null) return Promise.resolve();
+  const work = (async function () {
+    const moved = await compatMigrate(key, timeMs);
+    if (moved === null || keptDelegation(key.keyId) !== null) return;
+    writeStored("delegation." + key.keyId, { setting: null, off_pending: false, period_days: moved.period_days });
+    publishState();
+  })();
+  state.settling = work.then(noop, noop).then(function () { state.settling = null; });
+  return state.settling;
+}
+
+// ---- The commands ----
+
+/** A random first_gen: an integer of at least 1 and below 2^52. */
+function randomGen() {
+  const bytes = bytesOf(native.randomBytes(7));
+  let value = bytes[0] & 0x0f;
+  for (let i = 1; i < 7; i += 1) value = value * 256 + bytes[i];
+  return value === 0 ? 1 : value;
+}
+
+/** The members every command begins with. base is {user_id, node, challenge, nonce}. */
+function commandHead(type, base, key) {
+  return {
+    v: 4, type: type, user_id: base.user_id, node: base.node, challenge: base.challenge, nonce: base.nonce,
+    sign_pk: key.signPk,
+  };
+}
+
+function renewCommand(key, base) {
+  return Object.assign(commandHead("renew", base, key), { log_pk: key.logPk, user_key: key.userKey });
+}
+
+function setCommand(key, base, seen, days, firstGen) {
+  return Object.assign(commandHead("set", base, key), {
+    log_pk: key.logPk, user_key: key.userKey,
+    seen: seen === null ? null : { gen: seen.gen, state: seen.state, days: seen.days },
+    days: days, first_gen: firstGen,
+  });
+}
+
+function offCommand(key, base, firstGen) {
+  return Object.assign(commandHead("off", base, key), { log_pk: key.logPk, name_key: key.nameKey, first_gen: firstGen });
+}
+
+/** The envelope of a command for one node: the command signed with the account signing key and
+ *  sealed so that only that node opens it. */
+function sealCommand(key, node, command) {
+  const payload = jsonBytes(command);
+  const sig = native.ed25519Sign(key.signSeed, b64u(concat(utf8("pickle.secure.v4.command\n"), payload)));
+  const signed = jsonBytes({ payload: b64u(payload), sig: sig });
+  const sealed = native.hpkeSeal({
+    kem: "x25519", kdf: "sha256", aead: "chacha20poly1305", recipientPublicKey: node.seal_pk,
+    info: b64u(utf8("pickle.secure.v4.command")), aad: b64u(utf8(node.node)), plaintext: b64u(signed),
+  });
+  return { v: 4, node: node.node, enc: sealed.enc, ct: sealed.ciphertext };
+}
+
+/** The answer of a node to one command sent, or null: the signature verifies with the signing
+ *  public key of the node verified, the nonce is the one of the command, the node and the key_id
+ *  are those of the command, and the members have their forms. */
+function readReply(carried, one, keyId) {
+  const reply = openSigned(member(carried, "reply"), one.node.sign_pk, "pickle.secure.v4.reply\n");
+  if (reply === null || reply.type !== "reply" || reply.command !== one.type || reply.nonce !== one.nonce ||
+      reply.node !== one.node.node || reply.key_id !== keyId) {
+    return null;
+  }
+  if (typeof reply.ok !== "boolean" || typeof reply.code !== "string" || typeof reply.setting_read !== "boolean" ||
+      !(reply.setting === null || isSetting(reply.setting)) ||
+      !Number.isSafeInteger(reply.deadline_ms) || reply.deadline_ms < 0) {
+    return null;
+  }
+  return reply;
+}
+
+/** The work of sendCommands inside the gate of the key. */
+async function carryCommands(key, make, turn, guard) {
+  const ended = function (failure) { return { replies: [], stated: "unknown", failure: failure }; };
+  if (guard !== undefined && guard !== null) {
+    const refused = guard();
+    if (refused !== null) return ended(refused);
+  }
+  let listed = null;
+  try {
+    listed = await api("POST", "/api/secure/v4/nodes", {}, null, NODES_TIMEOUT_MS, turn);
+  } catch (error) {
+    return ended(failureCode(error));
+  }
+  const userId = listed.user_id;
+  if (typeof userId !== "string" || userId === "") return ended("unavailable");
+  const sent = [];
+  const taken = new Set();
+  for (const item of Array.isArray(listed.nodes) ? listed.nodes : []) {
+    if (!isObject(item) || typeof item.route !== "string" || typeof item.challenge !== "string") continue;
+    let node = null;
+    try {
+      node = verifyNode(item.material);
+    } catch (error) {
+      node = null;
+    }
+    if (node === null || taken.has(node.node)) continue;
+    taken.add(node.node);
+    const nonce = native.randomBytes(16);
+    const command = make({ user_id: userId, node: node.node, challenge: item.challenge, nonce: nonce });
+    sent.push({ route: item.route, node: node, nonce: nonce, type: command.type, envelope: sealCommand(key, node, command) });
+  }
+  if (sent.length === 0) return ended("node_unverified");
+  // The backend carries at most eight commands in one request.
+  const groups = [];
+  for (let at = 0; at < sent.length; at += 8) groups.push(sent.slice(at, at + 8));
+  const outcomes = await Promise.all(groups.map(function (group) {
+    return settled(api("POST", "/api/secure/v4/commands", {
+      commands: group.map(function (one) { return { route: one.route, envelope: one.envelope }; }),
+    }, null, COMMAND_TIMEOUT_MS, turn));
+  }));
+  const replies = [];
+  groups.forEach(function (group, index) {
+    const outcome = outcomes[index];
+    const carried = outcome.ok && Array.isArray(outcome.value.replies) ? outcome.value.replies : [];
+    group.forEach(function (one, at) {
+      const reply = readReply(carried[at], one, key.keyId);
+      if (reply !== null) replies.push(reply);
+    });
+  });
+  let stated = "unknown";
+  let deadline = 0;
+  for (const reply of replies) {
+    if (reply.ok === true && reply.deadline_ms > deadline) deadline = reply.deadline_ms;
+    if (reply.setting_read !== true) continue;
+    if (stated === "unknown" || leads(reply.setting, stated)) stated = reply.setting;
+  }
+  if (replies.length > 0) commandState(key.keyId).deadlineMs = deadline;
+  if (stated !== "unknown") follow(key.keyId, stated);
+  return { replies: replies, stated: stated, failure: null };
+}
+
+/** Sends one command to every node of the assignment of the account that verifies. make(base)
+ *  returns the command for one node from {user_id, node, challenge, nonce}. The work holds the
+ *  gate of the key; guard, when given, is asked once the gate is held and names the failure that
+ *  ends the work before a request is sent. Returns {replies, stated, failure}: replies are the
+ *  answers that passed the checks, stated the setting that leads among the answers that read the
+ *  setting (a setting, null for no record of a setting, or "unknown"), failure the name of what
+ *  ended the work before a command was sent, or null. The kept setting follows stated. This
+ *  function throws no failure. Which node answered is not kept. */
+async function sendCommands(key, make, turn, guard) {
+  const state = commandState(key.keyId);
+  state.started += 1;
+  state.running += 1;
+  const run = state.gate.then(function () { return carryCommands(key, make, turn, guard); });
+  const over = function () { state.running -= 1; };
+  state.gate = run.then(over, over);
+  try {
+    if (turn === undefined || turn === null) return await run;
+    return await within(Math.max(0, turn.remaining()), run);
+  } catch (error) {
+    return { replies: [], stated: "unknown", failure: failureCode(error) };
+  }
+}
+
+/** The guard of a command that carries the user key by itself (a renewal): the device knows that
+ *  the delegation of the key is on at the time the command is made. */
+function renewGuard(key) {
+  return function () { return knowsOn(keptDelegation(key.keyId)) ? null : "delegation_off"; };
+}
+
+function sendRenew(key, turn) {
+  return sendCommands(key, function (base) { return renewCommand(key, base); }, turn, renewGuard(key));
+}
+
+function sendOff(key, turn) {
+  const firstGen = randomGen();
+  return sendCommands(key, function (base) { return offCommand(key, base, firstGen); }, turn);
+}
+
+/** A turn of limitMs that ends no later than the turn it is part of. */
+function innerTurn(limitMs, turn) {
+  return newTurn(turn === undefined || turn === null ? limitMs : Math.min(limitMs, Math.max(0, turn.remaining())));
+}
+
+// ---- The renewal ----
+
+/** The renewal of the delegation of the key the account uses, at an app that came to the screen.
+ *  A device on which a turning off waits for its confirmation sends the off command once, every
+ *  time. A device that does not know that the delegation is on reads the setting from the list of
+ *  the setting records first, with a request that carries no user key, and ends unless that
+ *  setting is on. Then the renew command goes to every verified node of the assignment. A renewal
+ *  that came to a result is not repeated within RENEW_INTERVAL_MS; one that did not is tried at
+ *  the next event. */
+async function renew(key) {
+  if (appState().foreground !== true) return;
+  const state = commandState(key.keyId);
+  const kept = keptDelegation(key.keyId);
+  if (kept !== null && kept.off_pending) {
+    await sendOff(key);
+    return;
+  }
+  const now = native.nowMs();
+  if (state.renewedAt !== null && now >= state.renewedAt && now - state.renewedAt < RENEW_INTERVAL_MS) return;
+  if (!knowsOn(kept)) {
+    const read = await readSetting(key);
+    if (!read.read) return;
+    const after = keptDelegation(key.keyId);
+    // A setting that was just moved went out as a set command, which placed the delegation. A
+    // device that still keeps nothing reads again at the next event.
+    if (read.moved || read.setting === null || read.setting.state !== "on" || !knowsOn(after)) {
+      if (after !== null) state.renewedAt = native.nowMs();
+      return;
+    }
+  }
+  const sent = await sendRenew(key);
+  if (sent.replies.length > 0) state.renewedAt = native.nowMs();
+}
+
+/** Sends the off command for every other master key of the device whose turning off waits for its
+ *  confirmation. The key the account uses is the work of renew. */
+async function resendOffs(judged) {
+  for (const key of deviceKeys()) {
+    if (judged.key !== null && key.keyId === judged.key.keyId) continue;
+    const kept = keptDelegation(key.keyId);
+    if (kept !== null && kept.off_pending) await sendOff(key);
+  }
+}
+
+// ---- The change of the setting and the turning off ----
+
+/** Turns the delegation of a key on for days (1 to 30), by an operation of the user. seen is the
+ *  setting the screen the user operated was showing (null: no record of a setting). Returns
+ *  {setting, changed: true} when the setting that leads among the answers is the one this command
+ *  sets; change_unconfirmed when no answer stated a setting (the program does not send the command
+ *  again by itself); setting_changed when another setting leads, which the kept setting follows. */
+async function changeSetting(key, days, seen, turn) {
+  const own = innerTurn(CHANGE_DEADLINE_MS, turn);
+  const kept = keptDelegation(key.keyId);
+  if (kept !== null && kept.off_pending) {
+    writeStored("delegation." + key.keyId, { setting: kept.setting, off_pending: false, period_days: kept.period_days });
+  }
+  const firstGen = randomGen();
+  const sent = await sendCommands(key, function (base) { return setCommand(key, base, seen, days, firstGen); }, own);
+  const target = { gen: seen === null ? firstGen : seen.gen + 1, state: "on", days: days };
+  if (sent.stated === "unknown") throw fail("change_unconfirmed", sent.failure === null ? "" : sent.failure);
+  if (!sameSetting(sent.stated, target)) throw fail("setting_changed");
+  return { setting: target, changed: true };
+}
+
+/** Turns the delegation of a key off. The device keeps that the user pressed it before a command
+ *  leaves, and from then on makes no command that carries the user key of that key. Returns
+ *  {confirmed}: whether an answer of a node stated that off is recorded. The delegations the
+ *  nodes of the structure before the rebuild hold are revoked as well (compatRevokeEarlier). */
+async function turnOff(key, turn) {
+  const own = innerTurn(CHANGE_DEADLINE_MS, turn);
+  const kept = keptDelegation(key.keyId);
+  writeStored("delegation." + key.keyId, {
+    setting: kept === null ? null : kept.setting, off_pending: true,
+    period_days: kept === null ? FIRST_PERIOD_DAYS : kept.period_days,
+  });
+  publishState();
+  compatRevokeEarlier(key).then(noop, noop);
+  const sent = await sendOff(key, own);
+  return { confirmed: sent.stated !== "unknown" && (sent.stated === null || sent.stated.state === "off") };
+}
+
+// ---- The requests that need a delegation at a node ----
+
+/** Passes when the device knows that the delegation of the key is on, after reading the setting
+ *  when it does not. Otherwise delegation_off when the device knows a setting that is not on (or
+ *  that no setting is recorded), unavailable when it could not learn the setting, and the failure
+ *  of the read when the list could not be read. So a user who turned the delegation off learns it
+ *  before entering a value. */
+async function ensureOn(key, turn) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const kept = keptDelegation(key.keyId);
+    if (knowsOn(kept)) return;
+    if (kept !== null && kept.off_pending) throw fail("delegation_off");
+    const read = await readSetting(key, turn);
+    if (!read.read) throw fail(read.failure);
+    // A read a command overlapped is not followed; the setting is read once more.
+    if (read.followed) break;
+  }
+  const kept = keptDelegation(key.keyId);
+  if (knowsOn(kept)) return;
+  // A device that still keeps nothing did not learn the setting (what the user set before the
+  // rebuild could not be moved yet): that is no delegation the user turned off.
+  throw fail(kept === null ? "unavailable" : "delegation_off");
+}
+
+/** Sends a request that a node handles only with a delegation of the key. When the backend
+ *  answers 409 grant_required, the renew command goes out once (the interval of renew does not
+ *  apply) and the request is sent once more. */
+async function withGrant(key, request, turn) {
+  try {
+    return await request();
+  } catch (error) {
+    if (!(failureCode(error) === "grant_required" && error.status === 409)) throw error;
+  }
+  const sent = await sendRenew(key, turn);
+  if (!knowsOn(keptDelegation(key.keyId))) throw fail("delegation_off");
+  if (sent.failure !== null) throw fail(sent.failure);
+  if (sent.replies.length > 0) commandState(key.keyId).renewedAt = native.nowMs();
+  return await request();
+}

@@ -29,9 +29,11 @@ Every release has two files beside what it is:
 A release is accepted by a device and by a node only with two things: its proof, and an
 **operator signature** for the environment. The workflows make the proof. They make no operator
 signature: the operator signing keys are not at GitHub. A person makes one for each release and
-environment with `scripts/operator-sign.sh`, which signs only the release statement that
-`credential-enclave-verify` returned for the proof. [protocol.md](protocol.md) defines the
-statement, the verification of a proof and the operator signature.
+environment with `scripts/operator-sign.sh`. The script signs only the release statement that
+`credential-enclave-verify` returned for the proof, and only when that statement names the
+commit that is checked out on the machine of the signer: what is approved is a commit a person
+read there. [protocol.md](protocol.md) defines the statement, the verification of a proof and
+the operator signature.
 
 ## The build of a node release
 

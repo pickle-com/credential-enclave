@@ -39,8 +39,8 @@ HKDF is HKDF-SHA256 (RFC 5869), and "salt = none" is the salt of length zero. A 
 receives the master key. It receives the user key and the two public keys (`sign_pk`, `log_pk`)
 from the device.
 
-A node makes two key pairs when it boots, inside the enclave: an Ed25519 signing key and an
-X25519 sealing key. Both live as long as the node process.
+A node makes two key pairs when its process starts, inside the enclave: an Ed25519 signing key
+and an X25519 sealing key. Both live as long as the node process.
 
 Encryption that only its recipient opens is HPKE (RFC 9180) in base mode, one message per seal,
 with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305 (`seal.rs`). A seal is `enc`
@@ -362,10 +362,30 @@ content   = enc (32 bytes) || ct
                        info = UTF-8("pickle.secure.v4.log-body"), aad = no bytes
 ```
 
-An event is a JSON object with `t` (the name of its kind) and `time_ms`. A record states 1 to
-128 events, and a content is at most 1,048,576 bytes. A reader passes over the keys of an event
-it does not know, and shows an event of a kind it does not know by its kind and its time. So a
-node release can add kinds and keys without a change of the format number.
+An event is a JSON object with `t` (the name of its kind) and `time_ms` (the node time at which
+the node made the event). The event of a call that opens or makes a credential record holds
+`record_id`. A record states 1 to 128 events, and a content is at most 1,048,576 bytes. A reader
+passes over the keys of an event it does not know, and shows an event of a kind it does not
+know by its kind and its time. So a node release can add kinds and keys without a change of the
+format number.
+
+A caller can state what a call is for in a text of at most 256 characters. The node cannot
+check that text, so it writes it into the one key `context` of the event. Every other value of
+an event is one the node verified itself, so a reader of the log can show the two apart.
+
+| `t` | Made by | Keys besides `t`, `time_ms`, `record_id` and `context` |
+| --- | --- | --- |
+| `setting` | the commands `set`, `off` and `renew` (a record of the family `s`) | `gen`, `state`, `days` (the values of the name), `cause` (`set`, `off` or `renew`) |
+| `provider_request` | `forward`, `forward/batch` | `provider`, `definitions` (the tag of the definition release the call used), `definitions_sha256`, `method`, `host`, `path`, `query`, `body_bytes`, `body_sha256` |
+| `token_exchange` | `oauth/complete` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the token address). `record_id` is the id of the record the node is about to make |
+| `token_merge` | `oauth/merge` | `provider`, `definitions`, `definitions_sha256`, `previous_record_id` |
+| `token_refresh` | `refresh` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the token address) |
+| `token_revoke` | `revoke` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the revocation address), `sent` (whether the node sends a request to it) |
+| `mail_request` | the mail calls | `provider`, `action` (`verify`, `folders`, `search`, `read` or `submit`), `host`, `port`, `recipients` (the number of addresses a `submit` goes to) |
+
+The calls of the vault make events of their own kinds, by the same rules: among them
+`secret_release` and `totp_code` (a value or a code handed out for a web page, with the origin
+the caller stated) and `secret_request` (a value handed on for one HTTP request).
 
 **The setting of a delegation** at a time is computed from every setting record of the key:
 without a record the key has no setting and its delegation is off. Otherwise the setting of the
@@ -414,22 +434,134 @@ token as a record encrypted under that key.
 
 ## Provider definitions (`definitions.rs`)
 
-`definitions/definitions.json` names, for each provider, how a node begins and completes an
-authorization with it, how it refreshes and revokes a token, and the addresses a token may be
-sent to: hosts, path prefixes and suffixes, denied paths and methods. A node sends an OAuth
-token to no address the definitions do not name for that provider. A node takes definition
-bytes only with the proof of a definition release whose `sha256` is the SHA-256 of those bytes
-and with an operator signature for its env, and only when the bytes keep every rule of the
-definitions. A definition file is at most 262,144 bytes.
+`definitions/definitions.json` is one JSON object. Each key is the name of a provider and each
+value its definition: how a node begins and completes an authorization with that provider, how
+it refreshes and revokes a token, how it puts a token into a request, and the addresses a
+request with a token may go to. This is the definition of `google_workspace`, with `public`,
+`id_token_claims` and `api` cut short:
+
+```json
+{"google_workspace": {
+   "client": "static",
+   "authorize": {"url": "https://accounts.google.com/o/oauth2/v2/auth", "fixed": [],
+                 "allowed": ["scope", "access_type", "prompt", "include_granted_scopes", "login_hint"],
+                 "key_param": ""},
+   "scope_param": "scope",
+   "scope_delimiter": " ",
+   "pkce": "S256",
+   "token": {"url": "https://oauth2.googleapis.com/token", "client_auth": "body", "body": "form",
+             "headers": [], "bearer": "", "fixed": [], "ok_field": ""},
+   "token_container": "",
+   "revoke": {"url": "https://oauth2.googleapis.com/revoke", "client_auth": "none", "bearer": ""},
+   "inject": {"header": "Authorization", "prefix": "Bearer ", "paths": ["access_token"]},
+   "public": [{"path": "scope", "type": "string", "max": 8192}, {"path": "expires_in", "type": "integer"}],
+   "id_token_claims": [{"path": "email", "type": "string", "max": 320}],
+   "api": [{"host": "gmail.googleapis.com", "prefixes": ["/gmail/v1/", "/upload/gmail/v1/"], "exact": []},
+           {"host": "sheets.googleapis.com", "prefixes": ["/v4/spreadsheets"], "exact": [],
+            "encoded_slash": true}]}}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `client` | `static` or `dynamic`. `static` is a client the operator registered at the provider, and a call carries its id and its secret. `dynamic` is a client without a secret, and a call carries its `client_id` |
+| `authorize.url` | the authorization address |
+| `authorize.fixed` | `[name, value]` pairs the node always puts into the authorization address |
+| `authorize.allowed` | the names of the parameters whose value the caller may set |
+| `authorize.key_param` | the name of the parameter that carries the `publishable_key` of a call, or the empty string |
+| `scope_param`, `scope_delimiter` | the name of the parameter that carries the scope, and the text between its values |
+| `scopes` | optional: the scope values a caller may ask for. Without it the node does not judge scope values |
+| `pkce` | `S256` or `none`: whether the authorization of the provider uses PKCE |
+| `token.url` | the token address |
+| `token.client_auth` | how the client is stated at the token address: `body` (`client_id` and `client_secret` in the body), `basic` (HTTP Basic) or `none` (`client_id` in the body only) |
+| `token.body` | the form of the body sent to the token address: `form` or `json` |
+| `token.headers` | `[name, value]` pairs of headers of the request to the token address |
+| `token.bearer` | `publishable_key` or the empty string. With `publishable_key` the request to the token address carries `Authorization: Bearer` and the `publishable_key` of the call |
+| `token.fixed` | `[name, value]` pairs the node always puts into the body sent to the token address |
+| `token.ok_field` | when not empty: a response of status 200 whose value of that name is `false` is a failure |
+| `token_container` | when not empty: the tokens of a token response are inside the object of that name |
+| `revoke` | the revocation address, `{"url", "client_auth", "bearer"}`, or null for a provider without one |
+| `inject` | how `forward` puts the credential into a request: one rule or a list of rules `{"host", "header", "prefix", "basic_user", "paths"}`, where `host` and `basic_user` are optional |
+| `public`, `id_token_claims` | the values a node takes out of a token response and gives out as public fields: `{"path", "type", "max"}` |
+| `api` | the addresses a request with a token of this provider may go to: rules `{"host", "prefixes", "exact"}` with the optional keys `encoded_slash`, `denied` and `suffixes` |
+
+`forward` uses the first rule of `inject` whose `host` is absent, empty or the host of the
+request. The name of the credential header is `header` of that rule. Its value is `prefix`
+followed by the value of the first of `paths` that is a text that is not empty in the token
+object, or, for a rule with a `basic_user`, `Basic ` followed by the standard base64 of
+`basic_user + ":" + that text`.
+
+A node takes definition bytes only when they keep every rule below. It refuses bytes that break
+one as a whole (`not_allowed`). The rules are in the source of the node program, so they are
+tied to the measurement of a node.
+
+- The bytes are one UTF-8 JSON object with at most 32 arrays and objects inside one another,
+  no object names a key twice, and the file is at most 262,144 bytes. The name of a provider
+  keeps the rule of names and is not `naver_mail`, the name the node source uses for the mail
+  service.
+- A definition holds no key the table does not name, in any of its objects.
+- The authorization address, the token address and the revocation address have the form
+  `https://host/path`: a lower-case DNS name without user information, port, query or fragment.
+- The `token.client_auth` of a definition whose `client` is `dynamic` is `none`.
+- The token address and the revocation address cannot be reached by the `api` rules of the
+  same definition. Otherwise `forward` could send a request there and return a response with a
+  new token to its caller.
+- No name of `authorize.allowed` is a name the node sets itself: `response_type`, `client_id`,
+  `redirect_uri`, `state`, `code_challenge`, `code_challenge_method`, the names of
+  `authorize.fixed` and `authorize.key_param`.
+- `header` of an `inject` rule is a name of HTTP token characters, and `paths` holds one path
+  or more. Exactly one of `prefix` and `basic_user` is not empty, and `basic_user` holds no
+  `:`. The `host` of a rule is one of the hosts of `api`, a rule without a `host` is the last
+  of the list, and every host of `api` has a rule that applies to it.
+- `type` of an element of `public` and of `id_token_claims` is `string`, `integer` or
+  `boolean`. A `string` has a `max` from 1 to 8,192, and the other types have none. The last
+  key of a path of `public` is not `access_token`, `refresh_token` or `id_token`, and no path
+  of `public` is a path of `inject`. No list names a path twice, and no path is the front of
+  another.
+- `host` of an `api` rule is a lower-case DNS name and occurs once in a definition. The paths
+  of `prefixes`, `exact`, `suffixes` and `denied` begin with `/`. A path of `denied` lies under
+  one of the `prefixes` of its rule, is written in lower case, and holds neither `;` nor a
+  percent escape. A rule whose `encoded_slash` is true has neither `suffixes` nor `denied`.
+
+A provider whose authorization or whose requests work in a way these keys cannot state cannot
+be written as a definition: adding it takes a node release that implements that way first.
+
+A node takes definition bytes with the proof of a definition release whose `sha256` is the
+SHA-256 of those bytes and with an operator signature for its env. A call that uses a token
+names the definitions it is to be handled by with `definitions_sha256`.
 
 ## Vault values (`vault.rs`)
 
-A **named secret** is a vault value with the places it may be used at: a list of hosts
-(`sites`) and a list of slots (`slots`). A slot is `field` (the value is typed into a web page)
-or a place of an HTTP request (a header, a query parameter, a form field, a JSON string, a part
-of the path, or one half of the credentials of HTTP Basic). The plaintext of a record of kind
-`vault_secret` holds the value, its name, its hosts, its slots and its source (`device` or
-`operator`).
+A **named secret** is one secret value under a name. Its value is bound to where it may be
+used: the hosts it may go to (`sites`) and the places it is put into (`slots`). Both are part
+of the plaintext of its record, so whoever cannot encrypt under the user key cannot change
+them. The plaintext of a record of kind `vault_secret` is:
+
+```text
+{"value":"...","name":"OPENAI_API_KEY","sites":["api.openai.com"],"slots":["header:authorization"],"source":"device","pad":"..."}
+```
+
+`source` is `device` for a record the secure program made of a value the user entered, and
+`operator` for a record a node made of a value the operator domain handed it. `pad` is a text
+the secure program adds so that the length of the plaintext is one of a few steps. A node does
+not read it. `sites` holds 1 to 8 hosts and `slots` 1 to 4 slots.
+
+| Slot | Where the value goes |
+| --- | --- |
+| `field` | an input field of a web page. The process that received the value types it there |
+| `header:<name>` | inside the value of the request header `<name>`: 1 to 64 characters of `a` to `z`, `0` to `9` and `-`, and no header a node of the role `send` drops or refuses |
+| `query:<name>` | the whole value of the query parameter `<name>`: 1 to 64 characters of ASCII letters, digits, `-`, `.`, `_` and `~` |
+| `form:<name>` | the whole value of the field `<name>` of an `application/x-www-form-urlencoded` body |
+| `json:<name>` | a string member of a JSON body. The name is the object keys to that member joined by `.`, at most 64 bytes |
+| `path` | inside the path of the request |
+| `basic:user`, `basic:password` | the whole user-id, or the whole password, of the HTTP Basic credentials of the `Authorization` header |
+
+A value has either the one slot `field` or slots of a request, never both, so which of the two
+kinds of use a value has does not depend on the call that asks for it.
+
+The grammar of names, hosts and slots is implemented in three places that give the same
+verdict on the same input: the `protocol` crate, the secure program and the backend. The
+verdict of a node decides the use of a value. The other two tell a user and the agent of a
+wrong form before a node is reached.
 
 - **A value typed into a web page**, and a code computed from a TOTP seed, leave a node sealed
   to a key the caller named for that one call: HPKE with the info
