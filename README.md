@@ -88,6 +88,10 @@ operator domain                               node (AWS Nitro Enclave, state in 
   node directly and go only to the addresses the public provider definitions name for that
   provider. A vault value an HTTP request carries goes only to the host it is bound to. The
   caller of a node cannot choose where a credential goes.
+- **The agent's model is not given a vault value.** Its tools take the name of a vault item.
+  The code that fills a form or sends a request puts the value in. That code is part of
+  Pickle's backend, which is not in this repository: this line describes it, and this source
+  does not show it.
 - **A node records a use before the use.** Before it uses a credential, the node writes a record
   of that use to the log store, with a retention the operator cannot shorten or remove (S3
   Object Lock in compliance mode, 365 days), over a TLS connection that ends inside the node. It
@@ -112,9 +116,8 @@ the guarantee: where a row does not say "proven", this design does not claim it.
 
 **Principle 2 holds for every row**, for every use that passes a node. The values of the last
 two rows are stored and used by the same path as the others: they are encrypted under the user
-key and opened only inside a node, a value that is typed into a page is handed, sealed, to the
-process that types it and is not put into the input of the agent's model, and each use is
-recorded before it happens.
+key and opened only inside a node, a value that is typed into a page is handed out only sealed
+to the process that types it, and each use is recorded before it happens.
 
 The proof rests on the following, and on nothing else:
 
@@ -142,8 +145,7 @@ The proof rests on the following, and on nothing else:
   connection method of all three gives the registered client itself access to the user's
   resources, so the operator, who owns that client, can get that access without the node.
 - **The source of the app.** It is not public yet. Until it is, "the app is a build of
-  published source" is an assumption, and an app that is not the published one could give out
-  the master key.
+  published source" is an assumption this design makes, not something a reader can check.
 
 ## What it does not guarantee
 
