@@ -24,7 +24,11 @@
 //                          after the screen opened; a screen that is still open after the last
 //                          one is closed with the action close
 //   --return ADDRESS       what the authentication window returns (null without it: the user
-//                          closed the window)
+//                          closed the window). With the word ask the command prints the address
+//                          the program opens and waits for one line of the standard input: the
+//                          address the window returned, or an empty line for a window the user
+//                          closed. The program then asks the backend whether the authorization
+//                          ended, so an authorization finished in a browser counts
 //   --no-start             do not send the start event before the procedures
 //   --verbose              print the requests and the log lines of the program
 //
@@ -32,6 +36,7 @@
 // The command prints one JSON line for every procedure and ends with the status 1 when one failed.
 import fs from "node:fs";
 import process from "node:process";
+import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import { assemble, readScreenFiles } from "../build.mjs";
@@ -155,9 +160,17 @@ async function main() {
     else device.keyStore.set(name, kept.keys[name]);
   }
   device.state = kept.state || {};
-  device.webAuth = (args) => {
+  device.webAuth = async (args) => {
     console.error("the program opens the authentication window at " + args.url);
-    return options.back;
+    if (options.back !== "ask") return options.back;
+    console.error("finish it in a browser, then enter the address it returned (or an empty line):");
+    const lines = readline.createInterface({ input: process.stdin });
+    const line = await new Promise((resolve) => {
+      lines.once("line", resolve);
+      lines.once("close", () => resolve(""));
+    });
+    lines.close();
+    return line.trim() === "" ? null : line.trim();
   };
   let source = null;
   if (options.source !== null) source = fs.readFileSync(options.source, "utf8");

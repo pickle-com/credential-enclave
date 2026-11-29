@@ -274,6 +274,12 @@ test("the setting is changed on the access log screen, and the screen follows wh
   // The rows of the setting records are read anew after an operation.
   assert.deepEqual(rowsOf(screen).map((row) => row.kind), ["access_on", "access_off", "access_on", "access_on"]);
   assert.equal(screen.values.setting_read, true);
+  // On such a build no procedure changes the setting: an ordinary screen cannot turn the delegation on.
+  const sent = world.commands.length;
+  for (const name of ["set_delegation", "set_grant_days", "reset_key", "store_secret", "approve_transfer"]) {
+    assert.equal(await failureOf(device.call(name, { enabled: true, days: 30 })), "unknown_procedure");
+  }
+  assert.equal(world.commands.length, sent);
 });
 
 test("an operation another device overtook ends as setting_changed and shows the setting of the answer", async () => {
