@@ -1,11 +1,11 @@
-//! What a panic of the host program ends (enclave.md section 9, the Faults row).
+//! What a panic of the host program ends.
 //!
 //! The enclave ends with the host program: the end of the first process of the container ends
 //! `nitro-cli` and the enclave with it, and the delegations the node held are gone. So the
 //! host program is built to unwind on a panic (the release profile), and a panic ends the
 //! smallest part of the program that it can:
 //!
-//! - **One connection.** Every connection of the two relays and of the status surface is
+//! - **One connection.** Every connection of the two relays and of the status server is
 //!   served on a task of its own. A panic there ends that task: its two streams are closed,
 //!   and what the task held (a place of its relay, a buffer) is given back by the values that
 //!   hold it. The node and the caller see a connection that failed.
@@ -57,10 +57,10 @@ pub fn report() {
 /// that returns, and a task that is dropped when the runtime ends, end nothing.
 ///
 /// The host program runs these tasks this way (`main.rs`): its main task, the three tasks
-/// that accept connections (the two relays and the status surface), the watch of the enclave
-/// and the task that sends the operator configuration. Without one of them the pod would go
-/// on with a node nobody reaches, a node that reaches nothing, an enclave whose end nobody
-/// notices, or a node without its configuration.
+/// that accept connections (the two relays and the status server), the watch of the node and
+/// the task that keeps the node supplied with the credentials of the log store. Without one
+/// of them the pod would go on with a node nobody reaches, a node that reaches nothing, a node
+/// whose end nobody notices, or a node that stores no record.
 pub fn vital<F: Future>(task: F) -> Vital<F> {
     Vital(Box::pin(task))
 }

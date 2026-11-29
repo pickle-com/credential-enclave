@@ -1,4 +1,4 @@
-//! The memory of the parent container (enclave.md 9.2): the gauge of its socket buffers.
+//! The memory of the container of the host program: the gauge of its socket buffers.
 //!
 //! The kernel charges the receive queues and the send queues of the TCP sockets of the host
 //! program to the memory of its container. That memory is no memory of the process: it is the

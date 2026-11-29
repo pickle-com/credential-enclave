@@ -1,68 +1,49 @@
-//! The host program of the credential enclave (enclave.md section 9).
+//! The host program of the credential enclave: the process that runs in the pod of a node.
 //!
-//! ```text
-//! credential-enclave-host
-//! credential-enclave-host drain
-//! ```
+//! The host program starts the node and moves the bytes between the node and the outside. It
+//! is a process of the operator domain. What it moves that is secret is covered by TLS or by an
+//! encryption only its recipient opens, so nothing a node guarantees depends on what the host
+//! program does. A host program that does not do its work keeps the node from taking calls.
 //!
-//! The host program runs in the parent pod of a Nitro enclave. Without an argument it
+//! In its order, the host program
 //!
-//! 1. starts the enclave from the enclave image file of its container image, with the memory
-//!    the environment gives it (`launch`);
-//! 2. relays TCP 8080 to the listener of the node, vsock 16:8080 (`relay`);
-//! 3. relays the outbound connections of the node, vsock port 8443, to port 443 of the hosts of
-//!    the provider definitions and of the log store, for a node of the reserve role to port
-//!    443 of the host of the log store alone, and for a node of the forward role to port 443
-//!    of any host at a public address (`egress`);
-//! 4. sends the operator configuration to the node once the node answers: the client values
-//!    and the log store of a node of the delegation role, the role and the log store of a
-//!    node of the reserve role, or the role of a node of the forward role (`config`);
-//! 5. reports the state of the node, the life of the enclave and the counts of the two relays
-//!    on TCP 9091, `/healthz`, `/livez` and `/metrics` (`health`), and keeps the ready mark of
-//!    the pod there: the backend sets it with `POST /ready` once the node of a pod of the
-//!    delegation role or of the reserve role holds what it has to hold, the host program
-//!    sets it itself once the node of a pod of the forward role took its role, and the
-//!    readiness probe of the pod reads it with `/readyz` (`ready`);
-//! 6. watches the enclave with `nitro-cli describe-enclaves` every 10 seconds (`watch`): when
-//!    the enclave ended on its own, it asks the backend to collect what is left, ends the
-//!    enclave and exits with a status that is not 0, so that the container runtime starts it
-//!    again with a new enclave;
-//! 7. on SIGTERM logs the enclaves `nitro-cli` describes and lets the node hand on and finish
-//!    what must not end with it, then ends the enclave (`launch`). From the signal on the pod
-//!    is not ready (`ready`). It closes the node, so that the node begins no further use of a
-//!    credential. In a pod of the delegation role or of the reserve role it then asks the
-//!    backend to collect the state of the node and waits for a time that grows with the
-//!    delegations of the node (`drain`). In a pod of each of the three roles it waits for the
-//!    calls the node is in the middle of, makes the inbound relay take no further connection,
-//!    and waits for the connections of callers the relay holds (`calls`): no caller reaches
-//!    the pod while its enclave ends.
+//! 1. reads its settings from the environment ([`settings`]). A variable that is missing or
+//!    does not have its form ends the program with a status that is not 0 and one line that
+//!    names the variable;
+//! 2. starts the node (`launch`): in the envs `prod`, `dev` and `alpha` an enclave from the
+//!    enclave image file of its container image, with the vCPUs and the memory of its
+//!    settings, and in the env `local` the node program as a child process;
+//! 3. relays the outbound connections of an enclave, vsock port 8443, to internet addresses
+//!    (`egress`);
+//! 4. gives the node its boot values once it answers (`boot`), and from then on the
+//!    credentials of the log store when the node is of the role `call` or `reserve`
+//!    (`credentials`);
+//! 5. relays TCP `0.0.0.0:8080` to the listener of the node (`relay`): vsock `16:8080` of an
+//!    enclave, TCP `127.0.0.1:8081` of a development node;
+//! 6. answers the probes of the pod and the metrics on TCP 9091 (`status`);
+//! 7. watches the node (`watch`): when the node ended on its own, the host program ends what
+//!    is left of it and exits with a status that is not 0, so that the container starts again
+//!    with a new node;
+//! 8. on a termination signal lets the node finish what it is in the middle of, ends it and
+//!    exits with the status 0 (`shutdown`).
 //!
-//! With the argument `drain` it makes the shutdown collection call of step 7 alone, logs its
-//! outcome and ends with the status 0 whatever the outcome: the pre-stop hook of the pod runs
-//! it before the termination signal reaches the host program.
+//! | Variable | Meaning |
+//! | --- | --- |
+//! | `CREDENTIAL_ENCLAVE_ENV`, `CREDENTIAL_ENCLAVE_ROLE` | the env (`prod`, `dev`, `alpha` or `local`) and the role (`call`, `reserve` or `send`) of the boot values |
+//! | `CREDENTIAL_ENCLAVE_LOG_NAME`, `CREDENTIAL_ENCLAVE_LOG_REGION`, `CREDENTIAL_ENCLAVE_LOG_ACCOUNT`, `CREDENTIAL_ENCLAVE_LOG_BUCKETS` | the log store of the boot values |
+//! | `CREDENTIAL_ENCLAVE_SLOTS` | `slots` of the boot values: the calls that use a credential the node handles at once |
+//! | `CREDENTIAL_ENCLAVE_CPU_COUNT`, `CREDENTIAL_ENCLAVE_MEMORY_MIB` | the vCPUs and the memory (MiB) of the enclave. Read when the env is not `local` |
+//! | `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_REGION` | the IAM role the credentials of the log store are fetched for, the file of the token of the service account of the pod, and the region of AWS STS. Read when the env is not `local` and the role is `call` or `reserve` |
+//! | `CREDENTIAL_ENCLAVE_LOG_ENDPOINT`, `CREDENTIAL_ENCLAVE_LOG_ACCESS_KEY_ID`, `CREDENTIAL_ENCLAVE_LOG_SECRET_ACCESS_KEY` | the address of the store of the env `local` and the key the requests to that store are signed with. Read when the env is `local` |
 //!
-//! The host program is an untrusted component: nothing a node guarantees depends on it. It sees
-//! the calls to the node and the TLS ciphertext between the node and the providers. It holds
-//! the OAuth client values of the operator and never writes them to its output.
-//!
-//! Environment: `CREDENTIAL_ENCLAVE_ROLE` (the role of the node of the pod: not set for the
-//! delegation role, `reserve` for the reserve role, `forward` for the forward role),
-//! `CHARACTER_API_BASE_URL` and the client values of `config`,
-//! `CREDENTIAL_ENCLAVE_LOG_BUCKET` and `CREDENTIAL_ENCLAVE_LOG_REGION` of the log store,
-//! `CREDENTIAL_ENCLAVE_MEMORY_MIB` of `launch`, and `CREDENTIAL_ENCLAVE_DRAIN_URL`,
-//! `CREDENTIAL_ENCLAVE_DRAIN_TOKEN` and `CREDENTIAL_ENCLAVE_POD_NAME` of `drain`
-//! (`CREDENTIAL_ENCLAVE_DRAIN_TOKEN` is the token of the call that sets the ready mark as
-//! well). A pod of the reserve role reads neither the base address nor a client value: its
-//! node calls no provider. A pod of the forward role reads the role and the memory, and none
-//! of the others: its node holds no client value, has no log store and holds no delegation a
-//! shutdown could collect or a ready mark could wait for.
+//! The size of a node (its vCPUs, its memory and its `slots`) is a value of the environment
+//! and no constant of this source or of the source of the node program.
 
 #![forbid(unsafe_code)]
-// The enclave ends with the host program, and a panic ends a connection or the program
-// (`faults`). So:
-// No input makes the program panic. Its code (not the code of its tests) holds no `unwrap`,
-// no `expect`, no `panic!`, and no index or slice expression that can fail. A place that
-// keeps one of them says, where it stands, why no input reaches its failure
+// The node ends with the host program, and a panic ends a connection or the program
+// (`faults`). So no input makes the program panic. Its code (not the code of its tests) holds
+// no `unwrap`, no `expect`, no `panic!`, and no index or slice expression that can fail. A
+// place that keeps one of them says, where it stands, why no input reaches its failure
 // (`#[expect(clippy::.., reason = "..")]`).
 #![cfg_attr(
     not(test),
@@ -79,45 +60,43 @@
     )
 )]
 
-mod calls;
-mod config;
+mod boot;
+mod credentials;
 mod descriptors;
-mod drain;
 mod egress;
 mod faults;
-mod health;
 mod http;
 mod launch;
 mod memory;
-mod ready;
 mod relay;
+mod shutdown;
+mod status;
 #[cfg(test)]
 mod testing;
 mod watch;
 
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::signal::unix::{signal, Signal, SignalKind};
+use tokio::sync::oneshot;
 
-use config::{ConfigError, Injection, LogStore, Role};
-use drain::Drain;
-use egress::{Allowlist, EgressCounters, Reach, TcpOutbound};
+use boot::{BootValues, LogStore};
+use credentials::{LocalKey, Source, WebIdentity};
+use egress::{EgressCounters, TcpOutbound};
 use faults::vital;
-use ready::Readiness;
-use relay::{InboundCounters, InboundDoor, NodeConnector, VsockListener, VsockNode};
+use launch::LocalNode;
+use relay::{InboundCounters, InboundDoor, NodeConnector, TcpNode, VsockListener, VsockNode};
+use status::Surface;
 use watch::EnclaveWatch;
-
-/// The provider definitions of the node. The host program is built from the same file.
-pub const DEFINITIONS: &str = include_str!("../../enclave/src/providers/definitions.json");
 
 /// Where the inbound relay listens.
 const INBOUND_PORT: u16 = 8080;
-/// Where the status surface listens.
+/// Where the status server listens.
 const STATUS_PORT: u16 = 9091;
 
 /// Writes one line to the standard output. The lines of the host program are its log.
@@ -133,6 +112,128 @@ fn variable(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+/// What the host program reads from its environment.
+struct Settings {
+    values: BootValues,
+    /// The vCPUs and the memory (MiB) of the enclave. `None` in the env `local`, whose node is
+    /// a child process.
+    enclave: Option<(u32, u32)>,
+    /// Where the credentials of the log store come from. `None` for a node of the role
+    /// `send`, which writes no record.
+    credentials: Option<Arc<dyn Source>>,
+}
+
+/// A decimal number without a sign and without a leading zero, from `least` to `most`.
+fn number(text: &str, least: u64, most: u64) -> Option<u64> {
+    let canonical = !text.is_empty()
+        && text.len() <= 10
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'));
+    text.parse()
+        .ok()
+        .filter(|number| canonical && (least..=most).contains(number))
+}
+
+/// True for a text of lower-case letters, digits and `-` that neither begins nor ends with
+/// `-`: the form of the name of a log store and of an AWS region.
+fn is_plain_name(text: &str, least: usize, most: usize) -> bool {
+    (least..=most).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && !text.starts_with('-')
+        && !text.ends_with('-')
+}
+
+/// True for a text without white space and control characters of at most 2,048 bytes.
+fn is_plain_text(text: &str) -> bool {
+    text.len() <= 2_048
+        && !text
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
+/// Reads the settings from the environment (`variable` reads one variable). The error is the
+/// name of the first variable that is missing or does not have its form.
+fn settings(variable: &dyn Fn(&str) -> Option<String>) -> Result<Settings, &'static str> {
+    let read = |name: &'static str, valid: &dyn Fn(&str) -> bool| {
+        variable(name).filter(|value| valid(value)).ok_or(name)
+    };
+    let count = |name: &'static str, least: u64, most: u64| {
+        variable(name)
+            .and_then(|value| number(&value, least, most))
+            .ok_or(name)
+    };
+    let env = read("CREDENTIAL_ENCLAVE_ENV", &|value| {
+        matches!(value, "prod" | "dev" | "alpha" | "local")
+    })?;
+    let role = read("CREDENTIAL_ENCLAVE_ROLE", &|value| {
+        matches!(value, "call" | "reserve" | "send")
+    })?;
+    let log = LogStore {
+        name: read("CREDENTIAL_ENCLAVE_LOG_NAME", &|value| {
+            is_plain_name(value, 3, 58)
+        })?,
+        region: read("CREDENTIAL_ENCLAVE_LOG_REGION", &|value| {
+            is_plain_name(value, 5, 32)
+        })?,
+        account: read("CREDENTIAL_ENCLAVE_LOG_ACCOUNT", &|value| {
+            value.len() == 12 && value.bytes().all(|byte| byte.is_ascii_digit())
+        })?,
+        buckets: count("CREDENTIAL_ENCLAVE_LOG_BUCKETS", 1, 10_000)?,
+    };
+    let slots = count("CREDENTIAL_ENCLAVE_SLOTS", 1, 65_536)?;
+    let local = env == "local";
+    let holds_delegations = role != "send";
+    let (enclave, log_endpoint, credentials): (_, _, Option<Arc<dyn Source>>) = match local {
+        false => {
+            let cpu_count = count("CREDENTIAL_ENCLAVE_CPU_COUNT", 1, 1_024)?;
+            let memory_mib = count("CREDENTIAL_ENCLAVE_MEMORY_MIB", 1, 16_777_216)?;
+            let size = u32::try_from(cpu_count)
+                .ok()
+                .zip(u32::try_from(memory_mib).ok());
+            let credentials: Option<Arc<dyn Source>> = match holds_delegations {
+                true => Some(Arc::new(WebIdentity {
+                    role_arn: read("AWS_ROLE_ARN", &is_plain_text)?,
+                    token_file: read("AWS_WEB_IDENTITY_TOKEN_FILE", &|value| !value.is_empty())?,
+                    region: read("AWS_REGION", &|value| is_plain_name(value, 5, 32))?,
+                })),
+                false => None,
+            };
+            (size, None, credentials)
+        }
+        true => {
+            let endpoint = read("CREDENTIAL_ENCLAVE_LOG_ENDPOINT", &|value| {
+                is_plain_text(value)
+                    && (value.starts_with("http://") || value.starts_with("https://"))
+            })?;
+            let key = LocalKey {
+                access_key_id: read("CREDENTIAL_ENCLAVE_LOG_ACCESS_KEY_ID", &is_plain_text)?,
+                secret_access_key: read(
+                    "CREDENTIAL_ENCLAVE_LOG_SECRET_ACCESS_KEY",
+                    &is_plain_text,
+                )?,
+            };
+            let credentials: Option<Arc<dyn Source>> = match holds_delegations {
+                true => Some(Arc::new(key)),
+                false => None,
+            };
+            (None, Some(endpoint), credentials)
+        }
+    };
+    Ok(Settings {
+        values: BootValues {
+            env,
+            role,
+            log,
+            slots,
+            log_endpoint,
+        },
+        enclave,
+        credentials,
+    })
+}
+
 /// Resolves when the process is asked to end. Returns the name of the signal.
 async fn termination(terminate: &mut Signal, interrupt: &mut Signal) -> &'static str {
     tokio::select! {
@@ -141,486 +242,234 @@ async fn termination(terminate: &mut Signal, interrupt: &mut Signal) -> &'static
     }
 }
 
-/// Pause between two `health` calls while the host program waits for the first answer.
-const FIRST_ANSWER_POLL_PAUSE: Duration = Duration::from_millis(250);
-/// When the host program first says that the node does not answer. The time doubles after
-/// every such line.
-const FIRST_SILENCE_REPORT: Duration = Duration::from_secs(10);
+/// The time of the host program, in milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
 
-/// Sets the connections of callers the inbound relay holds at once from what the node says of
-/// the connections it holds itself (`inbound_limit` of `load` of its `health` call: a node
-/// computes that bound from the memory of its kernel, enclave.md section 8), and writes one
-/// line with the two numbers. A node that does not say it leaves the relay at the most it
-/// holds.
-fn follow_node_connections(health: &health::NodeHealth, inbound: &InboundCounters) {
-    let node_connections = health.load.as_ref().and_then(|load| load.inbound_limit);
-    match node_connections {
-        Some(node_connections) => {
-            let pipes = relay::inbound_pipes_for(node_connections);
-            inbound.pipes().set_limit(pipes);
-            log(&format!(
-                "inbound: the node holds {node_connections} connections at once, the relay \
-                 holds {pipes} connections of callers"
-            ));
+/// The node the host program started, as the end of the program sees it.
+enum Started {
+    /// An enclave: `nitro-cli` ends it.
+    Enclave,
+    /// A development node: the task that holds the child process ends it when it is told to,
+    /// and resolves when the process is gone.
+    Local {
+        end: oneshot::Sender<()>,
+        ended: tokio::task::JoinHandle<()>,
+    },
+}
+
+impl Started {
+    /// Ends the node and waits for its end.
+    async fn end(self) {
+        log("node: ending");
+        match self {
+            Started::Enclave => {
+                match tokio::task::spawn_blocking(launch::terminate_enclave).await {
+                    Ok(Ok(())) => log("node: the enclave ended"),
+                    Ok(Err(reason)) => log(&format!("node: {reason}")),
+                    Err(_) => log("node: the end of the enclave did not complete"),
+                }
+            }
+            Started::Local { end, ended } => {
+                let _ = end.send(());
+                let _ = ended.await;
+                log("node: the development node ended");
+            }
         }
-        None => log(&format!(
-            "inbound: the node does not say how many connections it holds, the relay holds \
-             {} connections of callers",
-            inbound.pipes().limit()
-        )),
     }
 }
 
-/// Writes one line when the node first answers its `health` call, and lines at growing
-/// distances while it does not: the log then shows how long the node took to start, or that it
-/// did not. The first answer also says how many connections the node holds at once, and the
-/// inbound relay follows it ([`follow_node_connections`]).
-async fn report_first_answer(node: Arc<dyn NodeConnector>, inbound: Arc<InboundCounters>) {
-    let started = tokio::time::Instant::now();
-    let mut next_report = FIRST_SILENCE_REPORT;
-    loop {
-        if let Some(health) = health::node_health(node.as_ref()).await {
-            log(&format!(
-                "node: answering, {} ms after the start of the enclave",
-                started.elapsed().as_millis()
-            ));
-            follow_node_connections(&health, &inbound);
-            return;
-        }
-        if started.elapsed() >= next_report {
-            log(&format!(
-                "node: no answer to the health call, {} s after the start of the enclave",
-                started.elapsed().as_secs()
-            ));
-            next_report *= 2;
-        }
-        tokio::time::sleep(FIRST_ANSWER_POLL_PAUSE).await;
-    }
-}
-
-/// Sends the operator configuration when the node answers, and reports how the node took it.
-async fn configure(node: Arc<dyn NodeConnector>, body: Vec<u8>) {
-    match config::inject(node.as_ref(), &body).await {
-        Injection::Accepted => log("operator configuration: accepted by the node"),
-        Injection::Rejected { status, code } => log(&format!(
-            "operator configuration: refused by the node with status {status} {code}, not repeated"
-        )),
-    }
-}
-
-/// The delegations of the node from its `health` call (`grants`: the accounts with a grant
-/// within its time), for the wait of the shutdown collection call (`drain::response_timeout`).
-/// `None` when the node does not answer: the wait is then the base, and the collection fails
-/// at its first stage.
-async fn node_delegations(node: &dyn NodeConnector) -> Option<u64> {
-    health::node_health(node)
-        .await
-        .and_then(|health| health.grants)
-}
-
-/// One line that names the wait of a shutdown collection call and what it was computed from.
-fn wait_line(delegations: Option<u64>, wait: Duration) -> String {
-    match delegations {
-        Some(delegations) => format!(
-            "waiting {} s for the handover of {delegations} delegations",
-            wait.as_secs()
-        ),
-        None => format!(
-            "waiting {} s, the node did not answer its health call",
-            wait.as_secs()
-        ),
-    }
-}
-
-/// Asks the backend to collect the state of the node, when the call is configured, and waits
-/// for the response for the time of the delegations of the node.
-async fn collect(drain: Option<Drain>, node: &dyn NodeConnector) {
-    let Some(drain) = drain else {
-        log("shutdown collection: skipped, its variables are not set");
-        return;
-    };
-    let delegations = node_delegations(node).await;
-    log(&format!(
-        "shutdown collection: calling the backend, {}",
-        wait_line(delegations, drain::response_timeout(delegations))
-    ));
-    match drain.call(delegations).await {
-        Ok(status) => log(&format!(
-            "shutdown collection: the backend answered {status}"
-        )),
-        Err(reason) => log(&format!("shutdown collection: failed, {reason}")),
-    }
-}
-
-/// What happens to the node between the termination signal and the end of its enclave: what
-/// must not end with the node is handed on, and what the node is in the middle of ends.
-///
-/// The node is closed first (`calls`), so that it begins no further use of a credential and
-/// its calls in progress end within a time that counts from here. In a pod of the delegation
-/// role or of the reserve role the backend then collects the state of the node, and moves its
-/// delegations while its calls in progress end. A node of the forward role holds nothing to
-/// collect. Then the calls the node is in the middle of are waited for, the inbound relay
-/// closes its listener (`door`), and the connections of callers it holds are waited for.
-///
-/// With `enclave_ended` the watch confirmed that the enclave ended on its own: the node is
-/// gone and holds no call, so it is not closed and not waited for, and the collection tells
-/// the backend that the node of the pod is gone. The inbound relay closes its listener
-/// first: a connection it took would reach no node.
-///
-/// When this returns the inbound relay takes no connection, however the waits ended: a
-/// caller that connects while the enclave ends is refused, and a refused connection did not
-/// open.
-async fn hand_on_and_finish(
-    role: Role,
-    drain: Option<Drain>,
-    node: &dyn NodeConnector,
-    callers: &relay::Pipes,
-    door: &InboundDoor,
-    watch: &EnclaveWatch,
-    enclave_ended: bool,
+/// Holds the child process of a development node: confirms the end of the node to `watch`
+/// when the process ends on its own, and ends the process when `end` is sent.
+async fn hold_local_node(
+    mut node: LocalNode,
+    watch: Arc<EnclaveWatch>,
+    end: oneshot::Receiver<()>,
 ) {
-    let wait = match enclave_ended {
-        true => {
-            close_the_door(door).await;
-            None
+    tokio::select! {
+        reason = node.ended() => {
+            log(&format!("node: the development node {reason}"));
+            watch.end();
         }
-        false => Some(calls::Wait::begin(node, callers, door).await),
-    };
-    match role {
-        Role::Delegation | Role::Reserve => collect(drain, node).await,
-        Role::Forward => {}
+        _ = end => node.end().await,
     }
-    if let Some(wait) = wait {
-        log(&wait.finish_unless_ended(watch).await.line());
-    }
-    // The wait closed the door when the node held no place. A wait that ended at the limit
-    // of the calls, or with an enclave that ended on its own, closes it here.
-    close_the_door(door).await;
 }
 
-/// Makes the inbound relay take no further connection, and logs one line when this call is
-/// the one that did it.
+/// Makes the inbound relay take no further connection.
 async fn close_the_door(door: &InboundDoor) {
     if door.close().await {
-        log("calls: the inbound relay takes no further connection");
+        log("shutdown: the inbound relay takes no further connection");
     }
 }
 
-/// What the subcommand `drain` adds to the wait of the shutdown collection call for its own
-/// start and its health call.
-const DRAIN_SUBCOMMAND_MARGIN: Duration = Duration::from_secs(10);
-
-/// The subcommand `drain`: the shutdown collection call of [`collect`] on its own, for the
-/// pre-stop hook of the pod. It logs one line with the outcome and ends with the status 0 in
-/// every case: a collection that fails does not hold the end of the pod, and the termination
-/// signal that follows makes the same call again (the backend takes a repeated call for the
-/// same pod as the same collection).
-async fn run_drain() {
-    if Role::from_variables(&variable) == Ok(Role::Forward) {
-        log("drain: skipped, a node of the forward role holds nothing to collect");
-        return;
-    }
-    let drain = match Drain::from_variables(&variable) {
-        Ok(Some(drain)) => drain,
-        Ok(None) => {
-            log("drain: skipped, its variables are not set");
-            return;
-        }
-        Err(reason) => {
-            log(&format!(
-                "drain: skipped, {} cannot be used, {reason}",
-                drain::URL_VARIABLE
-            ));
-            return;
-        }
-    };
-    let started = tokio::time::Instant::now();
-    let delegations = node_delegations(&VsockNode).await;
-    let wait = drain::response_timeout(delegations);
-    log(&format!("drain: {}", wait_line(delegations, wait)));
-    let outcome =
-        tokio::time::timeout(wait + DRAIN_SUBCOMMAND_MARGIN, drain.call(delegations)).await;
-    let elapsed_ms = started.elapsed().as_millis();
-    match outcome {
-        Ok(Ok(status)) => log(&format!(
-            "drain: the backend answered {status} after {elapsed_ms} ms"
-        )),
-        Ok(Err(reason)) => log(&format!("drain: failed after {elapsed_ms} ms, {reason}")),
-        Err(_) => log(&format!(
-            "drain: no response within {} seconds",
-            (wait + DRAIN_SUBCOMMAND_MARGIN).as_secs()
-        )),
-    }
-}
-
-/// What the role of the node of the pod decides before the enclave starts: what the egress
-/// relay connects to, the operator configuration, and the shutdown collection call.
-type Setup = (Reach, Result<Vec<u8>, ConfigError>, Option<Drain>);
-
-/// The log store of the node of the pod, as the environment names it: the configuration
-/// names it, and the egress relay lets the node reach it. Without it a node of the nitro
-/// platform takes no grant and refuses every use of a credential.
-fn log_store_of_the_pod() -> Option<LogStore> {
-    match LogStore::from_variables(&variable) {
-        Ok(Some(log_store)) => {
-            log(&format!(
-                "log store: {} in {}, egress to port 443 of {}",
-                log_store.bucket,
-                log_store.region,
-                log_store.host()
-            ));
-            Some(log_store)
-        }
-        Ok(None) => {
-            log(&format!(
-                "log store: none, {} and {} are not set",
-                config::LOG_BUCKET_VARIABLE,
-                config::LOG_REGION_VARIABLE
-            ));
-            None
-        }
-        Err(reason) => {
-            log(&format!("log store: none, {reason}"));
-            None
-        }
-    }
-}
-
-/// The shutdown collection call of a pod whose node holds delegations, as the environment
-/// configures it.
-fn drain_of_the_pod() -> Option<Drain> {
-    match Drain::from_variables(&variable) {
-        Ok(drain) => drain,
-        Err(reason) => {
-            log(&format!(
-                "shutdown collection: {} cannot be used, {reason}",
-                drain::URL_VARIABLE
-            ));
-            None
-        }
-    }
-}
-
-/// The ready mark of the pod (`ready`), not set, and one line of the log that says who sets
-/// it. The backend sets the mark of a pod whose node holds delegations, with the token of the
-/// shutdown collection call: a pod without that token is never marked. The host program sets
-/// the mark of a pod of the forward role itself, and such a pod takes no call that sets it.
-fn readiness_of_the_pod(role: Role) -> Readiness {
-    let token = match role {
-        Role::Delegation | Role::Reserve => variable(drain::TOKEN_VARIABLE),
-        Role::Forward => None,
-    };
-    match (role, &token) {
-        (Role::Forward, _) => {
-            log("ready mark: set by the host program once the node took the forward role")
-        }
-        (_, Some(_)) => log("ready mark: set by the backend, once the node holds its delegations"),
-        (_, None) => log(&format!(
-            "ready mark: never set, {} is not set",
-            drain::TOKEN_VARIABLE
-        )),
-    }
-    Readiness::new(token)
-}
-
-/// The setup of a pod of the delegation role: the egress relay connects to the hosts of the
-/// provider definitions and of the log store, the configuration carries the client values of
-/// the operator and the log store, and a shutdown asks the backend to collect the state of the
-/// node.
-fn delegation_setup() -> Result<Setup, String> {
-    let allowlist = Allowlist::from_definitions(DEFINITIONS)?;
-    let providers = config::provider_names(DEFINITIONS)?;
-    log(&format!(
-        "egress: port 443 of {} provider hosts",
-        allowlist.len()
-    ));
-    let log_store = log_store_of_the_pod();
-    let allowlist = match &log_store {
-        Some(log_store) => allowlist.with_log_store(log_store.host()),
-        None => allowlist,
-    };
-    log(&config::summary(&providers, &variable));
-    let operator_config = config::operator_config(&providers, &variable, log_store.as_ref());
-    Ok((
-        Reach::Listed(allowlist),
-        operator_config,
-        drain_of_the_pod(),
-    ))
-}
-
-/// The setup of a pod of the reserve role: the egress relay connects to the host of the log
-/// store and to nothing else, the configuration names the role and the log store and carries
-/// no client value, and a shutdown asks the backend to collect the state of the node, as in a
-/// pod of the delegation role. A node of the reserve role holds delegations and uses no
-/// credential: the base address and the client values of the operator are not read.
-fn reserve_setup() -> Setup {
-    log("role: reserve, the node holds delegations and uses no credential");
-    log("egress: no provider host and no mail endpoint");
-    let log_store = log_store_of_the_pod();
-    let allowlist = match &log_store {
-        Some(log_store) => Allowlist::without_providers().with_log_store(log_store.host()),
-        None => Allowlist::without_providers(),
-    };
-    log("operator configuration: the reserve role, no client value");
-    (
-        Reach::Listed(allowlist),
-        Ok(config::reserve_config(log_store.as_ref())),
-        drain_of_the_pod(),
-    )
-}
-
-/// The setup of a pod of the forward role: the egress relay connects to port 443 of any host
-/// at a public address, the configuration names the role and nothing else, and there is no
-/// shutdown collection call. A node of the forward role holds no client value, has no log
-/// store and holds no delegation: the variables of those are not read. What its shutdown
-/// waits for is its calls in progress, the sends of the node (`calls`).
-fn forward_setup() -> Setup {
-    log("role: forward, the node sends the requests of secret uses");
-    log("egress: port 443 of any host at a public address");
-    log("log store: none, a node of the forward role writes no entry");
-    log("operator configuration: the forward role, no client value");
-    log(&format!(
-        "shutdown: no collection, a node of the forward role holds no delegation; the sends \
-         in progress have {} s to end",
-        calls::WAIT_LONGEST.as_secs()
-    ));
-    (Reach::PublicHosts, Ok(config::forward_config()), None)
-}
-
-async fn run() -> Result<(), String> {
+async fn run(settings: Settings) -> Result<(), String> {
+    let Settings {
+        values,
+        enclave,
+        credentials,
+    } = settings;
     log(&format!("version {}", env!("CARGO_PKG_VERSION")));
-    log(&launch::release_line(Path::new(launch::MEASUREMENTS_PATH)));
-    let (release_proofs, line) = launch::release_proofs(Path::new(launch::RELEASE_PROOFS_PATH));
-    log(&line);
+    log(&format!(
+        "boot values: env {}, role {}, log store {} in {} of the account {} with {} buckets, {} slots",
+        values.env,
+        values.role,
+        values.log.name,
+        values.log.region,
+        values.log.account,
+        values.log.buckets,
+        values.slots
+    ));
     match descriptors::raise_limit() {
         Some((soft, hard)) => log(&format!("descriptors: limit {soft}, hard limit {hard}")),
         None => log("descriptors: the platform has no limit of open descriptors"),
     }
-    let memory_mib = launch::memory_mib(&variable)?;
-    log(&format!("enclave: memory {memory_mib} MiB, 2 vCPUs"));
 
-    let role = Role::from_variables(&variable)?;
-    let (reach, operator_config, drain) = match role {
-        Role::Delegation => delegation_setup()?,
-        Role::Reserve => reserve_setup(),
-        Role::Forward => forward_setup(),
-    };
-
-    // The handlers exist before the enclave starts: from here on a termination signal is
-    // something this function reads, at the two places below.
+    // The handlers exist before the node starts: from here on a termination signal is
+    // something this function reads.
     let mut terminate = signal(SignalKind::terminate())
         .map_err(|error| format!("cannot handle SIGTERM: {error}"))?;
     let mut interrupt = signal(SignalKind::interrupt())
         .map_err(|error| format!("cannot handle SIGINT: {error}"))?;
 
-    // Every listener is open before the enclave starts: a port that cannot be opened ends the
-    // program before there is an enclave.
+    // Every listener is open before the node starts: a port that cannot be opened ends the
+    // program before there is a node.
     let status_address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, STATUS_PORT));
     let status_listener = relay::listen_tcp(status_address, relay::LISTEN_BACKLOG)
         .map_err(|error| format!("cannot listen on TCP {status_address}: {error}"))?;
     let inbound_address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, INBOUND_PORT));
     let inbound_listener = relay::listen_tcp(inbound_address, relay::INBOUND_LISTEN_BACKLOG)
         .map_err(|error| format!("cannot listen on TCP {inbound_address}: {error}"))?;
-    let egress_listener = VsockListener::bind(egress::EGRESS_PORT).map_err(|error| {
-        format!(
-            "cannot listen on vsock port {}: {error}",
-            egress::EGRESS_PORT
-        )
-    })?;
-    // The queue of the egress listener holds the connections the node opens at once. A kernel
-    // that refuses the length leaves the listener with its default queue: the program goes on.
-    match egress_listener.widen_backlog() {
-        Ok(backlog) => log(&format!("egress: vsock listener backlog {backlog}")),
-        Err(error) => log(&format!(
-            "egress: the backlog of the vsock listener stays at the default: {error}"
-        )),
-    }
+    // An enclave reaches the outside through the egress relay. A development node opens its
+    // connections itself.
+    let egress = match enclave {
+        Some(_) => {
+            let listener = VsockListener::bind(egress::EGRESS_PORT).map_err(|error| {
+                format!(
+                    "cannot listen on vsock port {}: {error}",
+                    egress::EGRESS_PORT
+                )
+            })?;
+            // The queue of the listener holds the connections the node opens at once. A kernel
+            // that refuses the length leaves the listener with its default queue.
+            match listener.widen_backlog() {
+                Ok(backlog) => log(&format!("egress: vsock listener backlog {backlog}")),
+                Err(error) => log(&format!(
+                    "egress: the backlog of the vsock listener stays at the default: {error}"
+                )),
+            }
+            Some((listener, Arc::new(EgressCounters::default())))
+        }
+        None => None,
+    };
 
-    let node: Arc<dyn NodeConnector> = Arc::new(VsockNode);
-    let counters = Arc::new(EgressCounters::default());
+    let node: Arc<dyn NodeConnector> = match enclave {
+        Some(_) => Arc::new(VsockNode),
+        None => Arc::new(TcpNode),
+    };
     let inbound_counters = Arc::new(InboundCounters::default());
     let watch = EnclaveWatch::new();
-    let readiness = Arc::new(readiness_of_the_pod(role));
+    let terminating = Arc::new(AtomicBool::new(false));
     // The tasks that accept connections serve each connection on a task of its own. The
     // program cannot do without the tasks that accept (`faults::vital`).
-    tokio::spawn(vital(health::serve(
+    tokio::spawn(vital(status::serve(
         status_listener,
-        Arc::new(health::Surface {
-            node: node.clone(),
-            counters: counters.clone(),
-            inbound: inbound_counters.clone(),
-            watch: watch.clone(),
-            readiness: readiness.clone(),
-            release_proofs: release_proofs.map(hyper::body::Bytes::from),
-        }),
-    )));
-    tokio::spawn(vital(egress::serve(
-        egress_listener,
-        Arc::new(reach),
-        Arc::new(TcpOutbound),
-        counters,
-    )));
-
-    // A termination signal during the start ends the program at once: the node has served no
-    // call yet, and the end of the first process of the container ends `nitro-cli` and the
-    // enclave with it.
-    log("enclave: starting");
-    tokio::select! {
-        outcome = tokio::task::spawn_blocking(move || launch::run_enclave(memory_mib)) => {
-            outcome.map_err(|_| "the start of the enclave did not complete".to_string())??;
-        }
-        signal_name = termination(&mut terminate, &mut interrupt) => {
-            return Err(format!("{signal_name} during the start of the enclave"));
-        }
-    }
-    log("enclave: started");
-
-    tokio::spawn(report_first_answer(node.clone(), inbound_counters.clone()));
-    tokio::spawn(vital(watch::keep_watching(
-        watch.clone(),
-        launch::describe_enclaves,
-        node.clone(),
-    )));
-    match (role, operator_config) {
-        // A node takes its role once, and the first call that only a node that holds
-        // delegations answers gives a node without a role the delegation role. So the node of
-        // this pod takes the reserve role or the forward role before the inbound relay lets a
-        // caller reach it, and a node that refuses the role ends the program: the container
-        // starts again with a new enclave.
-        (Role::Reserve | Role::Forward, Ok(body)) => {
-            let injection = tokio::select! {
-                injection = config::inject(node.as_ref(), &body) => injection,
-                signal_name = termination(&mut terminate, &mut interrupt) => {
-                    return Err(format!("{signal_name} before the node took its role"));
-                }
-            };
-            match injection {
-                Injection::Accepted => log(&format!(
-                    "operator configuration: the node took the {} role",
-                    role.name()
-                )),
-                Injection::Rejected { status, code } => {
-                    return Err(format!(
-                        "the node refused the {} role with status {status} {code}",
-                        role.name()
-                    ));
-                }
-            }
-            // A node of the forward role holds nothing a backend has to fill it with: the pod
-            // is ready once the node took the role.
-            if role == Role::Forward && readiness.mark() {
-                log("ready: the node took the forward role, the ready mark of the pod is set");
-            }
-        }
-        (Role::Delegation, Ok(body)) => {
-            tokio::spawn(vital(configure(node.clone(), body)));
-        }
-        (_, Err(ConfigError::NoBaseUrl)) => log(&format!(
-            "operator configuration: not sent, {} is not set",
-            config::BASE_URL_VARIABLE
+        Arc::new(Surface::new(
+            node.clone(),
+            egress.as_ref().map(|(_, counters)| counters.clone()),
+            inbound_counters.clone(),
+            watch.clone(),
+            terminating.clone(),
+            &values.env,
+            &values.role,
         )),
+    )));
+    if let Some((listener, counters)) = egress {
+        tokio::spawn(vital(egress::serve(
+            listener,
+            Arc::new(TcpOutbound),
+            counters,
+        )));
     }
-    // The shutdown closes the door of the inbound relay before the enclave ends.
+
+    // A termination signal during the start ends the program at once: the node has taken no
+    // call yet.
+    log("node: starting");
+    let started = match enclave {
+        Some((cpu_count, memory_mib)) => {
+            log(&format!(
+                "node: an enclave with {cpu_count} vCPUs and {memory_mib} MiB of memory"
+            ));
+            tokio::select! {
+                outcome = tokio::task::spawn_blocking(move || launch::run_enclave(cpu_count, memory_mib)) => {
+                    outcome.map_err(|_| "the start of the enclave did not complete".to_string())??;
+                }
+                signal_name = termination(&mut terminate, &mut interrupt) => {
+                    return Err(format!("{signal_name} during the start of the enclave"));
+                }
+            }
+            tokio::spawn(vital(watch::keep_watching(
+                watch.clone(),
+                launch::describe_enclaves,
+                node.clone(),
+            )));
+            Started::Enclave
+        }
+        None => {
+            log(&format!("node: the development node {}", launch::NODE_PATH));
+            let local = LocalNode::start(launch::NODE_PATH)?;
+            let (end, told) = oneshot::channel();
+            let ended = tokio::spawn(vital(hold_local_node(local, watch.clone(), told)));
+            Started::Local { end, ended }
+        }
+    };
+    log("node: started");
+
+    // The boot values, once the node answers. A termination signal and the end of the node
+    // are read here as well: a node that never answers does not hold the program.
+    let booting = async {
+        boot::first_answer(node.as_ref()).await;
+        boot::give(node.as_ref(), &values).await
+    };
+    let booted = tokio::select! {
+        booted = booting => Some(booted),
+        signal_name = termination(&mut terminate, &mut interrupt) => {
+            log(&format!("{signal_name}: shutting down before the node took its boot values"));
+            None
+        }
+        _ = watch.wait_ended() => {
+            started.end().await;
+            return Err("the node ended on its own before it took its boot values".to_string());
+        }
+    };
+    match booted {
+        None => {
+            terminating.store(true, Ordering::SeqCst);
+            started.end().await;
+            return Ok(());
+        }
+        Some(Err(refused)) => {
+            started.end().await;
+            return Err(format!(
+                "the node refused its boot values with the status {} {}",
+                refused.status, refused.code
+            ));
+        }
+        Some(Ok(identifier)) => log(&format!("boot: the node {identifier} took its boot values")),
+    }
+
+    if let Some(source) = credentials {
+        tokio::spawn(vital(credentials::keep_supplied(
+            node.clone(),
+            source,
+            now_ms,
+        )));
+    }
+    // The planned termination closes the door of the inbound relay before the node ends.
     let (inbound_door, door_order) = relay::inbound_door();
     tokio::spawn(vital(relay::serve(
         inbound_listener,
@@ -630,73 +479,49 @@ async fn run() -> Result<(), String> {
     )));
 
     // The host program ends on a termination signal, or when the watch confirmed that the
-    // enclave ended on its own: the state of the node is gone then, and the one recovery is
-    // the restart of the container with a new enclave.
-    let enclave_ended = tokio::select! {
+    // node ended on its own: the state of the node is gone then, and the one recovery is the
+    // restart of the container with a new node.
+    let node_ended = tokio::select! {
         signal_name = termination(&mut terminate, &mut interrupt) => {
             log(&format!("{signal_name}: shutting down"));
             false
         }
         _ = watch.wait_ended() => {
-            log("enclave ended: shutting down, the container restarts with a new enclave");
+            log("node: ended on its own, the container restarts with a new node");
             true
         }
     };
-    // From here on the pod is not ready, whatever its mark: no caller is to choose it.
-    readiness.end();
-    // Whether the node was alive at that moment: the enclave object `nitro-cli` describes,
-    // or `[]`.
-    match tokio::task::spawn_blocking(launch::describe_enclaves).await {
-        Ok(Ok(line)) => log(&format!("enclave: describe-enclaves {line}")),
-        Ok(Err(reason)) => log(&format!("enclave: describe-enclaves failed, {reason}")),
-        Err(_) => log("enclave: describe-enclaves did not complete"),
+    // From here on the pod is not ready: no caller is to choose it.
+    terminating.store(true, Ordering::SeqCst);
+    if !node_ended {
+        let wait =
+            shutdown::Wait::begin(node.as_ref(), inbound_counters.pipes(), &inbound_door).await;
+        log(&wait.finish_unless_ended(&watch).await.line());
     }
-    hand_on_and_finish(
-        role,
-        drain,
-        node.as_ref(),
-        inbound_counters.pipes(),
-        &inbound_door,
-        &watch,
-        enclave_ended,
-    )
-    .await;
-    log("enclave: ending");
-    match tokio::task::spawn_blocking(launch::terminate_enclave).await {
-        Ok(Ok(())) => log("enclave: ended"),
-        Ok(Err(reason)) => log(&format!("enclave: {reason}")),
-        Err(_) => log("enclave: the end of the enclave did not complete"),
-    }
-    if enclave_ended {
-        return Err("the enclave ended on its own".to_string());
+    // The wait closed the door when the node was in the middle of nothing. A wait that ended
+    // at its limit, and a node that ended on its own, close it here: a connection the relay
+    // took from now on would reach no node.
+    close_the_door(&inbound_door).await;
+    started.end().await;
+    if node_ended || watch.ended() {
+        return Err("the node ended on its own".to_string());
     }
     Ok(())
-}
-
-/// What the arguments ask for: the host program, or the subcommand `drain`.
-#[derive(Debug, PartialEq, Eq)]
-enum Invocation {
-    Host,
-    Drain,
-}
-
-/// Reads the arguments after the program name. Anything but no argument or the one argument
-/// `drain` is a usage error.
-fn invocation(arguments: impl Iterator<Item = String>) -> Option<Invocation> {
-    let arguments: Vec<String> = arguments.collect();
-    match arguments.iter().map(String::as_str).collect::<Vec<&str>>()[..] {
-        [] => Some(Invocation::Host),
-        ["drain"] => Some(Invocation::Drain),
-        _ => None,
-    }
 }
 
 fn main() -> ExitCode {
     // From here on a panic is counted and logged with its place (`faults`).
     faults::report();
-    let Some(invocation) = invocation(std::env::args().skip(1)) else {
-        eprintln!("usage: credential-enclave-host [drain] (see the environment variables)");
+    if std::env::args().len() > 1 {
+        eprintln!("usage: credential-enclave-host (its settings are environment variables)");
         return ExitCode::from(2);
+    }
+    let settings = match settings(&variable) {
+        Ok(settings) => settings,
+        Err(name) => {
+            eprintln!("credential-enclave-host: {name} is not set or does not have its form");
+            return ExitCode::FAILURE;
+        }
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -708,14 +533,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let outcome = match invocation {
-        Invocation::Host => runtime.block_on(vital(run())),
-        Invocation::Drain => {
-            runtime.block_on(run_drain());
-            Ok(())
-        }
-    };
-    // The relays and the status surface end with the process: nothing waits for their tasks.
+    let outcome = runtime.block_on(vital(run(settings)));
+    // The relays and the status server end with the process: nothing waits for their tasks.
     runtime.shutdown_background();
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
@@ -727,386 +546,144 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-mod shutdown_tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
-    use std::time::Duration;
+mod tests {
+    use std::collections::BTreeMap;
 
-    use std::io;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use super::*;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
-    use super::{hand_on_and_finish, Drain, EnclaveWatch, Role};
-    use crate::relay::{self, inbound_door, InboundCounters, InboundDoor, Pipes};
-    use crate::testing::{health_body_with_limit, Behavior, Call, FakeNode};
-
-    /// A node that answers `close` with 200 and whose `health` says that `calls` forward calls
-    /// hold a place.
-    fn node_with(calls: Arc<AtomicU64>) -> Arc<FakeNode> {
-        FakeNode::new(Behavior::Answer(Arc::new(move |call: &Call| {
-            match call.path.as_str() {
-                "/v1/close" => (200, r#"{"accounts":0}"#.to_string()),
-                "/v1/health" => {
-                    let health = health_body_with_limit(true, 0, 1).replace(
-                        r#""forward_calls":5"#,
-                        &format!(r#""forward_calls":{}"#, calls.load(Ordering::SeqCst)),
-                    );
-                    (200, health)
-                }
-                _ => (404, "{}".to_string()),
-            }
-        })))
+    fn environment(pairs: &[(&'static str, &'static str)]) -> BTreeMap<&'static str, &'static str> {
+        pairs.iter().copied().collect()
     }
 
-    /// The shutdown collection call of a pod whose backend listens on `port`.
-    fn drain_to(port: u16) -> Drain {
-        let address = format!("http://127.0.0.1:{port}/api/credential-enclave/drain");
-        let variable = move |name: &str| match name {
-            crate::drain::URL_VARIABLE => Some(address.clone()),
-            crate::drain::TOKEN_VARIABLE => Some("0123abcd".to_string()),
-            crate::drain::POD_VARIABLE => Some("credential-enclave-1".to_string()),
-            _ => None,
-        };
-        Drain::from_variables(&variable).unwrap().unwrap()
+    fn read(environment: &BTreeMap<&'static str, &'static str>) -> Result<Settings, &'static str> {
+        settings(&|name| {
+            environment
+                .get(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string())
+        })
     }
 
-    /// A backend that takes one collection call, reads its head, and answers it with 200.
-    /// Returns the paths of the calls the node had received when the call arrived.
-    async fn backend(listener: TcpListener, node: Arc<FakeNode>) -> Vec<String> {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(stream.read_u8().await.unwrap());
-        }
-        let received = node.calls().into_iter().map(|call| call.path).collect();
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 17\r\n\r\n{\"complete\":true}")
-            .await
-            .unwrap();
-        received
-    }
-
-    #[tokio::test]
-    async fn a_pod_of_the_delegation_role_closes_its_node_collects_and_lets_its_calls_end() {
-        let calls = Arc::new(AtomicU64::new(1));
-        let node = node_with(calls.clone());
-        let callers = Pipes::new(16);
-        // The connection of the caller of the call in progress.
-        let caller = callers.admit().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let drain = drain_to(listener.local_addr().unwrap().port());
-        let backend = tokio::spawn(backend(listener, node.clone()));
-        let shutdown = {
-            let (node, callers) = (node.clone(), callers.clone());
-            tokio::spawn(async move {
-                let watch = EnclaveWatch::new();
-                let (door, _) = inbound_door();
-                hand_on_and_finish(
-                    Role::Delegation,
-                    Some(drain),
-                    node.as_ref(),
-                    &callers,
-                    &door,
-                    &watch,
-                    false,
-                )
-                .await;
-            })
-        };
-
-        // The node was closed before the backend was asked to collect: from the close on, the
-        // node begins no use of a credential. The call after it read the delegations of the
-        // node for the wait of the collection.
-        let received = backend.await.unwrap();
-        assert_eq!(received, ["/v1/close", "/v1/health"]);
-
-        // The collection is done and a call is still in progress: the enclave does not end.
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
-        assert!(!shutdown.is_finished());
-        // The call ended. The connection of its caller is still open.
-        calls.store(0, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
-        assert!(!shutdown.is_finished());
-        drop(caller);
-        tokio::time::timeout(Duration::from_secs(5), shutdown)
-            .await
-            .unwrap()
-            .unwrap();
-
-        // The node was closed once, and every call after the collection read its health.
-        let paths: Vec<String> = node.calls().into_iter().map(|call| call.path).collect();
-        assert_eq!(paths[..2], ["/v1/close", "/v1/health"]);
-        assert!(paths.len() > 3 && paths[2..].iter().all(|path| path == "/v1/health"));
-    }
-
-    #[tokio::test]
-    async fn a_pod_of_the_reserve_role_closes_its_node_and_collects() {
-        // A node of the reserve role holds delegations, which the backend collects, and no
-        // call that holds a place: the wait ends at its first look at the node.
-        let node = node_with(Arc::new(AtomicU64::new(0)));
-        let callers = Pipes::new(16);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let drain = drain_to(listener.local_addr().unwrap().port());
-        let backend = tokio::spawn(backend(listener, node.clone()));
-        let watch = EnclaveWatch::new();
-        let (door, _) = inbound_door();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            hand_on_and_finish(
-                Role::Reserve,
-                Some(drain),
-                node.as_ref(),
-                &callers,
-                &door,
-                &watch,
-                false,
+    fn prod_call() -> BTreeMap<&'static str, &'static str> {
+        environment(&[
+            ("CREDENTIAL_ENCLAVE_ENV", "prod"),
+            ("CREDENTIAL_ENCLAVE_ROLE", "call"),
+            ("CREDENTIAL_ENCLAVE_CPU_COUNT", "2"),
+            ("CREDENTIAL_ENCLAVE_MEMORY_MIB", "4096"),
+            ("CREDENTIAL_ENCLAVE_SLOTS", "512"),
+            (
+                "CREDENTIAL_ENCLAVE_LOG_NAME",
+                "character-credential-log-prod",
             ),
-        )
-        .await
-        .unwrap();
-        // The backend was asked to collect after the node was closed and its delegations
-        // were read, and the one call after the collection read the places of the node.
-        assert_eq!(backend.await.unwrap(), ["/v1/close", "/v1/health"]);
-        let paths: Vec<String> = node.calls().into_iter().map(|call| call.path).collect();
-        assert_eq!(paths, ["/v1/close", "/v1/health", "/v1/health"]);
-    }
-
-    #[tokio::test]
-    async fn a_pod_without_a_collection_call_lets_its_calls_end_all_the_same() {
-        // The variables of the collection are not set in a pod of the delegation role or of
-        // the reserve role, and a pod of the forward role has no collection: in each of the
-        // three roles the node is closed and its calls are waited for.
-        for role in [Role::Delegation, Role::Reserve, Role::Forward] {
-            let node = node_with(Arc::new(AtomicU64::new(0)));
-            let callers = Pipes::new(16);
-            let watch = EnclaveWatch::new();
-            let (door, _) = inbound_door();
-            hand_on_and_finish(role, None, node.as_ref(), &callers, &door, &watch, false).await;
-            let paths: Vec<String> = node.calls().into_iter().map(|call| call.path).collect();
-            assert_eq!(paths, ["/v1/close", "/v1/health"], "{role:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn an_enclave_that_ended_on_its_own_is_collected_and_not_waited_for() {
-        // The node is gone: nothing answers its calls.
-        let node = FakeNode::new(Behavior::Unreachable);
-        let callers = Pipes::new(16);
-        let _caller = callers.admit().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let drain = drain_to(listener.local_addr().unwrap().port());
-        let backend = tokio::spawn(backend(listener, node.clone()));
-        let watch = EnclaveWatch::new();
-        let (door, _) = inbound_door();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            hand_on_and_finish(
-                Role::Delegation,
-                Some(drain),
-                node.as_ref(),
-                &callers,
-                &door,
-                &watch,
-                true,
+            ("CREDENTIAL_ENCLAVE_LOG_REGION", "us-west-2"),
+            ("CREDENTIAL_ENCLAVE_LOG_ACCOUNT", "000000000000"),
+            ("CREDENTIAL_ENCLAVE_LOG_BUCKETS", "1024"),
+            ("AWS_ROLE_ARN", "arn:aws:iam::000000000000:role/example"),
+            (
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                "/var/run/secrets/eks.amazonaws.com/serviceaccount/token",
             ),
-        )
-        .await
-        .unwrap();
-        // The backend was told, and the connection of a caller that is still open held
-        // nothing up.
-        assert!(backend.await.unwrap().is_empty());
-        assert_eq!(callers.held(), 1);
+            ("AWS_REGION", "us-west-2"),
+        ])
     }
 
-    /// The inbound relay of a pod in front of `node`, on a port of this machine: its address,
-    /// its counts, and the half of its door that the shutdown holds.
-    fn relay_in_front_of(node: Arc<FakeNode>) -> (SocketAddr, Arc<InboundCounters>, InboundDoor) {
-        let listener = relay::listen_tcp(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            relay::LISTEN_BACKLOG,
-        )
-        .unwrap();
-        let address = listener.local_addr().unwrap();
-        let counters = Arc::new(InboundCounters::default());
-        let (door, order) = inbound_door();
-        tokio::spawn(relay::serve(listener, node, counters.clone(), order));
-        (address, counters, door)
-    }
-
-    /// One call of a caller through the relay at `address`: the status line of its response.
-    async fn status_of_a_call(address: SocketAddr, path: &str) -> String {
-        let mut caller = TcpStream::connect(address).await.unwrap();
-        let request = format!("GET {path} HTTP/1.1\r\nhost: node\r\nconnection: close\r\n\r\n");
-        caller.write_all(request.as_bytes()).await.unwrap();
-        let mut response = String::new();
-        caller.read_to_string(&mut response).await.unwrap();
-        response.lines().next().unwrap_or_default().to_string()
-    }
-
-    #[tokio::test]
-    async fn a_pod_that_shuts_down_refuses_its_callers_before_its_enclave_ends() {
-        let node = node_with(Arc::new(AtomicU64::new(0)));
-        let (address, counters, door) = relay_in_front_of(node.clone());
-        // Before the shutdown a caller reaches the node through the relay.
-        assert_eq!(
-            status_of_a_call(address, "/v1/health").await,
-            "HTTP/1.1 200 OK"
-        );
-        // The connection of a caller that is open when the signal comes, and stays open.
-        let mut held = TcpStream::connect(address).await.unwrap();
-        for _ in 0..200 {
-            if counters.pipes().held() == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert_eq!(counters.pipes().held(), 1);
-
-        let shutdown = {
-            let (node, counters) = (node.clone(), counters.clone());
-            tokio::spawn(async move {
-                let watch = EnclaveWatch::new();
-                hand_on_and_finish(
-                    Role::Forward,
-                    None,
-                    node.as_ref(),
-                    counters.pipes(),
-                    &door,
-                    &watch,
-                    false,
-                )
-                .await;
-            })
-        };
-
-        // The node holds no place: the relay closed its listener, and the shutdown waits for
-        // the connection the relay holds. A caller that connects meanwhile is refused: its
-        // connection did not open, and nothing of it reaches a node that is about to end.
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        assert!(!shutdown.is_finished());
-        let refused = TcpStream::connect(address).await.unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
-        // The connection that was open still reaches the node: its call is answered.
-        held.write_all(b"GET /v1/health HTTP/1.1\r\nhost: node\r\nconnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let mut response = String::new();
-        held.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-        drop(held);
-
-        // The relay holds no connection: the shutdown goes on to the end of the enclave, and
-        // the pod still refuses its callers.
-        tokio::time::timeout(Duration::from_secs(5), shutdown)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(counters.pipes().held(), 0);
-        let refused = TcpStream::connect(address).await.unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
-        assert_eq!(counters.node_connect_failures(), 0);
-    }
-
-    #[tokio::test]
-    async fn a_pod_whose_wait_ended_at_another_end_refuses_its_callers_all_the_same() {
-        // An enclave that ended on its own: the relay closes its listener before the backend
-        // is told, and a caller is refused instead of reaching no node.
-        let node = FakeNode::new(Behavior::Unreachable);
-        let (address, counters, door) = relay_in_front_of(node.clone());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let drain = drain_to(listener.local_addr().unwrap().port());
-        let refused_at_the_collection = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(stream.read_u8().await.unwrap());
-            }
-            let refused = TcpStream::connect(address)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.kind());
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 17\r\n\r\n{\"complete\":true}")
-                .await
-                .unwrap();
-            refused
-        });
-        let watch = EnclaveWatch::new();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            hand_on_and_finish(
-                Role::Delegation,
-                Some(drain),
-                node.as_ref(),
-                counters.pipes(),
-                &door,
-                &watch,
-                true,
+    fn local(role: &'static str) -> BTreeMap<&'static str, &'static str> {
+        environment(&[
+            ("CREDENTIAL_ENCLAVE_ENV", "local"),
+            ("CREDENTIAL_ENCLAVE_ROLE", role),
+            ("CREDENTIAL_ENCLAVE_SLOTS", "64"),
+            ("CREDENTIAL_ENCLAVE_LOG_NAME", "credential-log-local"),
+            ("CREDENTIAL_ENCLAVE_LOG_REGION", "us-west-2"),
+            ("CREDENTIAL_ENCLAVE_LOG_ACCOUNT", "000000000000"),
+            ("CREDENTIAL_ENCLAVE_LOG_BUCKETS", "4"),
+            (
+                "CREDENTIAL_ENCLAVE_LOG_ENDPOINT",
+                "http://credential-log-store.character.svc.cluster.local:9000",
             ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            refused_at_the_collection.await.unwrap(),
-            Err(io::ErrorKind::ConnectionRefused)
-        );
-        assert_eq!(counters.node_connect_failures(), 0);
-
-        // The enclave ends on its own while a call holds its place: the wait ends there, and
-        // the relay closes its listener before the enclave is ended.
-        let node = node_with(Arc::new(AtomicU64::new(1)));
-        let (address, counters, door) = relay_in_front_of(node.clone());
-        let watch = EnclaveWatch::new();
-        let shutdown = {
-            let (node, counters, watch) = (node.clone(), counters.clone(), watch.clone());
-            tokio::spawn(async move {
-                hand_on_and_finish(
-                    Role::Forward,
-                    None,
-                    node.as_ref(),
-                    counters.pipes(),
-                    &door,
-                    &watch,
-                    false,
-                )
-                .await;
-            })
-        };
-        // The call holds its place: the relay is open, and a caller reaches the closed node.
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        assert!(!shutdown.is_finished());
-        assert_eq!(
-            status_of_a_call(address, "/v1/health").await,
-            "HTTP/1.1 200 OK"
-        );
-        for _ in 0..crate::watch::GONE_POLLS {
-            watch.observe(Some(false));
-        }
-        tokio::time::timeout(Duration::from_secs(5), shutdown)
-            .await
-            .unwrap()
-            .unwrap();
-        let refused = TcpStream::connect(address).await.unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
-    }
-}
-
-#[cfg(test)]
-mod argument_tests {
-    use super::{invocation, Invocation};
-
-    fn parse(arguments: &[&str]) -> Option<Invocation> {
-        invocation(arguments.iter().map(|argument| argument.to_string()))
+            ("CREDENTIAL_ENCLAVE_LOG_ACCESS_KEY_ID", "000000000000"),
+            ("CREDENTIAL_ENCLAVE_LOG_SECRET_ACCESS_KEY", "local-secret"),
+        ])
     }
 
     #[test]
-    fn the_one_argument_is_the_subcommand_drain() {
-        assert_eq!(parse(&[]), Some(Invocation::Host));
-        assert_eq!(parse(&["drain"]), Some(Invocation::Drain));
-        assert_eq!(parse(&["drain", "now"]), None);
-        assert_eq!(parse(&["--drain"]), None);
-        assert_eq!(parse(&["start"]), None);
+    fn the_settings_of_an_enclave_hold_its_size_and_the_role_of_its_service_account() {
+        let settings = read(&prod_call()).ok().unwrap();
+        assert_eq!(settings.enclave, Some((2, 4096)));
+        assert!(settings.credentials.is_some());
+        assert_eq!(
+            String::from_utf8(settings.values.body()).unwrap(),
+            r#"{"env":"prod","role":"call","log":{"name":"character-credential-log-prod","region":"us-west-2","account":"000000000000","buckets":1024},"slots":512}"#
+        );
+        // A node of the role send writes no record: its pod reads no role of AWS and gets no
+        // credentials.
+        let mut send = prod_call();
+        send.insert("CREDENTIAL_ENCLAVE_ROLE", "send");
+        for name in ["AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_REGION"] {
+            send.remove(name);
+        }
+        let settings = read(&send).ok().unwrap();
+        assert!(settings.credentials.is_none());
+        assert_eq!(settings.values.role, "send");
+    }
+
+    #[test]
+    fn the_settings_of_the_env_local_hold_the_store_and_no_enclave() {
+        let settings = read(&local("reserve")).ok().unwrap();
+        assert_eq!(settings.enclave, None);
+        assert!(settings.credentials.is_some());
+        assert_eq!(
+            settings.values.log_endpoint.as_deref(),
+            Some("http://credential-log-store.character.svc.cluster.local:9000")
+        );
+        assert!(read(&local("send")).ok().unwrap().credentials.is_none());
+    }
+
+    #[test]
+    fn a_variable_that_is_missing_or_malformed_is_named() {
+        for name in prod_call().keys() {
+            let mut environment = prod_call();
+            environment.remove(name);
+            assert_eq!(read(&environment).err(), Some(*name), "{name}");
+            let mut environment = prod_call();
+            environment.insert(name, "");
+            assert_eq!(read(&environment).err(), Some(*name), "{name}");
+        }
+        for name in local("call").keys() {
+            let mut environment = local("call");
+            environment.remove(name);
+            assert_eq!(read(&environment).err(), Some(*name), "{name}");
+        }
+        for (name, value) in [
+            ("CREDENTIAL_ENCLAVE_ENV", "staging"),
+            ("CREDENTIAL_ENCLAVE_ENV", "PROD"),
+            ("CREDENTIAL_ENCLAVE_ROLE", "forward"),
+            ("CREDENTIAL_ENCLAVE_CPU_COUNT", "0"),
+            ("CREDENTIAL_ENCLAVE_CPU_COUNT", "two"),
+            ("CREDENTIAL_ENCLAVE_MEMORY_MIB", "04096"),
+            ("CREDENTIAL_ENCLAVE_MEMORY_MIB", "4 GiB"),
+            ("CREDENTIAL_ENCLAVE_SLOTS", "0"),
+            ("CREDENTIAL_ENCLAVE_SLOTS", "65537"),
+            ("CREDENTIAL_ENCLAVE_LOG_NAME", "Upper-Case"),
+            ("CREDENTIAL_ENCLAVE_LOG_NAME", "ab"),
+            ("CREDENTIAL_ENCLAVE_LOG_REGION", "us west 2"),
+            ("CREDENTIAL_ENCLAVE_LOG_ACCOUNT", "00000000000"),
+            ("CREDENTIAL_ENCLAVE_LOG_ACCOUNT", "00000000000a"),
+            ("CREDENTIAL_ENCLAVE_LOG_BUCKETS", "0"),
+            ("CREDENTIAL_ENCLAVE_LOG_BUCKETS", "10001"),
+            ("AWS_ROLE_ARN", "arn with a blank"),
+        ] {
+            let mut environment = prod_call();
+            environment.insert(name, value);
+            assert_eq!(read(&environment).err(), Some(name), "{name}={value}");
+        }
+        let mut environment = local("call");
+        environment.insert(
+            "CREDENTIAL_ENCLAVE_LOG_ENDPOINT",
+            "credential-log-store:9000",
+        );
+        assert_eq!(
+            read(&environment).err(),
+            Some("CREDENTIAL_ENCLAVE_LOG_ENDPOINT")
+        );
     }
 }

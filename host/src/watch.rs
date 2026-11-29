@@ -1,5 +1,4 @@
-//! The watch of the enclave (enclave.md section 9): whether the enclave the host program
-//! started is still running.
+//! The watch of the node: whether the enclave the host program started is still running.
 //!
 //! The node keeps its state in memory. When the enclave ends on its own (the node program
 //! aborted, the enclave ran out of memory, the hypervisor ended it), that state is gone, and
@@ -7,9 +6,8 @@
 //! host program learns of the end from `nitro-cli describe-enclaves`, which it runs every
 //! [`POLL_INTERVAL`]: the JSON list of the running enclaves holds an object whose `State` is
 //! `RUNNING` while the enclave runs, and holds none after it ended. [`GONE_POLLS`] consecutive
-//! answers without a running enclave confirm the end: the host program then makes the
-//! shutdown collection call (the backend records the node as closed), ends what is left of
-//! the enclave and exits with a status that is not 0, and the container runtime starts the
+//! answers without a running enclave confirm the end: the host program then ends what is left
+//! of the enclave and exits with a status that is not 0, and the container runtime starts the
 //! host program again with a new enclave. One answer without a running enclave does not
 //! confirm the end, and an answer that does not come (`nitro-cli` failed or took longer than
 //! [`DESCRIBE_TIMEOUT`]) changes nothing: a host program that exited on a reading failure
@@ -22,9 +20,13 @@
 //! that does not answer is judged by the list alone, so `/livez` does not depend on the
 //! responsiveness of the node.
 //!
-//! `GET /livez` of the status surface (`health.rs`) answers from the same observations: 200
+//! `GET /livez` of the status server (`status.rs`) answers from the same observations: 200
 //! until the end is confirmed, 503 after. It makes no call to the node, so the responsiveness
 //! of the node (`GET /healthz`) and the life of the enclave are two signals.
+//!
+//! A development node (the env `local`) is a child process of the host program, and there is
+//! no enclave to describe: the end of that process confirms the end at once
+//! ([`EnclaveWatch::end`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -34,9 +36,9 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::health::node_health;
 use crate::log;
 use crate::relay::NodeConnector;
+use crate::status::node_health;
 
 /// Time between two runs of `describe-enclaves`.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -113,6 +115,17 @@ impl EnclaveWatch {
                 true
             }
         }
+    }
+
+    /// Confirms the end of the node at once: the child process of a development node ended.
+    /// Returns true when this call is the one that confirmed it.
+    pub fn end(&self) -> bool {
+        self.last.store(LAST_GONE, Ordering::SeqCst);
+        if self.ended.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.notify.notify_one();
+        true
     }
 
     /// Resolves when the end of the enclave is confirmed.
@@ -203,7 +216,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::testing::{health_body, Behavior, FakeNode};
+    use crate::testing::{health_body, Behavior, FakeNode, Health};
 
     #[test]
     fn the_answer_of_describe_enclaves_says_whether_an_enclave_runs() {
@@ -311,7 +324,7 @@ mod tests {
         let watch = EnclaveWatch::new();
         // Every answer lists no running enclave, but the node answers: the third answer of
         // every run of three is taken as a running enclave, and the end is never confirmed.
-        let node = FakeNode::answering(|_| (200, health_body(true, 1, 1_790_000_000_000)));
+        let node = FakeNode::answering(|_| (200, health_body(&Health::default())));
         let watching = tokio::spawn(keep_watching(
             watch.clone(),
             || Ok("[]".to_string()),

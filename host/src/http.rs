@@ -1,16 +1,22 @@
 //! One HTTP/1.1 exchange over a byte pipe: the client side of the calls the host program makes
-//! (the health call and the configuration call to the node, the shutdown call to the backend).
+//! (the calls to the node, and the call to AWS STS that fetches the credentials of the log
+//! store).
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
-use hyper::header::{HeaderName, HeaderValue, CONNECTION, HOST};
+use hyper::header::{HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, HOST};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinHandle;
 
+use crate::relay::NodeConnector;
+
 /// The `Host` header of a call to the node. The node does not read it.
 pub const NODE_HOST: &str = "credential-enclave";
+
+/// Longest response body of a call to the node the host program reads.
+pub const NODE_REPLY_LIMIT_BYTES: usize = 64 * 1024;
 
 /// A request of the host program.
 pub type HostRequest = Request<Full<Bytes>>;
@@ -101,12 +107,40 @@ where
     })
 }
 
+/// One call to the node over a new connection: `method` and `path` of the call, and a JSON body
+/// when `body` is given. `None` when the connection does not open, the exchange fails or the
+/// response body is longer than [`NODE_REPLY_LIMIT_BYTES`]. The caller sets the time limit.
+pub async fn node_call(
+    node: &dyn NodeConnector,
+    method: Method,
+    path: &str,
+    body: Option<Vec<u8>>,
+) -> Option<Reply> {
+    let stream = node.connect().await.ok()?;
+    let headers: &[(HeaderName, &str)] = match body {
+        Some(_) => &[(CONTENT_TYPE, "application/json")],
+        None => &[],
+    };
+    let request = request(method, NODE_HOST, path, headers, body.unwrap_or_default()).ok()?;
+    exchange(stream, request, NODE_REPLY_LIMIT_BYTES).await.ok()
+}
+
+/// The failure code of a failure response of the node: `code` of
+/// `{"code":"...","message":"...","used":false}`. The empty string for every other body.
+pub fn failure_code(body: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("code")?.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
-    use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
+    use hyper::header::AUTHORIZATION;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::testing::FakeNode;
 
     /// Reads a request up to the end of its head and of a body of `body_length` bytes.
     async fn read_request(stream: &mut tokio::io::DuplexStream, body_length: usize) -> String {
@@ -128,7 +162,7 @@ mod tests {
     async fn an_exchange_writes_the_request_and_reads_the_response() {
         let (near, mut far) = tokio::io::duplex(4096);
         let peer = tokio::spawn(async move {
-            let request = read_request(&mut far, 13).await;
+            let request = read_request(&mut far, 11).await;
             far.write_all(b"HTTP/1.1 201 Created\r\ncontent-length: 5\r\n\r\nhello")
                 .await
                 .unwrap();
@@ -136,13 +170,13 @@ mod tests {
         });
         let request = request(
             Method::POST,
-            "backend.example",
-            "/api/drain?x=1",
+            "sts.us-west-2.amazonaws.com",
+            "/?x=1",
             &[
                 (AUTHORIZATION, "Bearer token-value"),
-                (CONTENT_TYPE, "application/json"),
+                (CONTENT_TYPE, "application/x-www-form-urlencoded"),
             ],
-            br#"{"pod":"p-0"}"#.to_vec(),
+            b"Action=None".to_vec(),
         )
         .unwrap();
         let reply = exchange(near, request, 1024).await.unwrap();
@@ -155,20 +189,21 @@ mod tests {
         );
 
         let written = peer.await.unwrap().to_ascii_lowercase();
-        assert!(
-            written.starts_with("post /api/drain?x=1 http/1.1\r\n"),
-            "{written}"
-        );
+        assert!(written.starts_with("post /?x=1 http/1.1\r\n"), "{written}");
         for line in [
-            "\r\nhost: backend.example\r\n",
+            "\r\nhost: sts.us-west-2.amazonaws.com\r\n",
             "\r\nconnection: close\r\n",
             "\r\nauthorization: bearer token-value\r\n",
-            "\r\ncontent-type: application/json\r\n",
-            "\r\ncontent-length: 13\r\n",
+            "\r\ncontent-type: application/x-www-form-urlencoded\r\n",
+            "\r\ncontent-length: 11\r\n",
         ] {
             assert!(written.contains(line), "{line:?} in {written}");
         }
-        assert!(written.ends_with("\r\n\r\n{\"pod\":\"p-0\"}"), "{written}");
+        assert!(written.ends_with("\r\n\r\naction=none"), "{written}");
+    }
+
+    fn health_request() -> HostRequest {
+        request(Method::GET, NODE_HOST, "/v4/health", &[], Vec::new()).unwrap()
     }
 
     #[tokio::test]
@@ -183,8 +218,7 @@ mod tests {
             .unwrap();
             far
         });
-        let request = request(Method::GET, NODE_HOST, "/v1/health", &[], Vec::new()).unwrap();
-        let reply = exchange(near, request, 1024).await.unwrap();
+        let reply = exchange(near, health_request(), 1024).await.unwrap();
         assert_eq!(reply.status, 200);
         assert_eq!(reply.body, b"abcde");
     }
@@ -199,9 +233,8 @@ mod tests {
                 .unwrap();
             far
         });
-        let request = request(Method::GET, NODE_HOST, "/v1/health", &[], Vec::new()).unwrap();
         assert_eq!(
-            exchange(near, request, 8).await,
+            exchange(near, health_request(), 8).await,
             Err(ExchangeError::TooLarge)
         );
     }
@@ -214,39 +247,61 @@ mod tests {
             far.write_all(b"not http\r\n\r\n").await.unwrap();
             far
         });
-        let request = request(Method::GET, NODE_HOST, "/v1/health", &[], Vec::new()).unwrap();
         assert_eq!(
-            exchange(near, request, 1024).await,
+            exchange(near, health_request(), 1024).await,
             Err(ExchangeError::Failed)
         );
 
         // A peer that closes without an answer.
         let (near, far) = tokio::io::duplex(4096);
         drop(far);
-        let request = request_for_health();
         assert_eq!(
-            exchange(near, request, 1024).await,
+            exchange(near, health_request(), 1024).await,
             Err(ExchangeError::Failed)
         );
-    }
-
-    fn request_for_health() -> HostRequest {
-        request(Method::GET, NODE_HOST, "/v1/health", &[], Vec::new()).unwrap()
     }
 
     #[test]
     fn a_header_value_with_a_line_break_is_not_written() {
         let outcome = request(
             Method::POST,
-            "backend.example",
-            "/drain",
+            "sts.us-west-2.amazonaws.com",
+            "/",
             &[(AUTHORIZATION, "Bearer a\r\nx-injected: 1")],
             Vec::new(),
         );
         assert_eq!(outcome.err(), Some(ExchangeError::Invalid));
         assert_eq!(
-            request(Method::GET, "backend.example", "no slash", &[], Vec::new()).err(),
+            request(Method::GET, NODE_HOST, "no slash", &[], Vec::new()).err(),
             Some(ExchangeError::Invalid)
         );
+    }
+
+    #[tokio::test]
+    async fn a_call_to_the_node_carries_a_json_body_and_reads_the_failure_code() {
+        let node = FakeNode::answering(|call| {
+            match call.path.as_str() {
+            "/v4/boot" => (
+                403,
+                r#"{"code":"not_allowed","message":"the node took other boot values","used":false}"#
+                    .to_string(),
+            ),
+            _ => (200, "{}".to_string()),
+        }
+        });
+        let reply = node_call(
+            node.as_ref(),
+            Method::POST,
+            "/v4/boot",
+            Some(b"{\"slots\":1}".to_vec()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.status, 403);
+        assert_eq!(failure_code(&reply.body), "not_allowed");
+        assert_eq!(failure_code(b"not json"), "");
+        let calls = node.calls();
+        assert_eq!(calls[0].method, "POST");
+        assert_eq!(calls[0].body, b"{\"slots\":1}");
     }
 }

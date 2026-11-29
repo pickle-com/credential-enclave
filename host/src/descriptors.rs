@@ -1,8 +1,8 @@
-//! The open file descriptors of the host program (enclave.md section 9): the limit it raises
-//! at its start and the two gauges of `/metrics`.
+//! The open file descriptors of the host program: the limit it raises at its start and the two
+//! gauges of `/metrics`.
 //!
 //! Every connection of the two relays holds two descriptors of the host program (the socket
-//! of the caller or of the provider, and the vsock socket to the node). The container runtime
+//! of the caller or of the host the node connects to, and the socket to the node). The container runtime
 //! gives the process the limit of the service it runs under; at its start the host program
 //! raises the soft limit of `RLIMIT_NOFILE` to [`DESCRIPTOR_LIMIT`], or to the hard limit
 //! when the target is above it (the container does not hold `CAP_SYS_RESOURCE`, so the hard
