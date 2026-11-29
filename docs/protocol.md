@@ -39,8 +39,8 @@ HKDF is HKDF-SHA256 (RFC 5869), and "salt = none" is the salt of length zero. A 
 receives the master key. It receives the user key and the two public keys (`sign_pk`, `log_pk`)
 from the device.
 
-A node makes two key pairs when it boots, inside the enclave: an Ed25519 signing key and an
-X25519 sealing key. Both live as long as the node process.
+A node makes two key pairs when its process starts, inside the enclave: an Ed25519 signing key
+and an X25519 sealing key. Both live as long as the node process.
 
 Encryption that only its recipient opens is HPKE (RFC 9180) in base mode, one message per seal,
 with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305 (`seal.rs`). A seal is `enc`
@@ -362,10 +362,30 @@ content   = enc (32 bytes) || ct
                        info = UTF-8("pickle.secure.v4.log-body"), aad = no bytes
 ```
 
-An event is a JSON object with `t` (the name of its kind) and `time_ms`. A record states 1 to
-128 events, and a content is at most 1,048,576 bytes. A reader passes over the keys of an event
-it does not know, and shows an event of a kind it does not know by its kind and its time. So a
-node release can add kinds and keys without a change of the format number.
+An event is a JSON object with `t` (the name of its kind) and `time_ms` (the node time at which
+the node made the event). The event of a call that opens or makes a credential record holds
+`record_id`. A record states 1 to 128 events, and a content is at most 1,048,576 bytes. A reader
+passes over the keys of an event it does not know, and shows an event of a kind it does not
+know by its kind and its time. So a node release can add kinds and keys without a change of the
+format number.
+
+A caller can state what a call is for in a text of at most 256 characters. The node cannot
+check that text, so it writes it into the one key `context` of the event. Every other value of
+an event is one the node verified itself, and the access log screen shows the two apart.
+
+| `t` | Made by | Keys besides `t`, `time_ms`, `record_id` and `context` |
+| --- | --- | --- |
+| `setting` | the commands `set`, `off` and `renew` (a record of the family `s`) | `gen`, `state`, `days` (the values of the name), `cause` (`set`, `off` or `renew`) |
+| `provider_request` | `forward`, `forward/batch` | `provider`, `definitions` (the tag of the definition release the call used), `definitions_sha256`, `method`, `host`, `path`, `query`, `body_bytes`, `body_sha256` |
+| `token_exchange` | `oauth/complete` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the token address). `record_id` is the id of the record the node is about to make |
+| `token_merge` | `oauth/merge` | `provider`, `definitions`, `definitions_sha256`, `previous_record_id` |
+| `token_refresh` | `refresh` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the token address) |
+| `token_revoke` | `revoke` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the revocation address), `sent` (whether the node sends a request to it) |
+| `mail_request` | the mail calls | `provider`, `action` (`verify`, `folders`, `search`, `read` or `submit`), `host`, `port`, `recipients` (the number of addresses a `submit` goes to) |
+
+The calls of the vault make events of their own kinds, by the same rules: among them
+`secret_release` and `totp_code` (a value or a code handed out for a web page, with the origin
+the caller stated) and `secret_request` (a value handed on for one HTTP request).
 
 **The setting of a delegation** at a time is computed from every setting record of the key:
 without a record the key has no setting and its delegation is off. Otherwise the setting of the
