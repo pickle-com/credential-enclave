@@ -1,8 +1,17 @@
-//! The platform layer (enclave.md section 2): attestation, randomness, trusted time, the
-//! listener for backend calls and the outbound byte pipe to providers.
+//! What differs between the two platforms of the node program: the attestation document, the
+//! random source, the trusted time, the place where calls arrive and the outbound byte pipe.
 //!
-//! Code outside this module does not know which platform it runs on. It holds a
-//! [`SharedPlatform`] and calls its operations.
+//! | | `nitro` | `local` |
+//! | --- | --- | --- |
+//! | Attestation document | asked of the Nitro Secure Module with the binding as `user_data` | the unsigned document of a development node |
+//! | Random bytes | the kernel random source, which has to be `nsm-hwrng` | the kernel random source |
+//! | Trusted time | the `timestamp` of an attestation document of the Nitro Secure Module | the system time |
+//! | Where calls arrive | vsock port 8080 | TCP `127.0.0.1:8081` |
+//! | Outbound connections | the relay of the host program, vsock port 8443 of the parent instance | a direct TCP connection |
+//!
+//! Every other part of the program is the same on both. Code outside this module does not
+//! know which platform it runs on: it holds a [`SharedPlatform`] and calls its operations. A
+//! node on the platform `local` is a development node.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -23,8 +32,11 @@ pub mod nitro;
 #[cfg(target_os = "linux")]
 pub use lingering::{Lingerers, Lingering};
 
-/// The port a node listens on: vsock 8080 on nitro, TCP 8080 on local.
+/// The vsock port a node on the platform `nitro` listens on.
 pub const LISTEN_PORT: u16 = 8080;
+
+/// The TCP address a node on the platform `local` listens on.
+pub const LOCAL_LISTEN_ADDRESS: (&str, u16) = ("127.0.0.1", 8081);
 
 /// A platform failure. The message is a fixed string: it never carries key material, request
 /// bodies or addresses.
@@ -41,8 +53,7 @@ impl std::error::Error for PlatformError {}
 
 /// Why the platform could not open a byte pipe to a provider or to the log store. Each variant
 /// carries a fixed string of the source: it never carries key material, request bodies or
-/// addresses. The two kinds are counted apart by `egress` of `GET /v1/health` (enclave.md
-/// 5.1), and both are repeated by the node before any request byte left it (enclave.md 5.14).
+/// addresses. Both are failures before any request byte left the node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectError {
     /// The pipe itself could not be opened: on nitro the vsock connection to the egress relay
@@ -67,7 +78,7 @@ pub trait ByteStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> ByteStream for T {}
 
-/// A connection accepted from the backend or opened towards a provider.
+/// A connection accepted from a caller or opened towards a provider.
 pub type Stream = Box<dyn ByteStream>;
 
 /// A stream whose writes are attempted each time they are asked for, not only after the stream
@@ -80,7 +91,7 @@ pub type Stream = Box<dyn ByteStream>;
 /// room, and a close of the peer changes neither. A write that waits for that event waits
 /// without an end. An attempted write to a connection whose peer closed fails at once, and
 /// what holds the stream asks for a write that waits again at its own pace
-/// (`crate::inbound::TimedStream`).
+/// (the stream of a connection in `crate::api`).
 ///
 /// The stream writes several buffers in one write (`is_write_vectored`): the HTTP connection
 /// of a caller then keeps the body of a response as it is until the stream took it, and does
@@ -216,7 +227,7 @@ impl AsyncWrite for VsockConnection {
     }
 }
 
-/// The place where backend calls arrive.
+/// The place where calls arrive.
 pub enum Listener {
     Tcp(TcpListener),
     /// A vsock listener, and the connections of the node that wait for the end of their
@@ -258,26 +269,25 @@ impl Listener {
     }
 }
 
-/// The operations a platform provides (enclave.md section 2).
+/// The operations a platform provides.
 pub trait Platform: Send + Sync + 'static {
     /// `"nitro"` or `"local"`.
     fn name(&self) -> &'static str;
-    /// The custody of the user keys a node on this platform holds (protocol.md section 3):
-    /// `"enclave"` on nitro, `"operator"` on local.
-    fn custody(&self) -> &'static str;
     /// The measurement of this node: its own PCR0, PCR1 and PCR2 on nitro, `None` on local.
     fn measurement(&self) -> Option<Measurement>;
-    /// The platform attestation document over `user_data` and `nonce`.
-    fn attestation(&self, user_data: &[u8], nonce: &[u8]) -> Result<Vec<u8>, PlatformError>;
+    /// The attestation document of the node over `binding`. On nitro the Nitro Secure Module
+    /// signs it with the binding as `user_data` and without a nonce and a public key, and a
+    /// document that states a measurement of all zeros (an enclave in debug mode) is a
+    /// failure. On local it is the unsigned document of a development node.
+    fn attestation(&self, binding: &[u8]) -> Result<Vec<u8>, PlatformError>;
     /// Fills `out` with kernel randomness.
     fn fill_random(&self, out: &mut [u8]) -> Result<(), PlatformError>;
     /// The time the hypervisor gives, in Unix epoch milliseconds.
     fn trusted_time_ms(&self) -> Result<u64, PlatformError>;
-    /// Opens the listener for backend calls of a node that holds `connections` connections
-    /// from the backend at once (enclave.md section 8). On nitro the queue of the listener
-    /// holds as many connections that wait for accept, so the kernel refuses no connection
-    /// the node has a place for. The local platform leaves the queue of its TCP listener as
-    /// the library sets it.
+    /// Opens the listener for the calls of a node that holds `connections` connections from
+    /// callers at once. On nitro the queue of the listener holds as many connections that
+    /// wait for accept, so the kernel refuses no connection the node has a place for. The
+    /// local platform leaves the queue of its TCP listener as the library sets it.
     fn listen(
         &self,
         connections: usize,
@@ -290,9 +300,9 @@ pub trait Platform: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Stream, ConnectError>> + Send;
     /// The connections the node is done with that wait for the end of their peer at this
     /// moment, and the connections it closed before their peer had reported its end since it
-    /// started (`lingering_connections` and `lingering_cut` of `load` of health). `None` on a
-    /// platform that closes a connection when the node is done with it: only the vsock
-    /// connections of nitro wait.
+    /// started (`lingering_connections` and `lingering_cut` of health). `None` on a platform
+    /// that closes a connection when the node is done with it: only the vsock connections of
+    /// nitro wait.
     fn lingering(&self) -> Option<(usize, u64)> {
         None
     }
@@ -305,9 +315,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// implementation below.
 pub trait DynPlatform: Send + Sync + 'static {
     fn name(&self) -> &'static str;
-    fn custody(&self) -> &'static str;
     fn measurement(&self) -> Option<Measurement>;
-    fn attestation(&self, user_data: &[u8], nonce: &[u8]) -> Result<Vec<u8>, PlatformError>;
+    fn attestation(&self, binding: &[u8]) -> Result<Vec<u8>, PlatformError>;
     fn fill_random(&self, out: &mut [u8]) -> Result<(), PlatformError>;
     fn trusted_time_ms(&self) -> Result<u64, PlatformError>;
     fn listen(&self, connections: usize) -> BoxFuture<'_, Result<Listener, PlatformError>>;
@@ -324,16 +333,12 @@ impl<P: Platform> DynPlatform for P {
         Platform::name(self)
     }
 
-    fn custody(&self) -> &'static str {
-        Platform::custody(self)
-    }
-
     fn measurement(&self) -> Option<Measurement> {
         Platform::measurement(self)
     }
 
-    fn attestation(&self, user_data: &[u8], nonce: &[u8]) -> Result<Vec<u8>, PlatformError> {
-        Platform::attestation(self, user_data, nonce)
+    fn attestation(&self, binding: &[u8]) -> Result<Vec<u8>, PlatformError> {
+        Platform::attestation(self, binding)
     }
 
     fn fill_random(&self, out: &mut [u8]) -> Result<(), PlatformError> {

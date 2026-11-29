@@ -1,5 +1,5 @@
-//! The frame of `POST /v1/forward` (enclave.md 5.8), used for the request body and for the
-//! response body:
+//! The frame of `forward`, `forward/batch`, the mail calls and `vault/send`, used for the
+//! request body and for the response body. A frame carries a JSON meta and a payload of bytes:
 //!
 //! ```text
 //! frame = meta_len (unsigned 32 bit, big-endian) || meta (UTF-8 JSON, meta_len bytes) || payload

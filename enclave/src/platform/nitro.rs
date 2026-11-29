@@ -1,6 +1,6 @@
 //! The nitro platform: a process inside an AWS Nitro enclave. Attestation comes from the Nitro
-//! Secure Module (`/dev/nsm`), the listener is vsock port 8080 and providers are reached through
-//! the egress relay of the parent instance (vsock CID 3, port 8443).
+//! Secure Module (`/dev/nsm`), the listener is vsock port 8080 and outbound connections go
+//! through the relay of the host program on the parent instance (vsock CID 3, port 8443).
 //!
 //! The platform itself is compiled on Linux only. The pure helpers of this file (the timestamp
 //! and the measurement of an attestation document, the egress relay handshake) are also
@@ -21,7 +21,8 @@ const UNREADABLE: PlatformError =
 ///
 /// The document is read by the attestation module of the protocol crate, the reader every
 /// verifier of a node uses. Its signature is not verified here: the node reads a document it
-/// received from its own `/dev/nsm`. A document a peer sent is verified by `crate::attest`.
+/// received from its own `/dev/nsm`. The document of another node is verified by the
+/// verification of a node of the protocol crate.
 pub fn attestation_timestamp(document: &[u8]) -> Result<u64, PlatformError> {
     read_unverified_nitro_document(document)
         .map(|document| document.timestamp_ms)
@@ -107,7 +108,7 @@ mod enclave {
     /// The vsock port of the egress relay in the host program.
     const EGRESS_PORT: u32 = 8443;
     /// The kernel file that caps the queue of connections that wait for accept on every
-    /// listener (enclave.md section 8).
+    /// listener.
     const SOMAXCONN: &str = "/proc/sys/net/core/somaxconn";
     /// The kernel file that names the active hardware random source.
     const RNG_CURRENT: &str = "/sys/class/misc/hw_random/rng_current";
@@ -190,8 +191,7 @@ mod enclave {
             // A panic inside one request to the device (the encoding of the request, the
             // reading of its answer) leaves the descriptor as it was, so the lock is used
             // as it is after one: the next request is made, the clock is corrected and the
-            // node attests. This is the one lock of the program that is no lock of state
-            // (`crate::faults::Lock`).
+            // node attests. This lock guards no state.
             self.nsm
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -204,16 +204,15 @@ mod enclave {
             "nitro"
         }
 
-        fn custody(&self) -> &'static str {
-            "enclave"
-        }
-
         fn measurement(&self) -> Option<Measurement> {
             Some(self.measurement)
         }
 
-        fn attestation(&self, user_data: &[u8], nonce: &[u8]) -> Result<Vec<u8>, PlatformError> {
-            self.document(Some(user_data), Some(nonce))
+        fn attestation(&self, binding: &[u8]) -> Result<Vec<u8>, PlatformError> {
+            let document = self.document(Some(binding), None)?;
+            // A node gives out no document of an enclave in debug mode.
+            attestation_measurement(&document)?;
+            Ok(document)
         }
 
         fn fill_random(&self, out: &mut [u8]) -> Result<(), PlatformError> {
