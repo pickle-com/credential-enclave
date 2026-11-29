@@ -15,11 +15,20 @@
 //   --user-id ID           the account id the app is bound to (the bridge earlier names the
 //                          master key item of the earlier programs by it). Read from the backend
 //                          without it
-//   --source FILE          the source to run. Without it the assembly of this work tree
+//   --source FILE          the source to run. Without it the assembly of this work tree. On the
+//                          bridge screens, while screens/ of this work tree holds no component,
+//                          the assembly takes one bare component per screen of contract.json, so
+//                          the program has its screens to open
 //   --action NAME[:JSON]   an action to send to the protected screen a procedure opens, in the
-//                          order given (bridge screens). Repeatable
+//                          order given (bridge screens). Repeatable. The first goes out 700 ms
+//                          after the screen opened; a screen that is still open after the last
+//                          one is closed with the action close
 //   --return ADDRESS       what the authentication window returns (null without it: the user
-//                          closed the window)
+//                          closed the window). With the word ask the command prints the address
+//                          the program opens and waits for one line of the standard input: the
+//                          address the window returned, or an empty line for a window the user
+//                          closed. The program then asks the backend whether the authorization
+//                          ended, so an authorization finished in a browser counts
 //   --no-start             do not send the start event before the procedures
 //   --verbose              print the requests and the log lines of the program
 //
@@ -27,9 +36,11 @@
 // The command prints one JSON line for every procedure and ends with the status 1 when one failed.
 import fs from "node:fs";
 import process from "node:process";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
-import { assemble } from "../build.mjs";
-import { Device, SecureError } from "./harness.mjs";
+import { assemble, readScreenFiles } from "../build.mjs";
+import { Device, SecureError, bareScreens } from "./harness.mjs";
 import { EarlierDevice } from "./earlier.mjs";
 
 function usage(message) {
@@ -149,11 +160,23 @@ async function main() {
     else device.keyStore.set(name, kept.keys[name]);
   }
   device.state = kept.state || {};
-  device.webAuth = (args) => {
+  device.webAuth = async (args) => {
     console.error("the program opens the authentication window at " + args.url);
-    return options.back;
+    if (options.back !== "ask") return options.back;
+    console.error("finish it in a browser, then enter the address it returned (or an empty line):");
+    const lines = readline.createInterface({ input: process.stdin });
+    const line = await new Promise((resolve) => {
+      lines.once("line", resolve);
+      lines.once("close", () => resolve(""));
+    });
+    lines.close();
+    return line.trim() === "" ? null : line.trim();
   };
-  const source = options.source === null ? assemble() : fs.readFileSync(options.source, "utf8");
+  let source = null;
+  if (options.source !== null) source = fs.readFileSync(options.source, "utf8");
+  else if (options.bridge === "screens" && Object.keys(readScreenFiles(fileURLToPath(new URL("../screens", import.meta.url))).components).length === 0) {
+    source = assemble({ screens: bareScreens() });
+  } else source = assemble();
   device.load(source);
   console.error("program version " + device.program.version + " on the bridge " + options.bridge + ", env " + options.env);
 

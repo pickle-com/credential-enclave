@@ -14,7 +14,7 @@ const PROBED = [
   "setCommand", "offCommand", "depositCommand", "sealCommand", "readReply", "openSigned", "listRequest",
   "signedAuthorization", "operatorApprovalBytes", "readReleaseStatement", "verifyProof", "verifyOperatorSignature",
   "verifyNodeFor", "isSiteHost", "isSlot", "readReach", "readSecretPlaintext", "secretPlaintext", "readOneTime",
-  "SECRET_NAME", "VAULT_PADDED_BYTES", "VAULT_VALUE_BYTES", "ONE_TIME_VALUE_BYTES",
+  "SECRET_NAME", "VAULT_PADDED_BYTES", "VAULT_VALUE_BYTES", "ONE_TIME_VALUE_BYTES", "REQUEST_VALUE_BYTES_MIN",
 ];
 
 // The check of verifyProof that each reason of a failed verification belongs to.
@@ -259,6 +259,7 @@ export function compareVectors(file) {
   }
   expect("pad steps", same(probe.VAULT_PADDED_BYTES, secrets.pad_steps) && probe.VAULT_VALUE_BYTES === secrets.limits.stored_value_bytes &&
     probe.ONE_TIME_VALUE_BYTES === secrets.limits.one_time_value_bytes);
+  expect("shortest value of a request", probe.REQUEST_VALUE_BYTES_MIN === secrets.limits.request_value_bytes_min);
   for (const item of secrets.padding) {
     let length = null;
     try {

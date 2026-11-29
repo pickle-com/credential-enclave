@@ -179,7 +179,7 @@ test("a value entered for an item is bound to the places its screen showed", asy
   await arm(device);
   // A value for requests that no node would send, an empty value and a value that is too long.
   assert.equal(await failureOf(act(device, "save", { value: "short" })), "invalid_input");
-  assert.equal(await failureOf(act(device, "save", { value: " \t1234567 \ufeff\n" })), "invalid_input");
+  assert.equal(await failureOf(act(device, "save", { value: " \t1234567\u00a0\ufeff\n" })), "invalid_input");
   assert.equal(await failureOf(act(device, "save", { value: "" })), "invalid_input");
   assert.equal(await failureOf(act(device, "save", { value: "x".repeat(12001) })), "too_large");
   assert.equal(await failureOf(act(device, "show")), "record_invalid");

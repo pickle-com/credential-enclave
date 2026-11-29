@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { Device, World, buildSource, register } from "./harness.mjs";
+import { Device, World, buildSource, failureOf, register } from "./harness.mjs";
 import { EarlierDevice, EarlierNode, earlierLedger, sealLedger } from "./earlier.mjs";
 
 const SOURCE = buildSource();
@@ -117,6 +117,11 @@ test("nothing is kept while the request of the shared ledger is not answered wit
   assert.equal(device.state.grant.state, "none");
   // The read of the access log keeps nothing either.
   await device.run("read_log", { limit: 50 });
+  assert.equal(keptSetting(device, keys), null);
+  // A request that needs the delegation does not say that the user turned it off: the device
+  // did not learn the setting.
+  assert.equal(await failureOf(device.run("connect", { target: "gmail" })), "unavailable");
+  assert.equal(world.sent("/api/secure/v4/connections/").length, 0);
   assert.equal(keptSetting(device, keys), null);
   // Once the backend answers, the next opening of the app moves the setting.
   world.earlier.status = 200;

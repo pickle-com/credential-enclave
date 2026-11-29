@@ -341,8 +341,10 @@ async function turnOff(key, turn) {
 // ---- The requests that need a delegation at a node ----
 
 /** Passes when the device knows that the delegation of the key is on, after reading the setting
- *  when it does not; delegation_off otherwise, and the failure of the read when the list could
- *  not be read. So a user who turned the delegation off learns it before entering a value. */
+ *  when it does not. Otherwise delegation_off when the device knows a setting that is not on (or
+ *  that no setting is recorded), unavailable when it could not learn the setting, and the failure
+ *  of the read when the list could not be read. So a user who turned the delegation off learns it
+ *  before entering a value. */
 async function ensureOn(key, turn) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const kept = keptDelegation(key.keyId);
@@ -353,7 +355,11 @@ async function ensureOn(key, turn) {
     // A read a command overlapped is not followed; the setting is read once more.
     if (read.followed) break;
   }
-  if (!knowsOn(keptDelegation(key.keyId))) throw fail("delegation_off");
+  const kept = keptDelegation(key.keyId);
+  if (knowsOn(kept)) return;
+  // A device that still keeps nothing did not learn the setting (what the user set before the
+  // rebuild could not be moved yet): that is no delegation the user turned off.
+  throw fail(kept === null ? "unavailable" : "delegation_off");
 }
 
 /** Sends a request that a node handles only with a delegation of the key. When the backend
