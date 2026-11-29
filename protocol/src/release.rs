@@ -212,6 +212,20 @@ pub fn is_release_tag(kind: ReleaseKind, release: &str, version: Option<u64>) ->
     }
 }
 
+/// The version of a program release: a JSON number whose value is an integer from 1 to
+/// [`limits::INTEGER_MAX`]. The number is read by its value and not by the text that wrote it
+/// (`100`, `100.0` and `1e2` are the same version), as the secure program reads it: a statement
+/// a device takes is one the public verifier takes.
+fn program_version(value: &Value) -> Option<u64> {
+    let range = 1..=limits::INTEGER_MAX;
+    if let Some(version) = value.as_u64() {
+        return range.contains(&version).then_some(version);
+    }
+    let number = value.as_f64()?;
+    let whole = number.fract() == 0.0 && number >= 1.0 && number <= limits::INTEGER_MAX as f64;
+    whole.then_some(number as u64)
+}
+
 /// Reads a release statement of the kind `kind` from a JSON object: `kind` is that kind, the
 /// keys of the kind have their form, and `release` has the form of the tag of the kind
 /// ([`is_release_tag`]). Every other value is `None`. Other keys are not read.
@@ -241,10 +255,7 @@ pub fn read_statement(statement: &Value, kind: ReleaseKind) -> Option<ReleaseSta
             Subject::Node { pcrs }
         }
         ReleaseKind::Program => Subject::Program {
-            version: object
-                .get("version")?
-                .as_u64()
-                .filter(|version| *version <= limits::INTEGER_MAX)?,
+            version: program_version(object.get("version")?)?,
             sha256: hex_decode::<32>(text("sha256")?)?,
         },
         ReleaseKind::Definitions => Subject::Definitions {
@@ -1466,6 +1477,32 @@ mod tests {
             verify_proof(&proof, ReleaseKind::Definitions, &other.trust()),
             Err(ProofError::CertificateIssuer)
         );
+    }
+
+    #[test]
+    fn the_version_of_a_program_release_is_read_by_its_value() {
+        let statement = |version: Value, release: &str| {
+            json!({
+                "kind": "program", "release": release, "git_commit": "0".repeat(40),
+                "version": version, "sha256": "0".repeat(64),
+            })
+        };
+        let read = |version: Value, release: &str| {
+            read_statement(&statement(version, release), ReleaseKind::Program)
+                .and_then(|stated| stated.version())
+        };
+        assert_eq!(read(json!(100), "secure-program-v100"), Some(100));
+        // The text that wrote the number is not read.
+        assert_eq!(read(json!(100.0), "secure-program-v100"), Some(100));
+        assert_eq!(
+            read(serde_json::from_str("1e2").unwrap(), "secure-program-v100"),
+            Some(100)
+        );
+        // No version is below 1, and none is a fraction or a text.
+        assert_eq!(read(json!(0), "secure-program-v0"), None);
+        assert_eq!(read(json!(-1), "secure-program-v-1"), None);
+        assert_eq!(read(json!(100.5), "secure-program-v100"), None);
+        assert_eq!(read(json!("100"), "secure-program-v100"), None);
     }
 
     #[test]
