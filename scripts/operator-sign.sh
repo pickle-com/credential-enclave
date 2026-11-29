@@ -36,7 +36,8 @@ if [ "$(git -C "$ROOT" rev-parse HEAD)" != "$(git -C "$ROOT" rev-parse "refs/tag
   echo "operator-sign: the checkout is not at $TAG (git fetch --tags, then git checkout $TAG)" >&2; exit 2
 fi
 
-cargo build --quiet --release --locked --manifest-path "$ROOT/Cargo.toml" -p credential-enclave-verify
+# cargo takes the toolchain of rust-toolchain.toml from the directory it runs in.
+(cd "$ROOT" && cargo build --quiet --release --locked -p credential-enclave-verify)
 swift build --quiet -c release --package-path "$ROOT/operator-sign"
 VERIFY=$ROOT/target/release/credential-enclave-verify
 SIGN=$ROOT/operator-sign/.build/release/credential-enclave-operator-sign
