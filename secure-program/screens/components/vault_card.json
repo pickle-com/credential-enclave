@@ -616,7 +616,7 @@
           {
             "type": "stack",
             "props": {"axis": "v", "align": "center"},
-            "style": {"max_width": "fill", "padding_bottom": "keyboard.inset > 0 ? 12 : 18", "hit_disabled": true},
+            "style": {"max_width": "fill", "padding_horizontal": "device.platform == 'android' ? 16 : 20", "padding_bottom": "keyboard.inset > 0 ? 12 : 18", "hit_disabled": true},
             "children": [
               {"type": "notice_pill", "visible": "local.notice_visible", "props": {"text": "${local.notice_text}"}}
             ]

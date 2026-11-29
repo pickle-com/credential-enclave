@@ -5,7 +5,7 @@
   "tree": {
     "type": "stack",
     "props": {"axis": "z", "align": "bottom"},
-    "style": {"max_width": "fill", "max_height": "fill"},
+    "style": {"max_width": "fill", "max_height": "fill", "edge_to_edge": ["bottom"]},
     "motion": {"atom": "dim-fade", "transition": "fade"},
     "children": [
       {
