@@ -30,6 +30,10 @@ program opens them: `src/screens.js` holds the frame (opening, the actions, clos
 `src/screen_flows.js` and the end of `src/vault.js` hold what each screen is handed and what its
 actions do.
 
+An app build without protected screens has none. There the screens of these procedures are the
+ones the backend serves, and a value entered on one is stored as a value that came through the
+operator domain ([What is in effect today](../README.md#what-is-in-effect-today)).
+
 `screens/contract.json` names, for every protected screen, the values the program hands it
 (`values`: the keys of `screenOpen`, read by the definition as `params.{key}`) and the actions it
 takes (`actions`: the names a component sends with `secure_run`, and `back`, which the back
@@ -134,5 +138,5 @@ The workflow `.github/workflows/secure-program-release.yml` then runs the checks
 release statement `{"kind":"program","release","git_commit","version","sha256"}`, has GitHub sign
 it into the public ledger (`proof.json`), checks that the program of the tag and the program of
 the version before accept that proof, and makes the GitHub release with `secure-program.js`,
-`statement.json`, `proof.json` and `provenance.json`. The operator signature of a release is made
-outside this repository, for one env at a time.
+`statement.json`, `proof.json` and `provenance.json`. No workflow makes the operator signature of a
+release: a person makes it on a Mac with `scripts/operator-sign.sh`, for one env at a time.

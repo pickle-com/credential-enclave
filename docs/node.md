@@ -260,11 +260,16 @@ POST /v4/vault/send
      meta of the request: {"envelope":{...},"headers":[["name","value"]],"timeout_ms":30000}
      payload of the request: the body of the request, with the placeholder in the place of the value
      answer: a stream whose meta is {"status":200,"headers":[["name","value"]]}
+
+POST /v4/mail/verify, POST /v4/mail/read, POST /v4/mail/submit
+     meta of the request: {"user_id":"...","record":{...},"context":"...","request":{...}}
+     meta of the answer:  {"result":"ok","log_item":"..."}
 ```
 
-The mail calls take a record of kind `app_password` and one action:
+The mail calls take a record of kind `app_password`. `request` and the payload of the answer
+are:
 
-| Call | Action | What the node does | Answer |
+| Call | `request` | What the node does | Payload of the answer |
 | --- | --- | --- | --- |
 | `mail/verify` | `{}` | signs in to IMAP and to SMTP with the mail app password, one after the other | `{"identity":"<the address of the account>"}` |
 | `mail/read` | `{"action":"folders"}` | reads the names of the mailboxes | `{"folders":[{"name":"INBOX"}]}` |
