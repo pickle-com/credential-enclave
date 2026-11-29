@@ -1,0 +1,25 @@
+{
+  "props": {
+    "glyph_size": {"type": "double", "default": 24}
+  },
+  "tree": {
+    "type": "button",
+    "props": {"accessibility_label": {"$m": "common.back"}, "haptic": "light_impact"},
+    "style": {"width": 44, "height": 44, "shape": "circle", "glass": "buttonCircleSystem"},
+    "on": {"tap": {"action": "secure_run", "procedure": "close"}},
+    "children": [
+      {
+        "type": "image",
+        "visible": "device.platform != 'android'",
+        "props": {"asset": "settings-chevron-left", "tint": "@textOnGlass", "fit": "fit"},
+        "style": {"width": "props.glyph_size", "height": "props.glyph_size"}
+      },
+      {
+        "type": "image",
+        "visible": "device.platform == 'android'",
+        "props": {"asset": "android-icon-arrow-left", "tint": "@textOnGlassSecondary", "fit": "fit"},
+        "style": {"width": "props.glyph_size", "height": "props.glyph_size"}
+      }
+    ]
+  }
+}

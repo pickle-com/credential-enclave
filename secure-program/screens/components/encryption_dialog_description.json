@@ -1,0 +1,10 @@
+{
+  "props": {
+    "text": {"type": "string"}
+  },
+  "tree": {
+    "type": "text",
+    "props": {"content": "props.text"},
+    "style": {"font_size": 15, "line_height": 21, "color": "@textSecondary", "text_align": "center", "max_width": "fill", "fixed_size": "vertical"}
+  }
+}

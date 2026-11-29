@@ -1,0 +1,55 @@
+{
+  "props": {
+    "background": {"type": "color", "default": "@surfaceScreen"},
+    "height": {"type": "double"},
+    "constant_until": {"type": "double"}
+  },
+  "tree": {
+    "type": "stack",
+    "props": {"axis": "z", "align": "top"},
+    "style": {"max_width": "fill", "height": "props.height", "hit_disabled": true},
+    "children": [
+      {
+        "type": "shape",
+        "visible": "device.platform == 'android'",
+        "props": {"kind": "rect", "fill": "props.background"},
+        "style": {"max_width": "fill", "max_height": "fill", "hit_disabled": true}
+      },
+      {
+        "type": "progressive_blur",
+        "visible": "device.platform != 'android'",
+        "props": {"constant_until": 0, "max_radius": 2},
+        "style": {"max_width": "fill", "max_height": "fill", "hit_disabled": true}
+      },
+      {
+        "type": "stack",
+        "visible": "device.platform != 'android'",
+        "props": {"axis": "v", "spacing": 0},
+        "style": {"max_width": "fill", "max_height": "fill", "hit_disabled": true},
+        "children": [
+          {
+            "type": "shape",
+            "props": {"kind": "rect", "fill": "#FFFFFF@0.8/#101114@0.8"},
+            "style": {"max_width": "fill", "height": "props.constant_until"}
+          },
+          {
+            "type": "shape",
+            "props": {
+              "kind": "rect",
+              "fill": {
+                "axis": "vertical",
+                "stops": [
+                  {"color": "#FFFFFF@0.8/#101114@0.8", "location": 0.0},
+                  {"color": "#FFFFFF@0.695/#101114@0.695", "location": 0.213},
+                  {"color": "#FFFFFF@0.442/#101114@0.442", "location": 0.591},
+                  {"color": "#FFFFFF@0.0/#101114@0.0", "location": 1.0}
+                ]
+              }
+            },
+            "style": {"max_width": "fill", "max_height": "fill"}
+          }
+        ]
+      }
+    ]
+  }
+}

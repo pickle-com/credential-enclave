@@ -1,0 +1,236 @@
+{
+  "props": {},
+  "derived": {
+    "busy": "local.busy ?? false",
+    "req_waiting": "params.role == 'requesting' && params.stage != 'code_entry' && params.stage != 'replied' && params.stage != 'done' && params.stage != 'failed' && params.stage != 'expired' && params.stage != 'declined' && params.stage != 'cancelled' && params.stage != 'taken'",
+    "req_code_entry": "params.role == 'requesting' && params.stage == 'code_entry'",
+    "req_replied": "params.role == 'requesting' && params.stage == 'replied'",
+    "req_done": "params.role == 'requesting' && params.stage == 'done'",
+    "req_start_again": "params.role == 'requesting' && (params.stage == 'failed' || params.stage == 'expired' || params.stage == 'declined' || params.stage == 'cancelled' || params.stage == 'taken')",
+    "app_pending": "params.role != 'requesting' && params.stage == 'pending_approval'",
+    "app_approved": "params.role != 'requesting' && params.stage == 'approved'",
+    "app_shared": "params.role != 'requesting' && (params.stage == 'sealed' || params.stage == 'done')",
+    "app_failed": "params.role != 'requesting' && params.stage == 'failed'",
+    "app_cancelled": "params.role != 'requesting' && params.stage != 'pending_approval' && params.stage != 'approved' && params.stage != 'sealed' && params.stage != 'done' && params.stage != 'failed' && params.stage != 'expired' && params.stage != 'taken'",
+    "ongoing": "(params.role == 'requesting' && params.stage != 'done' && params.stage != 'failed' && params.stage != 'expired' && params.stage != 'declined' && params.stage != 'cancelled' && params.stage != 'taken') || (params.role != 'requesting' && params.stage == 'approved')",
+    "ended": "(params.role == 'requesting' && (params.stage == 'done' || params.stage == 'failed' || params.stage == 'expired' || params.stage == 'declined' || params.stage == 'cancelled' || params.stage == 'taken')) || (params.role != 'requesting' && params.stage != 'pending_approval' && params.stage != 'approved')",
+    "failed_entry": "params.role == 'requesting' && params.stage == 'code_entry' && (local.error ?? '') != '' && local.error != 'too_early' && local.error != 'screen_closed'",
+    "failed_auth": "params.role != 'requesting' && params.stage == 'pending_approval' && (local.error ?? '') == 'auth_failed'",
+    "failed_approve": "params.role != 'requesting' && params.stage == 'pending_approval' && (local.error ?? '') != '' && local.error != 'auth_failed' && local.error != 'too_early' && local.error != 'screen_closed'"
+  },
+  "tree": {
+    "type": "screen",
+    "children": [
+      {
+        "type": "shape",
+        "props": {"kind": "rect", "fill": "#000000@0.2/#000000@0.4"},
+        "style": {"max_width": "fill", "max_height": "fill", "edge_to_edge": true},
+        "motion": {"atom": "popover-in", "transition": "fade"}
+      },
+      {
+        "type": "stack",
+        "props": {"axis": "z", "align": "center"},
+        "style": {"max_width": "fill", "max_height": "fill"},
+        "motion": {"atom": "screen-crossfade", "animate_on": "params.stage + '|' + (local.error ?? '')"},
+        "children": [
+          {
+            "type": "stack",
+            "props": {"axis": "v", "align": "center", "spacing": 12},
+            "style": {"width": 300, "background": "#FFFFFF@0.7/#424651@0.74", "material": "ultra_thin", "corner_radius": 33, "padding_top": 24, "padding_horizontal": 22, "padding_bottom": 20},
+            "motion": {"atom": "popover-in"},
+            "children": [
+              {
+                "type": "stack",
+                "props": {"axis": "z"},
+                "style": {"width": 64, "height": 64, "background": "@surfaceFillSoft", "corner_radius": 22},
+                "children": [
+                  {
+                    "type": "image",
+                    "props": {"runtime_path": "definition_image/encryption-icon-key-large", "fit": "fit", "tint": "#000000@0.4/#FFFFFF@0.6"},
+                    "style": {"width": 29, "height": 29}
+                  }
+                ]
+              },
+              {
+                "type": "stack",
+                "props": {"axis": "z"},
+                "style": {"max_width": "fill"},
+                "motion": {"atom": "key-transfer-received", "animate_on": "derived.req_done", "haptic_on_change": true},
+                "children": [
+                  {"type": "key_transfer_title", "visible": "derived.req_waiting", "props": {"text": {"$m": "native.KeyTransfer.waitingTitle"}}},
+                  {"type": "key_transfer_title", "visible": "derived.req_code_entry", "props": {"text": {"$m": "native.KeyTransfer.codeEntryTitle"}}},
+                  {"type": "key_transfer_title", "visible": "derived.req_replied", "props": {"text": {"$m": "native.KeyTransfer.receivingTitle"}}},
+                  {"type": "key_transfer_title", "visible": "derived.req_done", "props": {"text": {"$m": "native.KeyTransfer.receivedTitle"}}},
+                  {
+                    "type": "key_transfer_title",
+                    "visible": "(params.role == 'requesting' && params.stage == 'failed' && params.failure == 'code_mismatch') || derived.app_failed",
+                    "props": {"text": {"$m": "native.KeyTransfer.codeMismatchTitle"}}
+                  },
+                  {
+                    "type": "key_transfer_title",
+                    "visible": "params.role == 'requesting' && params.stage == 'failed' && params.failure != 'code_mismatch'",
+                    "props": {"text": {"$m": "native.KeyTransfer.notReceivedTitle"}}
+                  },
+                  {"type": "key_transfer_title", "visible": "params.stage == 'expired'", "props": {"text": {"$m": "native.KeyTransfer.expiredTitle"}}},
+                  {
+                    "type": "key_transfer_title",
+                    "visible": "params.role == 'requesting' && params.stage == 'declined'",
+                    "props": {"text": {"$m": "native.KeyTransfer.declinedTitle"}}
+                  },
+                  {
+                    "type": "key_transfer_title",
+                    "visible": "(params.role == 'requesting' && (params.stage == 'cancelled' || params.stage == 'taken')) || derived.app_cancelled",
+                    "props": {"text": {"$m": "native.KeyTransfer.cancelledTitle"}}
+                  },
+                  {"type": "key_transfer_title", "visible": "derived.app_pending", "props": {"text": {"$m": "native.KeyTransfer.approveTitle"}}},
+                  {"type": "key_transfer_title", "visible": "derived.app_approved", "props": {"text": {"$m": "key_transfer.code_title"}}},
+                  {"type": "key_transfer_title", "visible": "derived.app_shared", "props": {"text": {"$m": "native.KeyTransfer.sharedTitle"}}},
+                  {
+                    "type": "key_transfer_title",
+                    "visible": "params.role != 'requesting' && params.stage == 'taken'",
+                    "props": {"text": {"$m": "native.KeyTransfer.takenTitle"}}
+                  }
+                ]
+              },
+              {"type": "key_transfer_body", "visible": "derived.req_waiting", "props": {"text": {"$m": "native.KeyTransfer.waitingBody"}}},
+              {"type": "key_transfer_body", "visible": "derived.req_code_entry", "props": {"text": {"$m": "native.KeyTransfer.codeEntryBody"}}},
+              {"type": "key_transfer_body", "visible": "derived.req_start_again", "props": {"text": {"$m": "native.KeyTransfer.startAgainBody"}}},
+              {"type": "key_transfer_body", "visible": "derived.app_pending", "props": {"text": {"$m": "key_transfer.approve_body"}}},
+              {"type": "key_transfer_body", "visible": "derived.app_approved", "props": {"text": {"$m": "native.KeyTransfer.codeWarning"}}},
+              {"type": "key_transfer_body", "visible": "derived.app_shared", "props": {"text": {"$m": "key_transfer.shared_body"}}},
+              {"type": "key_transfer_body", "visible": "derived.app_failed", "props": {"text": {"$m": "native.KeyTransfer.approverCancelledBody"}}},
+              {
+                "type": "progress_spinner",
+                "visible": "derived.req_waiting || derived.req_replied",
+                "props": {"tint": "@textSecondary"},
+                "motion": {"atom": "screen-crossfade", "transition": "fade"}
+              },
+              {
+                "type": "stack",
+                "visible": "derived.req_code_entry",
+                "props": {"axis": "z"},
+                "style": {"width": 280, "height": 48},
+                "motion": {"atom": "screen-crossfade", "transition": "fade"},
+                "children": [
+                  {
+                    "type": "stack",
+                    "props": {"axis": "h", "spacing": 8, "accessibility_hidden": true},
+                    "style": {"hit_disabled": true},
+                    "children": [
+                      {"type": "key_transfer_code_box", "props": {"digit": "${local.code_input[0]}"}},
+                      {"type": "key_transfer_code_box", "props": {"digit": "${local.code_input[1]}"}},
+                      {"type": "key_transfer_code_box", "props": {"digit": "${local.code_input[2]}"}},
+                      {"type": "key_transfer_code_box", "props": {"digit": "${local.code_input[3]}"}},
+                      {"type": "key_transfer_code_box", "props": {"digit": "${local.code_input[4]}"}},
+                      {"type": "key_transfer_code_box", "props": {"digit": "${local.code_input[5]}"}}
+                    ]
+                  },
+                  {
+                    "type": "text_input",
+                    "props": {
+                      "value_local": "code_input",
+                      "focus_local": "code_focus",
+                      "focus_on_mount": true,
+                      "keyboard": "number_pad",
+                      "max_digits": 6,
+                      "filled_digits": 6,
+                      "content_type": "one_time_code",
+                      "disabled": "derived.busy",
+                      "accessibility_label": {"$m": "native.KeyTransfer.codeEntryAccessibility"}
+                    },
+                    "style": {"width": 280, "height": 48, "opacity": 0.01, "font_size": 20, "color": "#000000@0"},
+                    "on": {
+                      "filled": [
+                        {"action": "set_local", "name": "error", "value": "''"},
+                        {
+                          "action": "secure_run",
+                          "procedure": "submit_code",
+                          "args": {"code": "${local.code_input}"},
+                          "busy_local": "busy",
+                          "error_local": "error",
+                          "on_failure": [
+                            {"action": "set_local", "name": "code_input", "value": "''"},
+                            {"action": "set_local", "name": "code_focus", "value": true}
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ]
+              },
+              {
+                "type": "stack",
+                "visible": "derived.app_approved",
+                "props": {"axis": "z", "accessibility_label": {"$m": "key_transfer.code_spoken"}},
+                "style": {"max_width": "fill", "padding_vertical": 4},
+                "motion": {"atom": "screen-crossfade", "transition": "fade"},
+                "children": [
+                  {
+                    "type": "text",
+                    "props": {"content": "${params.code}"},
+                    "style": {"font_size": 36, "font_weight": 600, "tracking": 10, "line_height": 44, "color": "@textPrimary", "text_align": "center", "max_width": "fill", "fixed_size": "vertical"}
+                  }
+                ]
+              },
+              {"type": "key_transfer_note", "visible": "derived.failed_entry", "props": {"text": {"$m": "native.KeyTransfer.tryAgain"}}},
+              {"type": "key_transfer_note", "visible": "derived.failed_auth", "props": {"text": {"$m": "native.KeyTransfer.authFailed"}}},
+              {"type": "key_transfer_note", "visible": "derived.failed_approve", "props": {"text": {"$m": "native.KeyTransfer.approveFailed"}}},
+              {
+                "type": "stack",
+                "props": {"axis": "v", "align": "center", "spacing": 6},
+                "style": {"max_width": "fill", "padding_top": 8},
+                "children": [
+                  {
+                    "type": "key_transfer_primary_button",
+                    "visible": "derived.app_pending",
+                    "props": {"label": {"$m": "native.KeyTransfer.approve"}, "disabled": "derived.busy"},
+                    "on": {
+                      "tap": [
+                        {"action": "set_local", "name": "error", "value": "''"},
+                        {"action": "secure_run", "procedure": "approve", "busy_local": "busy", "error_local": "error"}
+                      ]
+                    }
+                  },
+                  {
+                    "type": "key_transfer_text_button",
+                    "visible": "derived.app_pending",
+                    "props": {"label": {"$m": "native.KeyTransfer.notNow"}, "disabled": "derived.busy"},
+                    "on": {
+                      "tap": [
+                        {"action": "set_local", "name": "error", "value": "''"},
+                        {"action": "secure_run", "procedure": "decline", "busy_local": "busy", "error_local": "error"}
+                      ]
+                    }
+                  },
+                  {
+                    "type": "key_transfer_text_button",
+                    "visible": "derived.ongoing",
+                    "props": {"label": {"$m": "native.KeyTransfer.cancel"}, "disabled": "derived.busy"},
+                    "on": {
+                      "tap": [
+                        {"action": "set_local", "name": "error", "value": "''"},
+                        {"action": "secure_run", "procedure": "cancel", "busy_local": "busy", "error_local": "error"}
+                      ]
+                    }
+                  },
+                  {
+                    "type": "key_transfer_primary_button",
+                    "visible": "derived.ended",
+                    "props": {"label": {"$m": "native.KeyTransfer.done"}, "disabled": "derived.busy"},
+                    "on": {
+                      "tap": [
+                        {"action": "set_local", "name": "error", "value": "''"},
+                        {"action": "secure_run", "procedure": "close", "busy_local": "busy", "error_local": "error"}
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {"type": "marker_layer"}
+    ]
+  }
+}

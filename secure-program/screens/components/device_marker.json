@@ -1,0 +1,200 @@
+{
+  "props": {},
+  "tree": {
+    "type": "stack",
+    "props": {"axis": "z"},
+    "style": {"max_width": "fill", "height": 12, "hit_disabled": true},
+    "children": [
+      {
+        "type": "device_mark",
+        "props": {"group": "marker.anchor"},
+        "children": [
+          {
+            "type": "stack",
+            "props": {"axis": "h", "align": "center"},
+            "style": {"max_width": "fill", "max_height": "fill"},
+            "children": [
+              {"type": "spacer", "props": {"weight": 1}},
+              {
+                "type": "device_mark",
+                "props": {"group": "marker.hue"},
+                "children": [
+                  {"type": "marker_bar", "props": {"fill": "#EE2B2B", "hue": 1, "anchor": 1}},
+                  {"type": "marker_bar", "props": {"fill": "#EEBD2B", "hue": 2, "anchor": 1}},
+                  {"type": "marker_bar", "props": {"fill": "#8CEE2B", "hue": 3, "anchor": 1}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEE5B", "hue": 4, "anchor": 1}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEEEE", "hue": 5, "anchor": 1}},
+                  {"type": "marker_bar", "props": {"fill": "#2B5BEE", "hue": 6, "anchor": 1}},
+                  {"type": "marker_bar", "props": {"fill": "#8C2BEE", "hue": 7, "anchor": 1}},
+                  {"type": "marker_bar", "props": {"fill": "#EE2BBD", "hue": 8, "anchor": 1}}
+                ]
+              },
+              {"type": "spacer", "props": {"weight": 8}}
+            ]
+          },
+          {
+            "type": "stack",
+            "props": {"axis": "h", "align": "center"},
+            "style": {"max_width": "fill", "max_height": "fill"},
+            "children": [
+              {"type": "spacer", "props": {"weight": 2}},
+              {
+                "type": "device_mark",
+                "props": {"group": "marker.hue"},
+                "children": [
+                  {"type": "marker_bar", "props": {"fill": "#EE2B2B", "hue": 1, "anchor": 2}},
+                  {"type": "marker_bar", "props": {"fill": "#EEBD2B", "hue": 2, "anchor": 2}},
+                  {"type": "marker_bar", "props": {"fill": "#8CEE2B", "hue": 3, "anchor": 2}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEE5B", "hue": 4, "anchor": 2}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEEEE", "hue": 5, "anchor": 2}},
+                  {"type": "marker_bar", "props": {"fill": "#2B5BEE", "hue": 6, "anchor": 2}},
+                  {"type": "marker_bar", "props": {"fill": "#8C2BEE", "hue": 7, "anchor": 2}},
+                  {"type": "marker_bar", "props": {"fill": "#EE2BBD", "hue": 8, "anchor": 2}}
+                ]
+              },
+              {"type": "spacer", "props": {"weight": 7}}
+            ]
+          },
+          {
+            "type": "stack",
+            "props": {"axis": "h", "align": "center"},
+            "style": {"max_width": "fill", "max_height": "fill"},
+            "children": [
+              {"type": "spacer", "props": {"weight": 3}},
+              {
+                "type": "device_mark",
+                "props": {"group": "marker.hue"},
+                "children": [
+                  {"type": "marker_bar", "props": {"fill": "#EE2B2B", "hue": 1, "anchor": 3}},
+                  {"type": "marker_bar", "props": {"fill": "#EEBD2B", "hue": 2, "anchor": 3}},
+                  {"type": "marker_bar", "props": {"fill": "#8CEE2B", "hue": 3, "anchor": 3}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEE5B", "hue": 4, "anchor": 3}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEEEE", "hue": 5, "anchor": 3}},
+                  {"type": "marker_bar", "props": {"fill": "#2B5BEE", "hue": 6, "anchor": 3}},
+                  {"type": "marker_bar", "props": {"fill": "#8C2BEE", "hue": 7, "anchor": 3}},
+                  {"type": "marker_bar", "props": {"fill": "#EE2BBD", "hue": 8, "anchor": 3}}
+                ]
+              },
+              {"type": "spacer", "props": {"weight": 6}}
+            ]
+          },
+          {
+            "type": "stack",
+            "props": {"axis": "h", "align": "center"},
+            "style": {"max_width": "fill", "max_height": "fill"},
+            "children": [
+              {"type": "spacer", "props": {"weight": 4}},
+              {
+                "type": "device_mark",
+                "props": {"group": "marker.hue"},
+                "children": [
+                  {"type": "marker_bar", "props": {"fill": "#EE2B2B", "hue": 1, "anchor": 4}},
+                  {"type": "marker_bar", "props": {"fill": "#EEBD2B", "hue": 2, "anchor": 4}},
+                  {"type": "marker_bar", "props": {"fill": "#8CEE2B", "hue": 3, "anchor": 4}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEE5B", "hue": 4, "anchor": 4}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEEEE", "hue": 5, "anchor": 4}},
+                  {"type": "marker_bar", "props": {"fill": "#2B5BEE", "hue": 6, "anchor": 4}},
+                  {"type": "marker_bar", "props": {"fill": "#8C2BEE", "hue": 7, "anchor": 4}},
+                  {"type": "marker_bar", "props": {"fill": "#EE2BBD", "hue": 8, "anchor": 4}}
+                ]
+              },
+              {"type": "spacer", "props": {"weight": 5}}
+            ]
+          },
+          {
+            "type": "stack",
+            "props": {"axis": "h", "align": "center"},
+            "style": {"max_width": "fill", "max_height": "fill"},
+            "children": [
+              {"type": "spacer", "props": {"weight": 5}},
+              {
+                "type": "device_mark",
+                "props": {"group": "marker.hue"},
+                "children": [
+                  {"type": "marker_bar", "props": {"fill": "#EE2B2B", "hue": 1, "anchor": 5}},
+                  {"type": "marker_bar", "props": {"fill": "#EEBD2B", "hue": 2, "anchor": 5}},
+                  {"type": "marker_bar", "props": {"fill": "#8CEE2B", "hue": 3, "anchor": 5}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEE5B", "hue": 4, "anchor": 5}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEEEE", "hue": 5, "anchor": 5}},
+                  {"type": "marker_bar", "props": {"fill": "#2B5BEE", "hue": 6, "anchor": 5}},
+                  {"type": "marker_bar", "props": {"fill": "#8C2BEE", "hue": 7, "anchor": 5}},
+                  {"type": "marker_bar", "props": {"fill": "#EE2BBD", "hue": 8, "anchor": 5}}
+                ]
+              },
+              {"type": "spacer", "props": {"weight": 4}}
+            ]
+          },
+          {
+            "type": "stack",
+            "props": {"axis": "h", "align": "center"},
+            "style": {"max_width": "fill", "max_height": "fill"},
+            "children": [
+              {"type": "spacer", "props": {"weight": 6}},
+              {
+                "type": "device_mark",
+                "props": {"group": "marker.hue"},
+                "children": [
+                  {"type": "marker_bar", "props": {"fill": "#EE2B2B", "hue": 1, "anchor": 6}},
+                  {"type": "marker_bar", "props": {"fill": "#EEBD2B", "hue": 2, "anchor": 6}},
+                  {"type": "marker_bar", "props": {"fill": "#8CEE2B", "hue": 3, "anchor": 6}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEE5B", "hue": 4, "anchor": 6}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEEEE", "hue": 5, "anchor": 6}},
+                  {"type": "marker_bar", "props": {"fill": "#2B5BEE", "hue": 6, "anchor": 6}},
+                  {"type": "marker_bar", "props": {"fill": "#8C2BEE", "hue": 7, "anchor": 6}},
+                  {"type": "marker_bar", "props": {"fill": "#EE2BBD", "hue": 8, "anchor": 6}}
+                ]
+              },
+              {"type": "spacer", "props": {"weight": 3}}
+            ]
+          },
+          {
+            "type": "stack",
+            "props": {"axis": "h", "align": "center"},
+            "style": {"max_width": "fill", "max_height": "fill"},
+            "children": [
+              {"type": "spacer", "props": {"weight": 7}},
+              {
+                "type": "device_mark",
+                "props": {"group": "marker.hue"},
+                "children": [
+                  {"type": "marker_bar", "props": {"fill": "#EE2B2B", "hue": 1, "anchor": 7}},
+                  {"type": "marker_bar", "props": {"fill": "#EEBD2B", "hue": 2, "anchor": 7}},
+                  {"type": "marker_bar", "props": {"fill": "#8CEE2B", "hue": 3, "anchor": 7}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEE5B", "hue": 4, "anchor": 7}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEEEE", "hue": 5, "anchor": 7}},
+                  {"type": "marker_bar", "props": {"fill": "#2B5BEE", "hue": 6, "anchor": 7}},
+                  {"type": "marker_bar", "props": {"fill": "#8C2BEE", "hue": 7, "anchor": 7}},
+                  {"type": "marker_bar", "props": {"fill": "#EE2BBD", "hue": 8, "anchor": 7}}
+                ]
+              },
+              {"type": "spacer", "props": {"weight": 2}}
+            ]
+          },
+          {
+            "type": "stack",
+            "props": {"axis": "h", "align": "center"},
+            "style": {"max_width": "fill", "max_height": "fill"},
+            "children": [
+              {"type": "spacer", "props": {"weight": 8}},
+              {
+                "type": "device_mark",
+                "props": {"group": "marker.hue"},
+                "children": [
+                  {"type": "marker_bar", "props": {"fill": "#EE2B2B", "hue": 1, "anchor": 8}},
+                  {"type": "marker_bar", "props": {"fill": "#EEBD2B", "hue": 2, "anchor": 8}},
+                  {"type": "marker_bar", "props": {"fill": "#8CEE2B", "hue": 3, "anchor": 8}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEE5B", "hue": 4, "anchor": 8}},
+                  {"type": "marker_bar", "props": {"fill": "#2BEEEE", "hue": 5, "anchor": 8}},
+                  {"type": "marker_bar", "props": {"fill": "#2B5BEE", "hue": 6, "anchor": 8}},
+                  {"type": "marker_bar", "props": {"fill": "#8C2BEE", "hue": 7, "anchor": 8}},
+                  {"type": "marker_bar", "props": {"fill": "#EE2BBD", "hue": 8, "anchor": 8}}
+                ]
+              },
+              {"type": "spacer", "props": {"weight": 1}}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

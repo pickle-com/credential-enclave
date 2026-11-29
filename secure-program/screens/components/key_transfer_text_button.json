@@ -1,0 +1,18 @@
+{
+  "props": {
+    "label": {"type": "string"},
+    "disabled": {"type": "bool", "default": false}
+  },
+  "tree": {
+    "type": "button",
+    "props": {"disabled": "props.disabled"},
+    "style": {"padding_vertical": 6, "padding_horizontal": 16, "opacity": "props.disabled ? 0.4 : 1"},
+    "children": [
+      {
+        "type": "text",
+        "props": {"content": "props.label", "line_limit": 1},
+        "style": {"font_size": 16, "font_weight": 510, "tracking": 0.31, "color": "@textPrimary", "opacity": 0.8}
+      }
+    ]
+  }
+}

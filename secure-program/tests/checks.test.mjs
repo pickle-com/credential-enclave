@@ -135,8 +135,8 @@ test("vocabulary finds what the first app build with protected screens cannot dr
   assert.match(after("vocabulary", (written) => { nodes(written).push({ type: "html_artifact" }); }), /atom or component html_artifact/);
   assert.match(after("vocabulary", (written) => { nodes(written)[3].visible = "session.character_name != ''"; }),
     /session\.character_name is no value/);
-  assert.match(after("vocabulary", (written) => { nodes(written)[2].style.height = "device.platform == 'android' ? 42 : 53"; }),
-    /binding source device\.platform/);
+  assert.match(after("vocabulary", (written) => { nodes(written)[2].style.height = "device.scene_active ? 42 : 53"; }),
+    /binding source device\.scene_active/);
   assert.match(after("vocabulary", (written) => { nodes(written)[6].on.tap.push({ action: "open_url", url: "'https://pickle.com'" }); }),
     /the action open_url/);
   assert.match(after("vocabulary", (written) => { nodes(written)[6].on.change = []; }), /the event change of button/);
