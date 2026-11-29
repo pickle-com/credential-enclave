@@ -1,0 +1,18 @@
+{
+  "props": {
+    "label": {"type": "string"},
+    "disabled": {"type": "bool", "default": false}
+  },
+  "tree": {
+    "type": "button",
+    "props": {"haptic": "light_impact", "disabled": "props.disabled"},
+    "style": {"padding_top": 4, "padding_bottom": 4, "padding_horizontal": 16, "opacity": "props.disabled ? 0.4 : 1"},
+    "children": [
+      {
+        "type": "text",
+        "props": {"content": "props.label", "line_limit": 1},
+        "style": {"font_size": "device.platform == 'android' ? 15 : 16", "font_weight": 510, "color": "#000000@0.8/#FFFFFF@0.95"}
+      }
+    ]
+  }
+}

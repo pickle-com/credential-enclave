@@ -1,0 +1,195 @@
+{
+  "props": {},
+  "derived": {
+    "busy": "local.busy ?? false",
+    "failed": "(local.error ?? '') != '' && local.error != 'too_early'"
+  },
+  "tree": {
+    "type": "screen",
+    "children": [
+      {
+        "type": "stack",
+        "visible": "params.mode != 'replace'",
+        "props": {"axis": "z", "align": "center"},
+        "style": {"max_width": "fill", "max_height": "fill"},
+        "children": [
+          {
+            "type": "stack",
+            "props": {"axis": "z", "align": "top"},
+            "motion": {"atom": "popover-in"},
+            "style": {"width": 282, "background": "@surfaceCard", "corner_radius": "device.platform == 'android' ? 20 : 32", "clip": true, "padding_top": 7},
+            "children": [
+              {
+                "type": "stack",
+                "props": {"axis": "v", "align": "center", "spacing": 0},
+                "style": {"max_width": "fill"},
+                "children": [
+                  {
+                    "type": "stack",
+                    "props": {"axis": "v", "align": "center", "spacing": 24},
+                    "style": {"max_width": "fill", "padding_top": 18, "padding_horizontal": 24, "padding_bottom": 12},
+                    "children": [
+                      {"type": "encryption_dialog_key_glyph"},
+                      {"type": "encryption_dialog_title", "props": {"text": {"$m": "encryption_key_setup.protect_your_credentials_with_encryption"}}}
+                    ]
+                  },
+                  {
+                    "type": "stack",
+                    "props": {"axis": "v", "align": "center", "spacing": 24},
+                    "style": {"max_width": "fill", "padding_top": 8, "padding_horizontal": 20, "padding_bottom": 20},
+                    "children": [
+                      {
+                        "type": "stack",
+                        "props": {"axis": "v", "align": "center", "spacing": 12},
+                        "style": {"max_width": "fill"},
+                        "children": [
+                          {"type": "encryption_dialog_description", "props": {"text": {"$m": "encryption_key_setup.create_your_encryption_key_that_encrypts"}}},
+                          {"type": "encryption_dialog_description", "props": {"text": {"$m": "key_create.delegation"}}},
+                          {
+                            "type": "text",
+                            "visible": "derived.failed",
+                            "props": {"content": {"$m": "key_create.failed"}, "accessibility_announce": true},
+                            "style": {"font_size": 13, "line_height": 17, "color": "@textSecondary", "text_align": "center", "max_width": "fill", "fixed_size": "vertical"}
+                          }
+                        ]
+                      },
+                      {
+                        "type": "stack",
+                        "props": {"axis": "v", "align": "center", "spacing": 8},
+                        "style": {"max_width": "fill"},
+                        "children": [
+                          {
+                            "type": "encryption_dialog_button",
+                            "props": {"label": {"$m": "encryption_key_setup.create_encryption_key"}, "disabled": "derived.busy", "busy": "derived.busy"},
+                            "on": {
+                              "tap": [
+                                {"action": "secure_run", "procedure": "confirm", "busy_local": "busy", "error_local": "error"}
+                              ]
+                            }
+                          },
+                          {
+                            "type": "encryption_dialog_text_button",
+                            "props": {"label": {"$m": "common.close"}, "disabled": "derived.busy"},
+                            "on": {"tap": {"action": "secure_run", "procedure": "close"}}
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "stack",
+        "visible": "params.mode == 'replace'",
+        "props": {"axis": "z", "align": "center"},
+        "style": {"max_width": "fill", "max_height": "fill"},
+        "children": [
+          {
+            "type": "stack",
+            "props": {"axis": "z", "align": "center"},
+            "motion": {"atom": "dim-fade", "transition": "fade"},
+            "style": {"max_width": "fill", "max_height": "fill"},
+            "children": [
+              {
+                "type": "shape",
+                "props": {"kind": "rect", "fill": "#000000@0.2/#000000@0.4"},
+                "style": {"max_width": "fill", "max_height": "fill", "edge_to_edge": true},
+                "on": {"tap": {"action": "secure_run", "procedure": "close", "when": "!derived.busy"}}
+              },
+              {
+                "type": "stack",
+                "props": {"axis": "z"},
+                "style": {"width": 290, "glass": "surfaceSystem", "corner_radius": "@radiusCard"},
+                "children": [
+                  {
+                    "type": "stack",
+                    "props": {"axis": "v", "spacing": 16, "align": "leading"},
+                    "style": {"padding": 20},
+                    "children": [
+                      {
+                        "type": "text",
+                        "props": {"content": {"$m": "encryption_key_setup.create_a_new_key_2"}},
+                        "style": {"font_size": 18, "font_weight": "medium", "tracking": -0.4, "color": "@textOnGlass"}
+                      },
+                      {
+                        "type": "text",
+                        "props": {"content": {"$m": "encryption_key_setup.your_saved_cards_and_connections_will"}},
+                        "style": {"font_size": 16, "tracking": -0.4, "color": "@textOnGlassMedium", "fixed_size": "vertical"}
+                      },
+                      {
+                        "type": "text",
+                        "props": {"content": {"$m": "key_create.delegation"}},
+                        "style": {"font_size": 16, "tracking": -0.4, "color": "@textOnGlassMedium", "fixed_size": "vertical"}
+                      },
+                      {
+                        "type": "text",
+                        "visible": "derived.failed",
+                        "props": {"content": {"$m": "key_create.failed"}, "accessibility_announce": true},
+                        "style": {"font_size": 14, "tracking": -0.4, "color": "@textOnGlassMedium", "fixed_size": "vertical"}
+                      },
+                      {
+                        "type": "stack",
+                        "props": {"axis": "h", "spacing": 18, "align": "center"},
+                        "children": [
+                          {"type": "spacer"},
+                          {
+                            "type": "button",
+                            "props": {"disabled": "derived.busy"},
+                            "style": {"opacity": "derived.busy ? 0.4 : 1"},
+                            "on": {"tap": {"action": "secure_run", "procedure": "close"}},
+                            "children": [
+                              {
+                                "type": "text",
+                                "props": {"content": {"$m": "common.cancel"}},
+                                "style": {"font_size": "device.platform == 'android' ? 15 : 16", "color": "@textOnGlassMedium"}
+                              }
+                            ]
+                          },
+                          {
+                            "type": "button",
+                            "props": {"disabled": "derived.busy"},
+                            "on": {
+                              "tap": [
+                                {"action": "secure_run", "procedure": "confirm", "busy_local": "busy", "error_local": "error"}
+                              ]
+                            },
+                            "children": [
+                              {
+                                "type": "stack",
+                                "props": {"axis": "h", "spacing": 6, "align": "center"},
+                                "children": [
+                                  {"type": "progress_spinner", "visible": "derived.busy", "props": {"tint": "@accentDanger", "size": "small"}},
+                                  {
+                                    "type": "text",
+                                    "props": {"content": {"$m": "encryption_key_setup.create_new_key"}},
+                                    "style": {"font_size": "device.platform == 'android' ? 15 : 16", "font_weight": "medium", "tracking": -0.4, "color": "@accentDanger"}
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "stack",
+        "props": {"axis": "z", "align": "top"},
+        "style": {"max_width": "fill", "max_height": "fill", "frame_align": "top", "hit_disabled": true},
+        "children": [
+          {"type": "device_marker"}
+        ]
+      }
+    ]
+  }
+}

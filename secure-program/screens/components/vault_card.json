@@ -1,0 +1,210 @@
+{
+  "props": {},
+  "tree": {
+    "type": "screen",
+    "style": {
+      "background": "@surfaceScreen"
+    },
+    "children": [
+      {
+        "type": "stack",
+        "props": {
+          "axis": "v",
+          "spacing": 8,
+          "align": "leading"
+        },
+        "style": {
+          "max_width": "fill",
+          "max_height": "fill",
+          "frame_align": "top_leading",
+          "padding_top": 24,
+          "padding_horizontal": 20
+        },
+        "children": [
+          {
+            "type": "text",
+            "props": {
+              "content": "vault_card"
+            },
+            "style": {
+              "font_size": 18,
+              "font_weight": "medium",
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "existing ${params.existing != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "brand ${params.brand != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "last4 ${params.last4 != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "cardholder ${params.cardholder != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "postal ${params.postal != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "expiry ${params.expiry != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "has_value ${params.has_value != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "character_name ${params.character_name != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "character_name_subject ${params.character_name_subject != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "button",
+            "on": {
+              "tap": {
+                "action": "secure_run",
+                "procedure": "save"
+              }
+            },
+            "children": [
+              {
+                "type": "text",
+                "props": {
+                  "content": "save"
+                },
+                "style": {
+                  "font_size": 15,
+                  "color": "@accentBlue"
+                }
+              }
+            ]
+          },
+          {
+            "type": "button",
+            "on": {
+              "tap": {
+                "action": "secure_run",
+                "procedure": "delete"
+              }
+            },
+            "children": [
+              {
+                "type": "text",
+                "props": {
+                  "content": "delete"
+                },
+                "style": {
+                  "font_size": 15,
+                  "color": "@accentBlue"
+                }
+              }
+            ]
+          },
+          {
+            "type": "button",
+            "on": {
+              "tap": {
+                "action": "secure_run",
+                "procedure": "close"
+              }
+            },
+            "children": [
+              {
+                "type": "text",
+                "props": {
+                  "content": "close"
+                },
+                "style": {
+                  "font_size": 15,
+                  "color": "@accentBlue"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "stack",
+        "props": {
+          "axis": "z",
+          "align": "top"
+        },
+        "style": {
+          "max_width": "fill",
+          "max_height": "fill",
+          "frame_align": "top",
+          "hit_disabled": true
+        },
+        "children": [
+          {
+            "type": "device_marker"
+          }
+        ]
+      }
+    ]
+  }
+}

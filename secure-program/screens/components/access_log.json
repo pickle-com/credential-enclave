@@ -1,0 +1,323 @@
+{
+  "props": {},
+  "tree": {
+    "type": "screen",
+    "style": {
+      "background": "@surfaceScreen"
+    },
+    "children": [
+      {
+        "type": "stack",
+        "props": {
+          "axis": "v",
+          "spacing": 8,
+          "align": "leading"
+        },
+        "style": {
+          "max_width": "fill",
+          "max_height": "fill",
+          "frame_align": "top_leading",
+          "padding_top": 24,
+          "padding_horizontal": 20
+        },
+        "children": [
+          {
+            "type": "text",
+            "props": {
+              "content": "access_log"
+            },
+            "style": {
+              "font_size": 18,
+              "font_weight": "medium",
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "keys ${params.keys != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "selected ${params.selected != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "selected_current ${params.selected_current != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "read_state ${params.read_state != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "read_text ${params.read_text != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "setting ${params.setting != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "setting_read ${params.setting_read != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "off_pending ${params.off_pending != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "days ${params.days != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "has_more ${params.has_more != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "older_state ${params.older_state != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "summary ${params.summary != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "character_name ${params.character_name != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "text",
+            "props": {
+              "content": "character_name_subject ${params.character_name_subject != null}"
+            },
+            "style": {
+              "font_size": 15,
+              "color": "@textPrimary"
+            }
+          },
+          {
+            "type": "button",
+            "on": {
+              "tap": {
+                "action": "secure_run",
+                "procedure": "close"
+              }
+            },
+            "children": [
+              {
+                "type": "text",
+                "props": {
+                  "content": "close"
+                },
+                "style": {
+                  "font_size": 15,
+                  "color": "@accentBlue"
+                }
+              }
+            ]
+          },
+          {
+            "type": "button",
+            "on": {
+              "tap": {
+                "action": "secure_run",
+                "procedure": "refresh"
+              }
+            },
+            "children": [
+              {
+                "type": "text",
+                "props": {
+                  "content": "refresh"
+                },
+                "style": {
+                  "font_size": 15,
+                  "color": "@accentBlue"
+                }
+              }
+            ]
+          },
+          {
+            "type": "button",
+            "on": {
+              "tap": {
+                "action": "secure_run",
+                "procedure": "load_older"
+              }
+            },
+            "children": [
+              {
+                "type": "text",
+                "props": {
+                  "content": "load_older"
+                },
+                "style": {
+                  "font_size": 15,
+                  "color": "@accentBlue"
+                }
+              }
+            ]
+          },
+          {
+            "type": "button",
+            "on": {
+              "tap": {
+                "action": "secure_run",
+                "procedure": "select_key"
+              }
+            },
+            "children": [
+              {
+                "type": "text",
+                "props": {
+                  "content": "select_key"
+                },
+                "style": {
+                  "font_size": 15,
+                  "color": "@accentBlue"
+                }
+              }
+            ]
+          },
+          {
+            "type": "button",
+            "on": {
+              "tap": {
+                "action": "secure_run",
+                "procedure": "set_delegation"
+              }
+            },
+            "children": [
+              {
+                "type": "text",
+                "props": {
+                  "content": "set_delegation"
+                },
+                "style": {
+                  "font_size": 15,
+                  "color": "@accentBlue"
+                }
+              }
+            ]
+          },
+          {
+            "type": "button",
+            "on": {
+              "tap": {
+                "action": "secure_run",
+                "procedure": "set_days"
+              }
+            },
+            "children": [
+              {
+                "type": "text",
+                "props": {
+                  "content": "set_days"
+                },
+                "style": {
+                  "font_size": 15,
+                  "color": "@accentBlue"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "stack",
+        "props": {
+          "axis": "z",
+          "align": "top"
+        },
+        "style": {
+          "max_width": "fill",
+          "max_height": "fill",
+          "frame_align": "top",
+          "hit_disabled": true
+        },
+        "children": [
+          {
+            "type": "device_marker"
+          }
+        ]
+      }
+    ]
+  }
+}

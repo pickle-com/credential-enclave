@@ -8,7 +8,8 @@ import test from "node:test";
 
 import * as c from "./crypto.mjs";
 import {
-  CONTRACT, DAY_MS, Device, World, act, arm, bareScreens, buildSource, failureOf, gate, open, openFails, register,
+  CONTRACT, DAY_MS, Device, World, act, arm, bareScreens, buildSource, emptyScreens, failureOf, gate, open, openFails,
+  register,
 } from "./harness.mjs";
 
 const SOURCE = buildSource({ screens: bareScreens() });
@@ -174,7 +175,7 @@ test("one protected screen is open at a time, and an app build without the scree
   // A program whose definition holds no screen opens none.
   const plain = new Device(world, { userId: "user-1" });
   plain.keyStore.set(Array.from(device.keyStore.keys())[0], Array.from(device.keyStore.values())[0]);
-  plain.load(buildSource());
+  plain.load(buildSource({ screens: emptyScreens() }));
   assert.equal(await openFails(plain, "open_access_log", {}), "screen_unavailable");
 });
 

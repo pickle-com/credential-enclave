@@ -1,0 +1,18 @@
+{
+  "props": {
+    "fill": {"type": "color"},
+    "hue": {"type": "double"},
+    "anchor": {"type": "double"}
+  },
+  "tree": {
+    "type": "stack",
+    "props": {"axis": "z", "accessibility_label": {"$m": "marker.label"}},
+    "children": [
+      {
+        "type": "shape",
+        "props": {"kind": "capsule", "fill": "props.fill"},
+        "style": {"width": 44, "height": 5}
+      }
+    ]
+  }
+}

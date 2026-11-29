@@ -1,0 +1,72 @@
+{
+  "tokens": {
+    "color": {
+      "surfaceScreen": "#FFFFFF/#101114",
+      "surfaceCard": "#FFFFFF/#1B1D22",
+      "surfaceFillFaint": "#000000@0.03/#FFFFFF@0.05",
+      "surfaceFillSoft": "#000000@0.05/#FFFFFF@0.08",
+      "textPrimary": "#000000/#F4F5F7",
+      "textSecondary": "#000000@0.5/#B6BAC4",
+      "textTertiary": "#000000@0.302/#9197A3",
+      "textDisabled": "#000000@0.2/#6C727E",
+      "textInverse": "#FFFFFF/#101114",
+      "actionPrimary": "#000000/#F4F5F7",
+      "accentBlue": "#4797EF/#78AAFF",
+      "accentDanger": "#F96E6E",
+      "textOnGlass": "adaptive",
+      "textOnGlassSecondary": "adaptive@0.7",
+      "textOnGlassMedium": "adaptive@0.5"
+    },
+    "typography": {
+      "styles": {},
+      "tracking": {}
+    },
+    "radius": {
+      "radiusCard": 20
+    },
+    "shadow": {
+      "shadowControlSurface": [{"color": "#000000@0.04/#000000@0.24", "radius": 4, "x": 0, "y": 1}, {"color": "#000000@0.1/#FFFFFF@0.14", "radius": 0, "x": 0, "y": 0, "spread": 0.5}],
+      "shadowControlRim": [{"color": "#000000@0.1/#FFFFFF@0.14", "radius": 0, "x": 0, "y": 0, "spread": 0.5}]
+    },
+    "glass": {
+      "variants": {"buttonCircleSystem": {"shadows": [], "material": {"kind": "ultra_thin"}, "native": {"style": "regular"}, "android": {"fill": "#FFFFFF/#161719", "effect": "shadowControlSurface", "foreground": "#000000/#F4F5F7"}}, "surfaceSystem": {"shadows": [], "material": {"kind": "ultra_thin"}, "native": {"style": "regular", "material": false}, "android": {"fill": "#FFFFFF/#161719", "effect": "shadowControlRim", "foreground": "#000000/#F4F5F7"}}}
+    }
+  },
+  "styles": {},
+  "motion": {
+    "screen-crossfade": {
+      "kind": "curve",
+      "curves": {"main": {"type": "ease", "kind": "in_out", "duration": 0.35}}
+    },
+    "press-scale": {
+      "kind": "press",
+      "curves": {"enter": {"type": "ease", "kind": "in_out", "duration": 0.15}, "main": {"type": "ease", "kind": "in_out", "duration": 0.23}},
+      "scalars": {"scale": 0.96, "opacity": 0.7, "tint_opacity": 0.1, "tint_opacity_on_dark": 0.15, "min_hold": 0.14}
+    },
+    "glass-interactive": {
+      "kind": "curve",
+      "curves": {"lift": {"type": "spring", "response": 0.26, "damping": 0.64}, "settle": {"type": "spring", "response": 0.34, "damping": 0.63}, "glow": {"type": "spring", "response": 0.12, "damping": 1}, "fade": {"type": "spring", "response": 0.42, "damping": 1}},
+      "scalars": {"growth": 16, "glow_opacity": 0.4, "glow_radius": 110, "rim_opacity": 0.4, "rim_far_opacity": 0.18, "rim_width": 1},
+      "reduce_motion": "disable"
+    },
+    "popover-in": {
+      "kind": "appear_scale",
+      "curves": {"main": {"type": "timing_curve", "c1x": 0.22, "c1y": 1, "c2x": 0.36, "c2y": 1, "duration": 0.2}},
+      "scalars": {"from_scale": 0.95}
+    },
+    "dim-fade": {
+      "kind": "curve",
+      "curves": {"enter": {"type": "ease", "kind": "out", "duration": 0.25}, "exit": {"type": "ease", "kind": "in", "duration": 0.18}}
+    },
+    "toast-rise": {
+      "kind": "phase",
+      "curves": {"enter": {"type": "timing_curve", "c1x": 0.25, "c1y": 0.1, "c2x": 0.25, "c2y": 1, "duration": 0.31}, "exit": {"type": "timing_curve", "c1x": 0.25, "c1y": 0.1, "c2x": 0.25, "c2y": 1, "duration": 0.59}},
+      "phases": [{"hold": 2.5}]
+    },
+    "key-transfer-received": {
+      "kind": "curve",
+      "curves": {"main": {"type": "ease", "kind": "in_out", "duration": 0.35}},
+      "haptic": "success_notification"
+    }
+  }
+}

@@ -61,6 +61,15 @@ export function bareScreens() {
   return folder;
 }
 
+/** A folder of screen definitions with the contract of this repository and no component. A
+ *  program assembled from it carries no screen, whatever the screens of this repository hold. */
+export function emptyScreens() {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "secure-program-screens-"));
+  process.on("exit", () => fs.rmSync(folder, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(folder, "contract.json"), JSON.stringify(CONTRACT));
+  return folder;
+}
+
 /** The same source with the functions and values named put on the global __probe, so a check can
  *  call what the program computes inside. Only checks and tests evaluate such a source. */
 export function probeSource(source, names) {

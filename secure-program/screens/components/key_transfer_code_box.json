@@ -1,0 +1,17 @@
+{
+  "props": {
+    "digit": {"type": "string"}
+  },
+  "tree": {
+    "type": "stack",
+    "props": {"axis": "z"},
+    "style": {"width": 40, "height": 48, "background": "@surfaceFillFaint", "corner_radius": 16},
+    "children": [
+      {
+        "type": "text",
+        "props": {"content": "props.digit"},
+        "style": {"font_size": 20, "font_weight": "medium", "color": "@textPrimary"}
+      }
+    ]
+  }
+}

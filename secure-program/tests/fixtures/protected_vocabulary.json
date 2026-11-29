@@ -9,7 +9,7 @@
     "carousel": {"children": true, "events": ["index_change", "refresh"], "props": {"header": "node", "index_local": "local_name", "index": "expression_number", "offset_local": "local_name", "page_inset": "number", "progress_local": "local_name", "refresh_enabled": "expression_bool", "spacing": "number", "top_inset": "expression_number", "header_pin": "expression_number", "direct_move": "bool", "reset_page_scroll": "bool"}},
     "chip_group": {"children": false, "events": [], "props": {"group": "template", "label": "template", "options": "template", "preview_count": "number", "placement": "enum", "selected_local": "local_name", "custom_local": "local_name", "expanded_local": "local_name", "count_local": "local_name"}},
     "chip_group_set": {"children": true, "events": [], "props": {"scroll_outset": "number"}},
-    "copy_button": {"children": true, "events": ["copied"], "props": {"text": "expression_string", "disabled": "expression_bool", "accessibility_label": "template"}},
+    "copy_button": {"children": true, "events": ["copied"], "props": {"text": "template", "disabled": "expression_bool", "accessibility_label": "template"}},
     "device_mark": {"children": true, "events": [], "props": {"group": "template"}},
     "drag_dismiss": {"children": true, "events": ["dismiss"], "props": {"offset_local": "local_name", "min_distance": "number", "dismiss_threshold": "number", "enabled": "expression_bool", "snapback": "motion_ref", "exit": "motion_ref"}},
     "flow": {"children": true, "events": [], "props": {"spacing": "number"}},
@@ -61,7 +61,7 @@
     "set_member": {"name": "local_name", "value": "expression_string", "member": "expression"}
   },
   "sources": {
-    "device": ["appearance", "language", "screen_width", "screen_height", "regular_width", "safe_area_top", "safe_area_bottom"],
+    "device": ["appearance", "language", "platform", "screen_width", "screen_height", "regular_width", "safe_area_top", "safe_area_bottom"],
     "keyboard": ["inset"],
     "screen": ["visible"]
   },
