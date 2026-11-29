@@ -185,8 +185,9 @@ function writeStored(key, value) {
 
 // ---- What the program publishes to the ordinary screens ----
 
-/** The values the ordinary screens read: key_state, delegation and key_pending. They are values
- *  of the operator domain, and the program judges nothing by them. */
+/** The values the ordinary screens read: key_state, delegation, key_pending and named_secrets
+ *  (whether the vault of named secrets is on for the account, as the backend told the device).
+ *  They are values of the operator domain, and the program judges nothing by them. */
 function publicValues() {
   const judged = judgedKey();
   const kept = readStored("account");
@@ -200,6 +201,7 @@ function publicValues() {
       ? { state: "on", days: delegation.setting.days } : { state: "off", days: delegation.period_days };
   }
   values.key_pending = keyStorePendingNames().length > 0;
+  values.named_secrets = judged !== null && judged.namedSecrets === true;
   return values;
 }
 
@@ -261,7 +263,9 @@ function handleEvent(name, payload) {
     closeOpenScreen();
     forgetTransfer();
     forgetJudgedKey();
-    if (has("screenOpen")) native.publish({ state: { key_state: null, delegation: null, key_pending: null } });
+    if (has("screenOpen")) {
+      native.publish({ state: { key_state: null, delegation: null, key_pending: null, named_secrets: null } });
+    }
   } else if (name === "push") {
     onLine("delegation", async function () {
       if (appState().signed_in !== true) return;

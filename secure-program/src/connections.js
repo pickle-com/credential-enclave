@@ -127,14 +127,34 @@ async function setConnectionWrites(args, turn) {
   return { provider: provider, connection_id: connectionId, kind: kind, enabled: enabled };
 }
 
+/** The account name of a mail connection as the user entered it: the NAVER ID, with or without
+ *  @naver.com behind it, in any case and with spaces around it. Returns the name without the
+ *  domain in lower case, or null for any other text: an address of another mail service is no
+ *  account of this one. A node reads the name of a record by the same rule. */
+function mailAccountName(entered) {
+  const lower = textOf(entered).trim().toLowerCase();
+  const name = lower.endsWith("@naver.com") ? lower.slice(0, lower.length - "@naver.com".length) : lower;
+  return /^[a-z0-9_.-]{1,64}$/.test(name) ? name : null;
+}
+
+/** Whether a text can be a mail app password of a record: 8 to 256 bytes of UTF-8 without a
+ *  control character. A node reads the password of a record by the same rule. */
+function isMailAppPassword(password) {
+  const bytes = utf8(password).length;
+  return bytes >= 8 && bytes <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(password);
+}
+
 /** Encrypts a mail app password the user entered on the device and has the backend connect the
  *  mail service with it. The record is of kind app_password and provider naver_mail; the backend
  *  has a node try the login and answers authentication_failed when the mail service refused it.
- *  The plaintext goes into the record only. */
+ *  The plaintext goes into the record only: the account as the user entered it, without spaces
+ *  around it and in lower case, and the password. An account that is no NAVER ID and a password
+ *  of another form than a node takes are invalid_input here: no record is made of them, and the
+ *  screen tells the user to check what was entered. */
 async function saveAppPassword(judged, entered, turn) {
   const username = textOf(entered.username).trim().toLowerCase();
   const password = textOf(entered.password);
-  if (username === "" || password === "") throw fail("invalid_input", "mail connection");
+  if (mailAccountName(username) === null || !isMailAppPassword(password)) throw fail("invalid_input", "mail connection");
   const record = sealRecord(judged.key, judged.userId, "app_password", "naver_mail",
     jsonBytes({ username: username, password: password }));
   const body = { record: record, request_id: textOf(entered.request_id) };

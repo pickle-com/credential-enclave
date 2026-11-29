@@ -189,8 +189,15 @@ test("the mail procedures encrypt the app password on the device and note the se
   assert.equal(body.record.kind, "app_password");
   assert.deepEqual(openRecord(keys, body.record), { username: "someone@naver.com", password: "abcd efgh" });
   assert.equal(await failureOf(device.run("connect_app_password", { username: "", password: "x" })), "invalid_input");
+  // An address of another mail service and a password of another form than a node takes make no
+  // record: nothing goes to the backend.
+  assert.equal(await failureOf(device.run("connect_app_password", { username: "someone@gmail.com", password: "abcd efgh" })), "invalid_input");
+  assert.equal(await failureOf(device.run("connect_app_password", { username: "some one", password: "abcd efgh" })), "invalid_input");
+  assert.equal(await failureOf(device.run("connect_app_password", { username: "someone", password: "short" })), "invalid_input");
+  assert.equal(await failureOf(device.run("connect_app_password", { username: "someone", password: "abcd\nefgh" })), "invalid_input");
+  assert.equal(world.sent("/api/secure/v4/connections/naver_mail/app-password").length, 1);
   world.mailRefuses = true;
-  assert.equal(await failureOf(device.run("connect_app_password", { username: "a@naver.com", password: "x" })), "authentication_failed");
+  assert.equal(await failureOf(device.run("connect_app_password", { username: "a@naver.com", password: "abcd efgh" })), "authentication_failed");
   assert.deepEqual(await device.run("begin_app_password_setup", { identity: "Someone", request_id: "" }), { setup_id: "setup-0000000000000000001" });
   assert.deepEqual(world.account("user-1").mailSetup, { identity: "someone@naver.com", request_id: "" });
   assert.deepEqual(device.state.mail_setup, { phase: "pending", error: null });

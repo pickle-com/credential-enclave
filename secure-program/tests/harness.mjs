@@ -362,7 +362,12 @@ class NodeModel {
     return refused("invalid_request");
   }
 
-  /** Handles one request for a list of record names: {statement} or {code}. */
+  /** Handles one request for a list of record names: {statement} or {code}. The node looks at
+   *  the names of the range in their order, world.scanLimit of them at most for one request, and
+   *  states the name it came to (scanned). A node that holds the delegation of the key that signed
+   *  the request leaves out the names that are no record of the key when the request asks for it
+   *  (sift), and states so (sifted). With world.plainLists the node answers as a node release
+   *  before that: it reads sift not and states neither scanned nor sifted. */
   list(request) {
     let body = null;
     try {
@@ -375,6 +380,8 @@ class NodeModel {
     } catch (error) {
       return { code: "invalid_request" };
     }
+    const plain = this.world.plainLists;
+    if (!plain && body.sift !== undefined && typeof body.sift !== "boolean") return { code: "invalid_request" };
     if (this.storeDown) return { code: "log_store_unavailable" };
     const keyId = c.keyIdOf(c.bytes(body.sign_pk));
     const head = logPrefix(keyId) + "/" + body.family + "/";
@@ -383,26 +390,41 @@ class NodeModel {
       if (name.startsWith(head)) tails.push(name.slice(head.length));
     }
     tails.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    const held = this.delegations.get(keyId);
+    const sifted = !plain && body.sift === true && held !== undefined && held.deadline > this.now() &&
+      held.signPk === body.sign_pk;
+    const nameKey = sifted ? c.nameKeyOf(c.bytes(held.userKey)) : null;
     const limit = Math.min(body.max_names, this.world.listLimit);
     const names = [];
     let complete = true;
+    let scanned = body.after;
+    let looked = 0;
     for (const tail of tails) {
       if (body.after !== "" && Buffer.compare(Buffer.from(tail), Buffer.from(body.after)) <= 0) continue;
       const rtime = /^[0-9]{13}\./.test(tail) ? Number(tail.slice(0, 13)) : null;
       if (body.until_ms !== 0 && rtime !== null && rtime > RTIME_TOP - body.until_ms) break;
-      if (names.length >= limit) {
+      if (names.length >= limit || looked >= this.world.scanLimit) {
         complete = false;
         break;
       }
+      looked += 1;
+      scanned = tail;
+      if (nameKey !== null && tail.slice(-43) !== nameTag(nameKey, head + tail.slice(0, Math.max(0, tail.length - 44)))) continue;
       names.push(tail);
     }
-    this.world.lists.push({ node: this.id, key_id: keyId, family: body.family, after: body.after, until_ms: body.until_ms });
-    return {
-      statement: this.signed("pickle.secure.v4.statement\n", {
-        v: 4, type: "list", node: this.id, nonce: body.nonce, key_id: keyId, family: body.family, after: body.after,
-        until_ms: body.until_ms, names: names, complete: complete, time_ms: this.now(),
-      }),
+    this.world.lists.push({
+      node: this.id, key_id: keyId, family: body.family, after: body.after, until_ms: body.until_ms, sifted: sifted,
+    });
+    const stated = {
+      v: 4, type: "list", node: this.id, nonce: body.nonce, key_id: keyId, family: body.family, after: body.after,
+      until_ms: body.until_ms, names: names, complete: complete,
     };
+    if (!plain) {
+      stated.scanned = scanned;
+      stated.sifted = sifted;
+    }
+    stated.time_ms = this.now();
+    return { statement: this.signed("pickle.secure.v4.statement\n", stated) };
   }
 }
 
@@ -422,6 +444,10 @@ export class World {
     this.lists = [];
     this.faults = [];
     this.listLimit = 5000;
+    // The names a node looks at for one request for a list, and whether the nodes answer a
+    // request for a list as a node release that neither sifts nor states the name it came to.
+    this.scanLimit = 8000;
+    this.plainLists = false;
     this.withholdBodies = false;
     this.loseReplies = false;
     this.editReplies = null;

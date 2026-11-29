@@ -11,11 +11,12 @@ const RTIME_TOP = 9999999999999;
 const USE_KINDS = ["mail_request", "provider_request", "secret_release", "secret_request", "totp_code"];
 
 /** The request for a list of record names of a key, signed with its account signing key: {body,
- *  sig}. nonce is the random value of the device the list must state. */
-function listRequest(key, nonce, family, after, untilMs, maxNames) {
+ *  sig}. nonce is the random value of the device the list must state. sift asks a node that holds
+ *  the delegation of the key to leave out the names that are no record of the key. */
+function listRequest(key, nonce, family, after, untilMs, maxNames, sift) {
   const body = jsonBytes({
     v: 4, type: "list_request", nonce: nonce, sign_pk: key.signPk, family: family, after: after,
-    until_ms: untilMs, max_names: maxNames,
+    until_ms: untilMs, max_names: maxNames, sift: sift,
   });
   return {
     body: b64u(body),
@@ -27,13 +28,15 @@ function listRequest(key, nonce, family, after, untilMs, maxNames) {
  *  e (the event records). The request is signed with the account signing key of the key and is a
  *  request for the key_id, not for an account. The list counts only when the node that signed it
  *  verifies and when it states the nonce, the key_id and the range of the request. Returns
- *  {names, complete, time_ms}; any step that does not hold is a page that was not read, and the
- *  failure thrown does not say why to a screen. time_ms is the time of the node, signed: what
- *  falls into which period is judged by it and never by the clock of the device. */
+ *  {names, complete, time_ms, scanned}; any step that does not hold is a page that was not read,
+ *  and the failure thrown does not say why to a screen. time_ms is the time of the node, signed:
+ *  what falls into which period is judged by it and never by the clock of the device. scanned is
+ *  the tail the reading of the node came to: the next page is asked for behind it. A node that
+ *  does not state it came to the last of its names. */
 async function listPage(key, family, after, untilMs, maxNames, turn) {
   const nonce = native.randomBytes(32);
   const response = await api("POST", "/api/secure/v4/log/list", {
-    request: listRequest(key, nonce, family, after, untilMs, maxNames),
+    request: listRequest(key, nonce, family, after, untilMs, maxNames, true),
   }, null, LIST_TIMEOUT_MS, turn);
   const node = verifyNode(response.node);
   const list = openSigned(response.statement, node.sign_pk, "pickle.secure.v4.statement\n");
@@ -46,7 +49,9 @@ async function listPage(key, family, after, untilMs, maxNames, turn) {
   for (const name of list.names) {
     if (typeof name !== "string") throw fail("unavailable", "list");
   }
-  return { names: list.names, complete: list.complete, time_ms: list.time_ms };
+  const scanned = typeof list.scanned === "string" ? list.scanned
+    : list.names.length > 0 ? list.names[list.names.length - 1] : after;
+  return { names: list.names, complete: list.complete, time_ms: list.time_ms, scanned: scanned };
 }
 
 // The beginning P of the record names of each key of this runtime.
@@ -160,8 +165,8 @@ async function readSetting(key, turn) {
     timeMs = read.value.time_ms;
     complete = read.value.complete;
     if (!complete) {
-      if (read.value.names.length === 0) break;
-      after = read.value.names[read.value.names.length - 1];
+      if (!pageRead(read.value, after)) break;
+      after = read.value.scanned;
     }
   }
   if (!complete) {
@@ -201,20 +206,26 @@ async function readSetting(key, turn) {
 
 // Where the reading of the access log of each key stands, in the memory of the runtime only. A new
 // first read replaces it. rest: the tails of the last page that were not looked at; after: the
-// last tail the node listed; complete: whether the list reached its end; nowMs: the time of the
-// node at the first page; settings: the rows of the setting records not shown yet, latest first;
-// earlier: the place of the records of the nodes before the rebuild (compat_log.js).
+// tail the reading of the node came to; complete: whether the list reached its end; nowMs: the
+// time of the node at the first page; settings: the rows of the setting records not shown yet,
+// latest first; unused: the tails of the records whose events a later record of a node says did
+// not take place; earlier: the place of the records of the nodes before the rebuild (compat_log.js).
 const logPlaces = new Map();
 
-/** Whether a page of a list {names, complete} was read: a page that holds no name and does not
- *  say that the list ended tells nothing of the list, and counts as a page that was not read. */
-function pageRead(page) {
-  return page.complete === true || page.names.length > 0;
+/** Whether a page of a list {names, complete, scanned} that was asked for behind after was read: a
+ *  page that holds no name, does not say that the list ended and did not come further than after
+ *  tells nothing of the list, and counts as a page that was not read. */
+function pageRead(page, after) {
+  return page.complete === true || page.names.length > 0 || page.scanned !== after;
 }
 
-/** Takes up to PAGE_ITEMS records from the names kept in memory. With more true, one more page of
- *  the list is read when the names run out before that; when that page is not read, the names
- *  taken go back to where they were and the failure is thrown. */
+/** Takes up to PAGE_ITEMS records from the names kept in memory. With more true, further pages of
+ *  the list are read while the names run out before that: at most OLDER_PAGES of them, within the
+ *  deadline of the turn. Whoever can write to the buckets can put objects among the records of a
+ *  key; a page then holds few records or none, and the reading goes on by itself instead of
+ *  leaving the user to ask for one page after another. When the first of those pages is not read,
+ *  the names taken go back to where they were and the failure is thrown. When a later one is not
+ *  read, what was taken up to there is the result, and the list has not ended. */
 async function takeRecords(key, place, more, turn) {
   const taken = [];
   const before = place.rest;
@@ -228,18 +239,19 @@ async function takeRecords(key, place, more, turn) {
     place.rest = place.rest.slice(at);
   };
   pull();
-  if (more && taken.length < PAGE_ITEMS && !place.complete) {
+  for (let pages = 0; more && pages < OLDER_PAGES && taken.length < PAGE_ITEMS && !place.complete; pages += 1) {
     let page = null;
     try {
       page = await listPage(key, "e", place.after, 0, 1000, turn);
-      if (!pageRead(page)) throw fail("unavailable", "list");
+      if (!pageRead(page, place.after)) throw fail("unavailable", "list");
     } catch (error) {
+      if (pages > 0) break;
       place.rest = before;
       throw error;
     }
     place.rest = page.names;
     place.complete = page.complete;
-    if (page.names.length > 0) place.after = page.names[page.names.length - 1];
+    place.after = page.scanned;
     pull();
   }
   return taken;
@@ -287,7 +299,11 @@ async function pageRows(key, place, records, turn) {
   if (opened !== null && opened.ok && Array.isArray(opened.value.bodies)) bodies = opened.value.bodies;
   let items = earlier.items;
   records.forEach(function (record, index) {
-    items = items.concat(eventRows(record, openBody(key, record, bodies[index])));
+    const events = openBody(key, record, bodies[index]);
+    noteUnused(place, events);
+    // The record of a call that used no credential: a later record of the node says so.
+    if (place.unused.has(record.tail)) return;
+    items = items.concat(eventRows(record, events));
   });
   const hasMore = more || earlier.more;
   let oldest = 0;
@@ -308,19 +324,25 @@ async function readFirst(key, onListed) {
   const turn = newTurn(FIRST_CONTENT_DEADLINE_MS);
   const settingWork = settled(within(FIRST_CONTENT_DEADLINE_MS, readSetting(key, turn)));
   let listed = await settled(listPage(key, "e", "", 0, 1000, turn));
-  if (listed.ok && !pageRead(listed.value)) listed = { ok: false, error: fail("unavailable", "list") };
-  const place = { rest: [], after: "", complete: true, nowMs: 0, settings: [], earlier: null, grantCutMs: 1 };
+  if (listed.ok && !pageRead(listed.value, "")) listed = { ok: false, error: fail("unavailable", "list") };
+  const place = {
+    rest: [], after: "", complete: true, nowMs: 0, settings: [], unused: new Set(), earlier: null, grantCutMs: 1,
+  };
   let first = null;
   let records = [];
   if (listed.ok) {
     first = listed.value;
     place.rest = first.names;
     place.complete = first.complete;
-    place.after = first.names.length > 0 ? first.names[first.names.length - 1] : "";
+    place.after = first.scanned;
     place.nowMs = first.time_ms;
     writeStored("log." + key.keyId, { read_ms: first.time_ms });
     if (typeof onListed === "function") onListed(first);
-    records = await takeRecords(key, place, false, turn);
+    // The first page of a key among whose records other objects were put may hold few records
+    // or none: the reading goes on within the deadline of the first content. A page that is not
+    // read then leaves the first content with what was read.
+    const taken = await settled(takeRecords(key, place, true, turn));
+    records = taken.ok ? taken.value : await takeRecords(key, place, false, turn);
   }
   const settingRead = await settingWork;
   const setting = settingRead.ok && settingRead.value.read ? settingRead.value : null;
@@ -380,17 +402,24 @@ function beginSummary(key, first) {
     if (record.time_ms < summary.sinceMs) return summary;
     countUses(summary, record);
   }
-  if (!first.complete && first.names.length > 0) {
+  if (!first.complete) {
     summary.done = false;
     summary.truncated = true;
-    summary.after = first.names[first.names.length - 1];
+    summary.after = first.scanned;
   }
   return summary;
 }
 
+/** Adds the uses the name of a record states to the count. The events `no_<kind>` of a record say
+ *  that as many events of that kind of an earlier record did not take place: they are taken off
+ *  the count. Such a record is made within a moment of the record it names, so the two fall into
+ *  the same period. */
 function countUses(summary, record) {
   for (const item of record.kinds) {
     if (USE_KINDS.indexOf(item.kind) >= 0) summary.uses += item.count;
+    else if (isUnusedKind(item.kind) && USE_KINDS.indexOf(item.kind.slice(UNUSED_PREFIX.length)) >= 0) {
+      summary.uses -= item.count;
+    }
   }
 }
 
@@ -408,11 +437,11 @@ async function stepSummary(key, summary, turn) {
     const record = parseName(key, "e", tail);
     if (record !== null && record.time_ms >= summary.sinceMs) countUses(summary, record);
   }
-  if (read.value.complete || read.value.names.length === 0) {
+  if (read.value.complete || !pageRead(read.value, summary.after)) {
     summary.done = true;
     summary.truncated = !read.value.complete;
   } else {
-    summary.after = read.value.names[read.value.names.length - 1];
+    summary.after = read.value.scanned;
     if (summary.requests >= SUMMARY_REQUESTS) summary.done = true;
   }
   return summary;
@@ -423,7 +452,7 @@ async function stepSummary(key, summary, turn) {
  *  Returns the last {uses, truncated}. Nothing of the count is kept on the device. */
 async function fillSummary(key, first, onStep) {
   const summary = beginSummary(key, first);
-  const shown = function () { return { uses: summary.uses, truncated: summary.truncated }; };
+  const shown = function () { return { uses: Math.max(0, summary.uses), truncated: summary.truncated }; };
   if (typeof onStep === "function") onStep(shown());
   while (!summary.done) {
     await onLine("read", function () { return stepSummary(key, summary, null); });

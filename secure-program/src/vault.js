@@ -47,6 +47,20 @@ function isSiteHost(host) {
   return /^[a-z]/.test(labels[labels.length - 1]);
 }
 
+/** Whether text is a phone number as the places of a value and the origin of a call write it:
+ *  "tel:+" and 7 to 15 digits, the first of them not 0 (the international form, without spaces and
+ *  signs). No host has this form. */
+function isSitePhone(text) {
+  return typeof text === "string" && /^tel:\+[1-9][0-9]{6,14}$/.test(text);
+}
+
+/** Whether a slot is one of a value a node hands out to the process that asked for it: field (an
+ *  input of a web page) and keypad (the keypad of a phone call). Every other slot is a slot of a
+ *  request. */
+function isHandedOutSlot(slot) {
+  return slot === "field" || slot === "keypad";
+}
+
 /** Whether a code point is a control character or a white space character. */
 function isBlank(code) {
   return code <= 0x20 || (code >= 0x7f && code <= 0xa0) || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) ||
@@ -61,13 +75,14 @@ function plainName(name) {
   return true;
 }
 
-/** Whether a text is a slot: field (an input of a web page), path, basic:user, basic:password,
- *  header:<name> (1 to 64 characters of a to z, 0 to 9 and "-", and no reserved header),
- *  query:<name> and form:<name> (1 to 64 unreserved characters), or json:<name> (1 to 64 bytes
- *  without a control or white space character: object keys joined by "."). */
+/** Whether a text is a slot: field (an input of a web page), keypad (the keypad of a phone call),
+ *  path, basic:user, basic:password, header:<name> (1 to 64 characters of a to z, 0 to 9 and "-",
+ *  and no reserved header), query:<name> and form:<name> (1 to 64 unreserved characters), or
+ *  json:<name> (1 to 64 bytes without a control or white space character: object keys joined by
+ *  "."). */
 function isSlot(slot) {
   if (typeof slot !== "string") return false;
-  if (slot === "field" || slot === "path" || slot === "basic:user" || slot === "basic:password") return true;
+  if (isHandedOutSlot(slot) || slot === "path" || slot === "basic:user" || slot === "basic:password") return true;
   const colon = slot.indexOf(":");
   if (colon < 0) return false;
   const kind = slot.slice(0, colon);
@@ -80,35 +95,46 @@ function isSlot(slot) {
   return false;
 }
 
-/** Reads the hosts a value may go to: the text "any" (every host), or 1 to VAULT_SITES_MAX hosts,
- *  none twice. Returns "any", the hosts, or null for any other form. */
-function readHosts(sites) {
+/** Reads the places a value may go to: the text "any" (every place), or 1 to VAULT_SITES_MAX
+ *  places, none twice. A place is a host or a phone number. Returns "any", the places, or null for
+ *  any other form. */
+function readSites(sites) {
   if (sites === "any") return "any";
   if (!Array.isArray(sites) || sites.length < 1 || sites.length > VAULT_SITES_MAX) return null;
-  const hosts = [];
-  for (const host of sites) {
-    if (!isSiteHost(host) || hosts.indexOf(host) >= 0) return null;
-    hosts.push(host);
+  const places = [];
+  for (const place of sites) {
+    if (!(isSiteHost(place) || isSitePhone(place)) || places.indexOf(place) >= 0) return null;
+    places.push(place);
   }
-  return hosts;
+  return places;
 }
 
-/** Reads the places a value may be used: sites (readHosts) and slots, 1 to VAULT_SLOTS_MAX slots,
- *  none twice, that are either the one slot field or slots of a request. A value that may go to
- *  every host has the one slot field. Returns {sites, slots}, or null for any other form. */
+/** Reads where a value may be used: sites (readSites) and slots, 1 to VAULT_SLOTS_MAX slots, none
+ *  twice, that are slots of a value that is handed out (field, keypad) or slots of a request, and
+ *  never some of both. The places and the slots belong together: a value with slots of a request
+ *  names hosts only and not "any"; a value that is handed out and names its places names a host
+ *  exactly when it has the slot field and a phone number exactly when it has the slot keypad; a
+ *  value of every place is handed out. Returns {sites, slots}, or null for any other form. */
 function readReach(sites, slots) {
-  const hosts = readHosts(sites);
-  if (hosts === null) return null;
+  const places = readSites(sites);
+  if (places === null) return null;
   if (!Array.isArray(slots) || slots.length < 1 || slots.length > VAULT_SLOTS_MAX) return null;
-  const places = [];
+  const read = [];
   for (const slot of slots) {
-    if (!isSlot(slot) || places.indexOf(slot) >= 0) return null;
-    places.push(slot);
+    if (!isSlot(slot) || read.indexOf(slot) >= 0) return null;
+    read.push(slot);
   }
-  const typed = places.length === 1 && places[0] === "field";
-  if (places.indexOf("field") >= 0 && !typed) return null;
-  if (hosts === "any" && !typed) return null;
-  return { sites: hosts, slots: places };
+  const handedOut = read.every(isHandedOutSlot);
+  if (!handedOut && read.some(isHandedOutSlot)) return null;
+  if (places === "any") return handedOut ? { sites: places, slots: read } : null;
+  const phones = places.some(isSitePhone);
+  const hosts = places.some(function (place) { return !isSitePhone(place); });
+  if (handedOut) {
+    if (hosts !== (read.indexOf("field") >= 0) || phones !== (read.indexOf("keypad") >= 0)) return null;
+  } else if (phones) {
+    return null;
+  }
+  return { sites: places, slots: read };
 }
 
 /** Whether two lists of hosts or of slots name the same members in whatever order; the text "any"
@@ -147,9 +173,10 @@ function secretPlaintext(value, name, reach, source) {
 /** Refuses a value the user entered for places of requests when no node would send it: fewer than
  *  REQUEST_VALUE_BYTES_MIN bytes are left of it without the white space characters, the control
  *  characters and U+FEFF at its ends. A node searches the response of a request for the value it
- *  put in, and it looks for no shorter form. A value for an input of a web page has no such limit. */
+ *  put in, and it looks for no shorter form. A value that is handed out (for an input of a web
+ *  page, for the keypad of a call) has no such limit. */
 function checkRequestValue(value, reach) {
-  if (typeof value !== "string" || (reach.slots.length === 1 && reach.slots[0] === "field")) return;
+  if (typeof value !== "string" || reach.slots.every(isHandedOutSlot)) return;
   const symbols = Array.from(value);
   const stripped = function (symbol) {
     const code = symbol.codePointAt(0);
@@ -406,8 +433,8 @@ async function openLoginProcedure(args, turn) {
     } },
   };
   session = await showScreen("vault_login", {
-    site: name, username: username, has_password: args.has_password === true, has_totp: args.has_totp === true,
-    made_by_vault: args.made_by_vault === true, revealed: null,
+    site: name, username: username, has_password: givenFlag(args.has_password), has_totp: givenFlag(args.has_totp),
+    made_by_vault: givenFlag(args.made_by_vault), revealed: null,
     character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
   }, Object.assign(actions, closingActions(function () { cancelScreen(session); })));
   return session;
@@ -420,8 +447,10 @@ async function openCardProcedure(args, turn) {
   const name = textOf(args.name);
   const requestId = textOf(args.request_id);
   if ((name !== "" && !isVaultItemName(name)) || requestId.length > 255) throw fail("invalid_input", "card");
-  const month = Number.isInteger(args.exp_month) && args.exp_month >= 1 && args.exp_month <= 12 ? args.exp_month : 0;
-  const year = Number.isInteger(args.exp_year) && args.exp_year >= 2000 && args.exp_year <= 2999 ? args.exp_year : 0;
+  const givenMonth = givenInteger(args.exp_month);
+  const givenYear = givenInteger(args.exp_year);
+  const month = givenMonth !== null && givenMonth >= 1 && givenMonth <= 12 ? givenMonth : 0;
+  const year = givenYear !== null && givenYear >= 2000 && givenYear <= 2999 ? givenYear : 0;
   const two = function (value) { return (value < 10 ? "0" : "") + String(value); };
   let session = null;
   const actions = {
@@ -448,7 +477,7 @@ async function openCardProcedure(args, turn) {
     brand: ["visa", "mastercard", "amex", "card"].indexOf(args.brand) >= 0 ? args.brand : "",
     last4: typeof args.last4 === "string" && /^[0-9]{4}$/.test(args.last4) ? args.last4 : "",
     cardholder: declaredText(args.cardholder, 128), postal: declaredText(args.postal, 16),
-    expiry: month === 0 || year === 0 ? "" : two(month) + two(year % 100), has_value: args.has_value === true,
+    expiry: month === 0 || year === 0 ? "" : two(month) + two(year % 100), has_value: givenFlag(args.has_value),
     character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
   }, Object.assign(actions, closingActions(function () { cancelScreen(session); })));
   return session;
@@ -466,14 +495,31 @@ function shownPlaces(slots) {
   });
 }
 
-/** What the screen of a named secret shows of where its value may be used. reach is null for a
- *  value whose places the device does not know. */
+/** The places a value may go to as a screen shows them: [{site, kind, text}]. kind is host or
+ *  phone, and text what a screen writes of the place: the host, or the phone number without
+ *  "tel:". */
+function shownSites(sites) {
+  return sites.map(function (site) {
+    return isSitePhone(site) ? { site: site, kind: "phone", text: site.slice(4) } : { site: site, kind: "host", text: site };
+  });
+}
+
+/** What the screen of a named secret shows of where its value may be used. use is request for a
+ *  value that is put into requests, call for one that is pressed on the keypad of a call and
+ *  typed into no page, and page for every other; page and call say each for itself whether the
+ *  value is typed into pages and whether it is pressed on a keypad. reach is null for a value
+ *  whose places the device does not know. */
 function shownReach(reach) {
-  if (reach === null) return { use: "page", sites: [], any_site: false, places: [] };
-  const typed = reach.slots.length === 1 && reach.slots[0] === "field";
+  if (reach === null) {
+    return { use: "page", page: true, call: false, sites: [], site_items: [], any_site: false, places: [] };
+  }
+  const handedOut = reach.slots.every(isHandedOutSlot);
+  const page = reach.slots.indexOf("field") >= 0;
+  const call = reach.slots.indexOf("keypad") >= 0;
+  const sites = Array.isArray(reach.sites) ? reach.sites : [];
   return {
-    use: typed ? "page" : "request", sites: Array.isArray(reach.sites) ? reach.sites : [],
-    any_site: reach.sites === "any", places: shownPlaces(reach.slots),
+    use: !handedOut ? "request" : call && !page ? "call" : "page", page: page, call: call,
+    sites: sites, site_items: shownSites(sites), any_site: reach.sites === "any", places: shownPlaces(reach.slots),
   };
 }
 
@@ -548,7 +594,7 @@ async function openSecretProcedure(args, turn) {
       null, null, actionTurn);
     read.plain = { value: plain.value, name: name, sites: reach.sites, slots: reach.slots, source: plain.source };
     read.reach = reach;
-    updateScreen(session, { sites: reach.sites });
+    updateScreen(session, { sites: reach.sites, site_items: shownSites(reach.sites) });
     return {};
   };
   const actions = {
@@ -596,8 +642,11 @@ async function openSecretProcedure(args, turn) {
     add_site: { confirm: true, run: async function (given, actionTurn) {
       if (read.plain === null) throw fail("invalid_state", "no record of this device");
       const host = textOf(given.host);
-      // A host is not mended: an upper case letter is not made a lower case one.
-      if (!isSiteHost(host) || read.plain.sites.indexOf(host) >= 0 || read.plain.sites.length >= VAULT_SITES_MAX) {
+      // A place is not mended: an upper case letter of a host is not made a lower case one. A
+      // place of a kind the slots of the value do not use (a phone number for a value that is
+      // typed into pages only) is refused where the new places are read.
+      if (!(isSiteHost(host) || isSitePhone(host)) || read.plain.sites.indexOf(host) >= 0 ||
+          read.plain.sites.length >= VAULT_SITES_MAX) {
         throw fail("invalid_input", "host");
       }
       return rebind(read.plain.sites.concat([host]), actionTurn);

@@ -151,6 +151,12 @@ function originHost(origin) {
   return declaredText(ported === null ? rest : ported[1], DECLARED_CONTEXT_CHARS);
 }
 
+/** The phone number of an origin that is the phone number of a call ("tel:+" and digits), without
+ *  "tel:", or null for every other origin. The origin is a text the caller of the node stated. */
+function originPhone(origin) {
+  return typeof origin === "string" && /^tel:\+[0-9]{1,15}$/.test(origin) ? origin.slice(4) : null;
+}
+
 function textOf(value) {
   return typeof value === "string" ? value : "";
 }
@@ -163,6 +169,25 @@ const ROW_KINDS = new Map([
   ["secret_store", "secret_saved"], ["one_time_deposit", "one_time_kept"],
   ["one_time_discard", "one_time_discarded"],
 ]);
+
+// The beginning of the kind of an event that says that an event of the kind behind it, of the
+// record its `of` names, did not take place. A node writes such a record when a call ends without
+// using the credential after the record of the use was stored: the setting it read at the same
+// time had ended the delegation.
+const UNUSED_PREFIX = "no_";
+
+function isUnusedKind(kind) {
+  return typeof kind === "string" && kind.length > UNUSED_PREFIX.length && kind.indexOf(UNUSED_PREFIX) === 0;
+}
+
+/** Notes the records the events of an opened record say were not used: place.unused gets the tail
+ *  each such event names. The record that says so is listed in front of the record it names. */
+function noteUnused(place, events) {
+  if (events === null) return;
+  for (const event of events) {
+    if (isUnusedKind(event.t) && typeof event.of === "string") place.unused.add(event.of);
+  }
+}
 
 /** An item: what one row shows before the rows of a page are grouped. method and target describe
  *  the one request of a request item; merge names the items that are one row (the discards of one
@@ -213,10 +238,12 @@ function eventItem(id, timeMs, event) {
   } else if (kind === "token_refresh" || kind === "token_merge") {
     item.kind = "signed_in";
   } else if (kind === "secret_release") {
-    item.kind = "filled";
+    // A value that was handed out for the keypad of a call names the number of the call.
+    const phone = originPhone(event.origin);
+    item.kind = phone === null ? "filled" : "pressed";
     item.name = textOf(event.name);
     item.field = textOf(event.field);
-    item.detail = originHost(event.origin);
+    item.detail = phone === null ? originHost(event.origin) : phone;
   } else if (kind === "totp_code") {
     item.kind = "code";
     item.detail = originHost(event.origin);
@@ -250,8 +277,9 @@ function eventItem(id, timeMs, event) {
  *  with no provider and nothing after it. */
 function eventRows(record, events) {
   const base = record.rtime + "." + record.body_hash.slice(0, 8) + ".";
+  // An event that says that another event did not take place is no row.
   if (events === null) {
-    return record.kinds.map(function (entry) {
+    return record.kinds.filter(function (entry) { return !isUnusedKind(entry.kind); }).map(function (entry) {
       const known = ROW_KINDS.get(entry.kind);
       const item = newItem(base + entry.kind, record.time_ms, known === undefined ? "other" : known);
       item.count = entry.count;
@@ -260,10 +288,13 @@ function eventRows(record, events) {
       return item;
     });
   }
-  return events.map(function (event, index) {
+  const items = [];
+  events.forEach(function (event, index) {
+    if (isUnusedKind(event.t)) return;
     const time = Number.isSafeInteger(event.time_ms) && event.time_ms > 0 ? event.time_ms : record.time_ms;
-    return eventItem(base + String(index), time, event);
+    items.push(eventItem(base + String(index), time, event));
   });
+  return items;
 }
 
 /** The items of the setting records of a key, latest first: the records that state the same gen,
