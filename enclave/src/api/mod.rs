@@ -963,6 +963,7 @@ pub fn missing(key: &'static str) -> ApiError {
         "key_id" => "key_id is missing or invalid",
         "key_ids" => "key_ids is missing or invalid",
         "to" => "to is missing or invalid",
+        "node" => "node is missing or invalid",
         "from" => "from is missing or invalid",
         "select" => "select is missing or invalid",
         "env" => "env is missing or invalid",

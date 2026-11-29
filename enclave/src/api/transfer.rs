@@ -14,6 +14,16 @@
 //! delegation reads the setting first, so a delegation the user turned off is not used on the
 //! node a transfer put it on.
 //!
+//! A node that is asked for the delegation of one key (`select` with `key_id`) reads the
+//! setting of that key before it hands the delegation over. That transfer is made for a call
+//! whose node holds no delegation of the key. A node that missed the off command of the key
+//! would hand its delegation over at every such call, and the receiving node would store the
+//! record of a use, read the setting, and erase the delegation again: a line in the access
+//! log of a user for a use that did not take place, at every call. So the node that is asked
+//! erases a delegation whose setting is not `on` and hands nothing over, and a delegation
+//! whose period the setting shortened leaves with the deadline that period gives. A transfer
+//! of the delegations of a pool reads no setting.
+//!
 //! The giving node keeps what it handed out. A node that ends does not move its delegations:
 //! they are on the other two nodes of the assignment of their accounts.
 
@@ -31,7 +41,8 @@ use serde_json::Value;
 
 use super::responses::{Filled, Given, Taken};
 use super::{json_ok, missing, respond, verified_peer, ApiError, JsonBody};
-use crate::state::{count, Incoming, Node, Outgoing};
+use crate::state::{count, Boot, Incoming, Node, Outgoing};
+use crate::store;
 use crate::vault::one_time;
 
 /// The roles of a node that takes a user key or a delegation.
@@ -61,6 +72,36 @@ fn number(select: &Value, key: &str) -> Result<u64, ApiError> {
         .ok_or_else(|| missing("select"))
 }
 
+/// The delegation of `key_id` as it leaves for a call whose node holds none, after the node
+/// read the setting of the key: nothing when this node holds no delegation of the key, and
+/// nothing when the setting is not `on`, in which case the node erases its delegation. A
+/// setting the node could not read is `log_store_unavailable`, and the delegation stays.
+async fn asked_for(node: &Node, boot: &Boot, key_id: &str) -> Result<Vec<Outgoing>, ApiError> {
+    let Some(view) = node.delegations.view(key_id, node.now_ms()) else {
+        return Ok(Vec::new());
+    };
+    let setting = store::read_setting(node, boot, key_id, &view.name_key)
+        .await
+        .ok_or(ProtocolError::LogStoreUnavailable)?;
+    let now_ms = node.now_ms();
+    let judged = node
+        .delegations
+        .judge(key_id, view.instance, setting.on_days(), now_ms);
+    match judged {
+        Ok(()) => Ok(node
+            .delegations
+            .outgoing(key_id, now_ms)
+            .into_iter()
+            .collect()),
+        Err(erased) => {
+            if erased {
+                node.forget(key_id);
+            }
+            Ok(Vec::new())
+        }
+    }
+}
+
 async fn given(node: &Node, request: Request) -> Result<Response, ApiError> {
     let body = JsonBody::read(node, request).await?;
     let boot = node.boot().ok_or(ProtocolError::NotBooted)?;
@@ -80,9 +121,7 @@ async fn given(node: &Node, request: Request) -> Result<Response, ApiError> {
                 .as_str()
                 .filter(|one| is_key_id(one))
                 .ok_or_else(|| missing("select"))?;
-            let chosen: Vec<Outgoing> =
-                node.delegations.outgoing(one, now_ms).into_iter().collect();
-            (chosen, None)
+            (asked_for(node, boot, one).await?, None)
         }
         None => {
             let pool = select
@@ -129,7 +168,7 @@ async fn given(node: &Node, request: Request) -> Result<Response, ApiError> {
         false => Some(seal_transfer(
             &node.keys,
             &to,
-            now_ms,
+            node.now_ms(),
             &delegations,
             &node.random()?,
         )?),
@@ -152,9 +191,9 @@ async fn taken(node: &Node, request: Request) -> Result<Response, ApiError> {
     let delegations = open_transfer(&node.keys, &from, body.object("envelope")?)?;
     drop(body);
     // 3. A delegation whose deadline passed is not taken. A delegation the node does not hold
-    // is created with the values it came with. One it holds takes the later deadline: both
-    // deadlines come from a command of the device, so the later one is no later than a
-    // command gave.
+    // is created with the values it came with. Of one it holds, the delegation of the later
+    // command of the device stays: both come from a command of the device, so neither has a
+    // deadline later than a command gave.
     let now_ms = node.now_ms();
     let (mut taken, mut kept) = (0usize, 0usize);
     for delegation in delegations {
@@ -192,8 +231,16 @@ async fn taken(node: &Node, request: Request) -> Result<Response, ApiError> {
 /// 200. Who sends the call and when is the operator domain's to decide: a call at the wrong
 /// time does not widen where a user key can be. The node says `filled` from then on, for as
 /// long as it runs.
+///
+/// The body names the node the caller filled: `{"node": "<node>"}`, the identifier the
+/// envelopes of those `take` calls were sealed to. A node has a new identifier every time it
+/// starts, so a node that started in the place of the one that took the delegations answers
+/// `wrong_node` and stays unfilled: its memory holds none of them.
 async fn filled(node: &Node, request: Request) -> Result<Response, ApiError> {
-    JsonBody::read(node, request).await?;
+    let body = JsonBody::read(node, request).await?;
+    if body.text("node")? != node.keys.node() {
+        return Err(ProtocolError::WrongNode.into());
+    }
     node.fill();
     Ok(json_ok(&Filled { filled: true }))
 }

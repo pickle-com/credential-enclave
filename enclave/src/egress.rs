@@ -15,8 +15,13 @@
 //!   address or of its revocation address.
 //! - [`Egress::send_to_bound_host`]: the request of a node of the send role that carries a
 //!   vault value. [`BoundRequest::build`] is the one place where such a request is written.
-//! - [`Egress::open`] and [`Egress::open_mail`]: the connection to the log store
+//! - [`Egress::open_log_store`] and [`Egress::open_mail`]: the connection to the log store
 //!   (`crate::store`) and the connection to a mail service (`crate::mail`).
+//!
+//! A connection that is being opened holds a place ([`Places`]). The connections to the log
+//! store have places of their own, and of the places of all other connections one destination
+//! holds three quarters at the most. So a destination whose connections are not established
+//! keeps a call neither from the log store nor from another destination.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -38,7 +43,7 @@ use hyper::{Method, Request, Uri};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::sync::Semaphore;
+use tokio::sync::Notify;
 use tokio_rustls::TlsConnector;
 
 use crate::clock::{Clock, TlsTime};
@@ -63,9 +68,14 @@ const IDLE_PROVIDER_CONNECTIONS_TOTAL: usize = 1024;
 /// constant.
 pub const KEPT_HEAD_BYTES: usize = 32 * 1024;
 
-/// Outbound connections a node opens at the same time. A burst of opens waits in the node and
-/// not in the queue of the relay of the host program, which the kernel resets when it is full.
+/// Connections to providers, to mail services and to the hosts of bound requests a node opens
+/// at the same time. A burst of opens waits in the node and not in the queue of the relay of
+/// the host program (1,024 connections that wait to be accepted), which the kernel resets
+/// when it is full: this bound and [`LOG_STORE_OPEN_CONCURRENCY`] together are half of that
+/// queue.
 const OPEN_CONCURRENCY: usize = 256;
+/// Connections to the log store a node opens at the same time.
+const LOG_STORE_OPEN_CONCURRENCY: usize = 256;
 /// Attempts to open one outbound connection ([`Egress::open`]).
 const OPEN_ATTEMPTS: u32 = 3;
 /// The base of the full jitter backoff between two attempts to open a connection.
@@ -178,6 +188,99 @@ fn full_jitter(
     }
     let upper_ms = u64::try_from(upper.as_millis()).unwrap_or(u64::MAX);
     Duration::from_millis(u64::from_le_bytes(bytes) % upper_ms.saturating_add(1))
+}
+
+/// What is taken of the places of [`Places`].
+#[derive(Default)]
+struct TakenPlaces {
+    all: usize,
+    /// The places each destination holds. A destination that holds none is not in the table,
+    /// so the table has no more entries than there are places.
+    by_destination: HashMap<String, usize>,
+}
+
+/// The places of the connections a node is opening at the same time. A connection holds a
+/// place from its first attempt until it is open or its last attempt failed, and it waits for
+/// a place while there is none.
+///
+/// One destination holds `of_one` places at the most. For the connections to providers, mail
+/// services and the hosts of bound requests that is three quarters of the places (rounded
+/// down), as one provider holds three quarters of the slots of a node (`crate::limits`): a
+/// destination whose connections are not established leaves a quarter of the places to the
+/// others, and its further connections wait for the places it holds.
+struct Places {
+    limit: usize,
+    of_one: usize,
+    taken: NodeLock<TakenPlaces>,
+    /// Signals every waiter when a place is given back.
+    freed: Notify,
+}
+
+impl Places {
+    /// `limit` places, of which one destination holds `of_one` at the most.
+    fn new(limit: usize, of_one: usize) -> Arc<Places> {
+        Arc::new(Places {
+            limit,
+            of_one,
+            taken: NodeLock::default(),
+            freed: Notify::new(),
+        })
+    }
+
+    /// Waits for a place for a connection to `destination`.
+    async fn take(self: &Arc<Self>, destination: &str) -> Place {
+        loop {
+            let mut freed = std::pin::pin!(self.freed.notified());
+            // The waiter is registered before the places are looked at: a place that is given
+            // back in between wakes it.
+            freed.as_mut().enable();
+            {
+                let mut taken = lock(&self.taken);
+                let held = taken.by_destination.get(destination).copied().unwrap_or(0);
+                if taken.all < self.limit && held < self.of_one {
+                    taken.all = taken.all.saturating_add(1);
+                    taken
+                        .by_destination
+                        .insert(destination.to_string(), held.saturating_add(1));
+                    return Place {
+                        places: self.clone(),
+                        destination: destination.to_string(),
+                    };
+                }
+            }
+            freed.await;
+        }
+    }
+}
+
+/// One place of [`Places`]. Dropping it gives the place back.
+struct Place {
+    places: Arc<Places>,
+    destination: String,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        {
+            let mut taken = lock(&self.places.taken);
+            taken.all = taken.all.saturating_sub(1);
+            let left = taken
+                .by_destination
+                .get(&self.destination)
+                .map_or(0, |held| held.saturating_sub(1));
+            match left {
+                0 => {
+                    taken.by_destination.remove(&self.destination);
+                }
+                left => {
+                    taken.by_destination.insert(self.destination.clone(), left);
+                }
+            }
+        }
+        // Every waiter looks at the places again: the place may be one of a destination some
+        // of them do not wait for.
+        self.places.freed.notify_waiters();
+    }
 }
 
 /// One outbound request to a provider. Its host and its request target are those of its
@@ -750,9 +853,11 @@ pub struct Egress {
     mail_connector: TlsConnector,
     /// The idle connections to providers.
     pub provider_idle: Arc<ProviderConnections>,
-    /// The bound of outbound connections being opened: a place is held from the first attempt
-    /// to the open connection or the last failure.
-    opens: Arc<Semaphore>,
+    /// The places of the connections to providers, mail services and the hosts of bound
+    /// requests that are being opened.
+    opens: Arc<Places>,
+    /// The places of the connections to the log store that are being opened.
+    log_store_opens: Arc<Places>,
     /// Requests the node began to send to a provider, a mail service or the host of a vault
     /// value, since it started.
     pub provider_requests: AtomicU64,
@@ -794,23 +899,40 @@ impl Egress {
             connector: TlsConnector::from(Arc::new(config)),
             mail_connector,
             provider_idle: Arc::new(ProviderConnections::default()),
-            opens: Arc::new(Semaphore::new(OPEN_CONCURRENCY)),
+            opens: Places::new(OPEN_CONCURRENCY, OPEN_CONCURRENCY * 3 / 4),
+            log_store_opens: Places::new(LOG_STORE_OPEN_CONCURRENCY, LOG_STORE_OPEN_CONCURRENCY),
             provider_requests: AtomicU64::new(0),
             provider_failures: AtomicU64::new(0),
         }
     }
 
-    /// Opens a connection to `host:port` and returns its HTTP/1.1 sender: the byte pipe of the
-    /// platform, then TLS that ends inside the node with a certificate verified against the
-    /// trust roots of this client at the node time, then HTTP/1.1. With `tls` false the
-    /// connection goes over the plain byte pipe: the log store address of a development node
-    /// is the one address reached that way.
+    /// Opens a connection to port 443 of the host of a provider or of a bound request and
+    /// returns its HTTP/1.1 sender: the byte pipe of the platform, then TLS that ends inside
+    /// the node with a certificate verified against the trust roots of this client at the
+    /// node time, then HTTP/1.1.
     ///
     /// An attempt that fails before any request byte left the node is repeated: at most
     /// [`OPEN_ATTEMPTS`] attempts, with a full jitter backoff between them, as long as the
     /// attempts and the backoff stay within half of `budget`, the time limit of the request
     /// the connection is for.
-    pub(crate) async fn open(
+    async fn open(
+        &self,
+        platform: &dyn DynPlatform,
+        host: &str,
+        budget: Duration,
+    ) -> Result<SendRequest<OnceBody>, OpenError> {
+        let server_name = ServerName::try_from(host.to_string()).map_err(|_| OpenError::Tls)?;
+        self.with_attempts(&self.opens, host, platform, budget, move || {
+            self.open_once(platform, host, PROVIDER_PORT, Some(server_name.clone()))
+        })
+        .await
+    }
+
+    /// Opens a connection to the log store at `host:port` and returns its HTTP/1.1 sender, as
+    /// [`Egress::open`] does, under the places of the log store. With `tls` false the
+    /// connection goes over the plain byte pipe: the log store address of a development node
+    /// is the one address reached that way.
+    pub(crate) async fn open_log_store(
         &self,
         platform: &dyn DynPlatform,
         host: &str,
@@ -822,7 +944,7 @@ impl Egress {
             true => Some(ServerName::try_from(host.to_string()).map_err(|_| OpenError::Tls)?),
             false => None,
         };
-        self.with_attempts(platform, budget, move || {
+        self.with_attempts(&self.log_store_opens, host, platform, budget, move || {
             self.open_once(platform, host, port, server_name.clone())
         })
         .await
@@ -851,11 +973,13 @@ impl Egress {
     }
 
     /// Runs `attempt` until it succeeds, at most [`OPEN_ATTEMPTS`] times, within one place of
-    /// the bound of connections being opened. An attempt is repeated only when it and the
+    /// `places` for a connection to `destination`. An attempt is repeated only when it and the
     /// backoff before it stay within half of `budget`, counted from the moment the place was
     /// asked for.
     async fn with_attempts<T, F, Fut>(
         &self,
+        places: &Arc<Places>,
+        destination: &str,
         platform: &dyn DynPlatform,
         budget: Duration,
         mut attempt: F,
@@ -865,12 +989,7 @@ impl Egress {
         Fut: Future<Output = Result<T, OpenError>>,
     {
         let started = Instant::now();
-        let _place = self
-            .opens
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| OpenError::Transport)?;
+        let _place = places.take(destination).await;
         let mut attempts = 0;
         loop {
             match attempt().await {
@@ -923,7 +1042,7 @@ impl Egress {
         }
         let name = ServerName::try_from(host.to_string()).map_err(|_| EgressError::Invalid)?;
         let tls = self
-            .with_attempts(platform, budget, move || {
+            .with_attempts(&self.opens, host, platform, budget, move || {
                 let name = name.clone();
                 async move {
                     let stream = platform.connect(host, port).await?;
@@ -1000,7 +1119,7 @@ impl Egress {
                     // Bytes of the request may have left on the idle connection: a failure
                     // from here on is one after the node began to write.
                     let mut fresh = self
-                        .open(platform, &host, PROVIDER_PORT, true, budget)
+                        .open(platform, &host, budget)
                         .await
                         .map_err(|_| EgressError::Unreachable)?;
                     let response = fresh
@@ -1013,9 +1132,7 @@ impl Egress {
             },
             None => {
                 let request = build_request(&outbound)?;
-                let mut fresh = self
-                    .open(platform, &host, PROVIDER_PORT, true, budget)
-                    .await?;
+                let mut fresh = self.open(platform, &host, budget).await?;
                 let response = fresh
                     .send_request(request)
                     .await
@@ -1051,9 +1168,7 @@ impl Egress {
         budget: Duration,
     ) -> Result<Exchange, EgressError> {
         let outcome = async {
-            let mut sender = self
-                .open(platform, &request.host, PROVIDER_PORT, true, budget)
-                .await?;
+            let mut sender = self.open(platform, &request.host, budget).await?;
             let response = sender
                 .send_request(request.request)
                 .await
@@ -1097,4 +1212,44 @@ fn build_request(outbound: &OutboundRequest) -> Result<Request<OnceBody>, Egress
         OutboundBody::Secret(bytes) => OnceBody::new(Bytes::copy_from_slice(bytes.expose_secret())),
     };
     builder.body(body).map_err(|_| EgressError::Invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// True when `waiting` does not get its place within a moment.
+    async fn waits(waiting: &mut (impl Future<Output = Place> + Unpin)) -> bool {
+        tokio::time::timeout(Duration::from_millis(20), waiting)
+            .await
+            .is_err()
+    }
+
+    #[tokio::test]
+    async fn a_destination_holds_three_quarters_of_the_places_and_the_rest_is_for_the_others() {
+        let places = Places::new(4, 3);
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(places.take("a.example").await);
+        }
+        // The fourth connection to the same destination waits, and another destination takes
+        // the place that is left.
+        let mut fourth = Box::pin(places.take("a.example"));
+        assert!(waits(&mut fourth).await);
+        let other = places.take("b.example").await;
+        // Every place is taken now: a third destination waits as well.
+        let mut third = Box::pin(places.take("c.example"));
+        assert!(waits(&mut third).await);
+        // A place the first destination gives back is a place for another destination, and
+        // a place another destination gives back is one for the first.
+        held.pop();
+        let third = third.await;
+        assert!(waits(&mut fourth).await);
+        drop(other);
+        let fourth = fourth.await;
+        drop((third, fourth, held));
+        // A table without a connection holds no destination.
+        assert_eq!(lock(&places.taken).all, 0);
+        assert!(lock(&places.taken).by_destination.is_empty());
+    }
 }

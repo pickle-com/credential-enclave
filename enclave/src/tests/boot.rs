@@ -79,7 +79,26 @@ async fn a_node_takes_its_boot_values_once_and_is_ready_once_it_was_filled() {
         .await;
     assert_eq!(stored.status, 200);
     assert_eq!(harness.health().await["ready"], false);
-    let filled = harness.post("/v4/fill/complete", json!({})).await;
+    // The word names the node the caller filled. A call that names no node, and one that
+    // names another node, leave this node unfilled: a node that started in the place of
+    // another one holds none of the delegations that one took.
+    let unnamed = harness.post("/v4/fill/complete", json!({})).await;
+    assert_eq!(
+        (unnamed.status, unnamed.code().as_str()),
+        (400, "invalid_request")
+    );
+    let another = Harness::unbooted(&[], no_provider).await.node_id();
+    let misdirected = harness
+        .post("/v4/fill/complete", json!({"node": another}))
+        .await;
+    assert_eq!(
+        (misdirected.status, misdirected.code().as_str()),
+        (400, "wrong_node")
+    );
+    assert_eq!(harness.health().await["filled"], false);
+    let filled = harness
+        .post("/v4/fill/complete", json!({"node": harness.node_id()}))
+        .await;
     assert_eq!(filled.json(), json!({"filled": true}));
     let health = harness.health().await;
     assert_eq!(

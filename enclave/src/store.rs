@@ -533,7 +533,7 @@ impl Store {
                     let opened = match &target.endpoint {
                         None => {
                             link.egress
-                                .open(
+                                .open_log_store(
                                     link.platform,
                                     &target.host(),
                                     PROVIDER_PORT,
@@ -544,7 +544,7 @@ impl Store {
                         }
                         Some(endpoint) => {
                             link.egress
-                                .open(
+                                .open_log_store(
                                     link.platform,
                                     &endpoint.host,
                                     endpoint.port,

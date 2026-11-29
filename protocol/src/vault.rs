@@ -391,6 +391,10 @@ impl Reach {
     /// True when the value may be typed into an input field of a document of `host`: the
     /// value has the slot `field`, and `sites` is `"any"` or holds `host` or a host `host`
     /// lies below. The input field of a site is often in a document of a host below it.
+    ///
+    /// `host` is the host of the origin a call states ([`Origin::host`]). A text that is no
+    /// host ([`is_host`]) is in no list of hosts. `"any"` is every origin, whatever stands
+    /// in the place of its host.
     pub fn admits_field(&self, host: &str) -> bool {
         self.is_typed()
             && match &self.sites {
@@ -715,10 +719,16 @@ impl HeldOneTime {
     }
 }
 
-/// The origin a call of `vault/release` states for the web page a value is typed into:
-/// `https://`, a host and, optionally, `:` and a port. The host is 1 to 253 characters of
-/// `a` to `z`, `0` to `9`, `.` and `-`, and the port 1 to 5 digits. The origin is what the
-/// operator domain states: a node checks its form only.
+/// The origin a call of `vault/release` states for the web page a value is typed into: a text
+/// of at most 512 bytes that begins with `https://` and goes on with one character or more,
+/// none of them a control character, white space or one of `/`, `?`, `#`, `@` and `\`.
+///
+/// The origin is what the operator domain states, and a node checks this form only: what a
+/// browser gives as the origin of a document goes into a call as it stands. The grammar of a
+/// host ([`is_host`]) is no part of the form, so a name a browser takes for a host and that
+/// grammar does not (a name with an underscore, an IPv6 address in brackets) is no reason to
+/// refuse a call. That grammar is applied where an origin is compared with the `sites` of a
+/// value ([`Origin::host`], [`Reach::admits_field`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Origin {
     text: String,
@@ -729,20 +739,29 @@ impl Origin {
     /// Reads an origin. `None` for every text of another form.
     pub fn parse(text: &str) -> Option<Origin> {
         let rest = text.strip_prefix("https://")?;
+        let formed = !rest.is_empty()
+            && text.len() <= limits::ORIGIN_BYTES
+            && !rest.chars().any(|character| {
+                character.is_control()
+                    || character.is_whitespace()
+                    || matches!(character, '/' | '?' | '#' | '@' | '\\')
+            });
+        if !formed {
+            return None;
+        }
         let (host, port) = match rest.split_once(':') {
             Some((host, port)) => (host, Some(port)),
             None => (rest, None),
         };
-        let named = (1..=limits::HOST_BYTES).contains(&host.len())
-            && host.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'.' || byte == b'-'
-            });
         let ported = port.is_none_or(|port| {
             (1..=5).contains(&port.len()) && port.bytes().all(|byte| byte.is_ascii_digit())
         });
-        (named && ported).then(|| Origin {
+        Some(Origin {
             text: text.to_string(),
-            host: host.to_string(),
+            host: match ported {
+                true => host.to_string(),
+                false => String::new(),
+            },
         })
     }
 
@@ -751,7 +770,10 @@ impl Origin {
         &self.text
     }
 
-    /// The host of the origin: what a node compares with the `sites` of a value.
+    /// What a node compares with the `sites` of a value: the text between `https://` and the
+    /// port of the origin, as it stands. It is the empty string for an origin in which a `:`
+    /// is followed by anything but a port of 1 to 5 digits. The text is not mended and not
+    /// judged here: one that is no host ([`is_host`]) is in no list of hosts.
     pub fn host(&self) -> &str {
         &self.host
     }
@@ -2217,6 +2239,73 @@ mod tests {
     }
 
     #[test]
+    fn an_origin_has_its_form_and_the_grammar_of_a_host_decides_what_a_list_holds() {
+        // The form: `https://`, then one character or more without a control character,
+        // white space, `/`, `?`, `#`, `@` and `\`, 512 bytes at the most.
+        for origin in [
+            "http://shop.example",
+            "https://",
+            "shop.example",
+            "",
+            "https://shop.example/",
+            "https://shop.example/login",
+            "https://shop.example?next",
+            "https://shop.example#top",
+            "https://user@shop.example",
+            "https://shop.example\\",
+            "https://shop .example",
+            "https://shop.example\n",
+            "https://shop.example\u{a0}",
+            "https://shop.example\u{7f}",
+        ] {
+            assert!(Origin::parse(origin).is_none(), "{origin:?}");
+        }
+        let longest = format!("https://{}", "a".repeat(504));
+        assert_eq!(longest.len(), 512);
+        assert!(Origin::parse(&longest).is_some());
+        assert!(Origin::parse(&format!("{longest}a")).is_none());
+
+        // What a browser gives as the origin of a document has the form, and the text in the
+        // place of its host is compared as it stands.
+        for (origin, host) in [
+            ("https://shop.example", "shop.example"),
+            ("https://pay.shop.example:8443", "pay.shop.example"),
+            ("https://some_name.example.com", "some_name.example.com"),
+            ("https://Shop.example", "Shop.example"),
+            ("https://10.0.0.1", "10.0.0.1"),
+            ("https://localhost:3000", "localhost"),
+            ("https://[2001:db8::1]", ""),
+            ("https://[2001:db8::1]:8443", ""),
+            ("https://shop.example:", ""),
+            ("https://shop.example:123456", ""),
+            ("https://shop.example:80a", ""),
+        ] {
+            let read = Origin::parse(origin).unwrap_or_else(|| panic!("{origin}"));
+            assert_eq!((read.as_str(), read.host()), (origin, host));
+        }
+
+        // A list of hosts holds a host of the grammar only, and `"any"` is every origin.
+        let listed = reach(json!(["example.com", "shop.example"]), json!(["field"])).unwrap();
+        let any = reach(json!("any"), json!(["field"])).unwrap();
+        for origin in [
+            "https://some_name.example.com",
+            "https://Example.com",
+            "https://Shop.example",
+            "https://[2001:db8::1]:8443",
+            "https://example.com:80a",
+            "https://example.com.",
+        ] {
+            let origin = Origin::parse(origin).unwrap();
+            assert!(!listed.admits_field(origin.host()), "{}", origin.as_str());
+            assert!(any.admits_field(origin.host()), "{}", origin.as_str());
+        }
+        for origin in ["https://example.com", "https://pay.shop.example:8443"] {
+            let origin = Origin::parse(origin).unwrap();
+            assert!(listed.admits_field(origin.host()), "{}", origin.as_str());
+        }
+    }
+
+    #[test]
     fn a_released_value_opens_for_the_call_it_answers_only() {
         let receiver = Receiver::from_random(&[0x21; 32]);
         let to = SealTo::parse(&receiver.seal_to()).unwrap();
@@ -2252,17 +2341,6 @@ mod tests {
         }
         assert!(SealTo::parse(&b64u(&[0u8; 32])).is_none());
         assert!(SealTo::parse("AQ").is_none());
-        for origin in [
-            "http://shop.example",
-            "https://Shop.example",
-            "https://shop.example/",
-            "https://shop.example:",
-            "https://shop.example:123456",
-            "https://",
-            "shop.example",
-        ] {
-            assert!(Origin::parse(origin).is_none(), "{origin}");
-        }
         assert_eq!(
             released_member(Kind::VaultPassword, "password"),
             Some("value")

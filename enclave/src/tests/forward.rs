@@ -594,3 +594,67 @@ async fn a_batch_sends_six_requests_at_a_time() {
     assert!(results.iter().all(|result| result["status"] == 200));
     assert_eq!(harness.stand_in.most_in_flight(), 6);
 }
+
+#[tokio::test]
+async fn a_provider_whose_connections_are_not_established_keeps_no_call_from_the_others() {
+    let setup = Setup {
+        hosts: vec!["gmail.googleapis.com", "www.googleapis.com"],
+        ..Setup::default()
+    };
+    let harness =
+        Arc::new(Harness::start_with(setup, |_| Reply::json(200, &json!({"ok": true}))).await);
+    let device = Device::new("user-1", 1);
+    device.delegate(&harness).await;
+    let definitions = harness.define().await;
+    let record = device.record(
+        1,
+        Kind::Oauth,
+        "google_workspace",
+        &json!({"token": {"access_token": TOKEN}, "obtained_ms": 1}),
+    );
+
+    // 47 calls of six requests each to a host whose connections are not established: 282
+    // connections to open, more than the node opens at the same time.
+    let stalled = "gmail.googleapis.com";
+    harness.platform.stall_host(stalled);
+    let requests: Vec<Value> = (0..6)
+        .map(|_| json!({"method": "GET", "url": PROFILE}))
+        .collect();
+    let batch = json!({
+        "user_id": device.user_id, "record": record, "definitions_sha256": definitions,
+        "timeout_ms": 60_000, "requests": requests,
+    });
+    for _ in 0..47 {
+        let (harness, batch) = (harness.clone(), batch.clone());
+        tokio::spawn(async move { harness.frame("/v4/forward/batch", batch, b"").await });
+    }
+    // That destination holds three quarters of the 256 places, and the rest of its
+    // connections wait for one of them.
+    let opening = || {
+        harness
+            .platform
+            .connections()
+            .iter()
+            .filter(|(host, _)| host == stalled)
+            .count()
+    };
+    let began = tokio::time::Instant::now();
+    while opening() < 192 {
+        assert!(began.elapsed() < Duration::from_secs(20), "{}", opening());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(opening(), 192);
+
+    // A call to another destination opens its connection, and so does a request to the log
+    // store that finds no idle connection.
+    let calendar = "https://www.googleapis.com/calendar/v3/users/me/calendarList";
+    let mut other = meta(&device, &definitions, &record, "GET", calendar);
+    other["timeout_ms"] = json!(5_000);
+    let answer = harness.frame("/v4/forward", other, b"").await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    harness.stand_in.close_idle_connections();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let renewed = device.renew(&harness).await;
+    assert!(renewed.ok, "{}", renewed.code);
+}

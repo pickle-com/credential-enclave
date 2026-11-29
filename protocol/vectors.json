@@ -5903,8 +5903,8 @@
       },
       {
         "text": "https://Shop.example",
-        "valid": false,
-        "host": null
+        "valid": true,
+        "host": "Shop.example"
       },
       {
         "text": "https://shop.example/",
@@ -5918,18 +5918,18 @@
       },
       {
         "text": "https://shop.example:",
-        "valid": false,
-        "host": null
+        "valid": true,
+        "host": ""
       },
       {
         "text": "https://shop.example:123456",
-        "valid": false,
-        "host": null
+        "valid": true,
+        "host": ""
       },
       {
         "text": "https://shop.example:80a",
-        "valid": false,
-        "host": null
+        "valid": true,
+        "host": ""
       },
       {
         "text": "https://user@shop.example",
@@ -5948,6 +5948,51 @@
       },
       {
         "text": "",
+        "valid": false,
+        "host": null
+      },
+      {
+        "text": "https://some_name.example.com",
+        "valid": true,
+        "host": "some_name.example.com"
+      },
+      {
+        "text": "https://localhost:3000",
+        "valid": true,
+        "host": "localhost"
+      },
+      {
+        "text": "https://[2001:db8::1]",
+        "valid": true,
+        "host": ""
+      },
+      {
+        "text": "https://[2001:db8::1]:8443",
+        "valid": true,
+        "host": ""
+      },
+      {
+        "text": "https://shop.example?next",
+        "valid": false,
+        "host": null
+      },
+      {
+        "text": "https://shop.example#top",
+        "valid": false,
+        "host": null
+      },
+      {
+        "text": "https://shop.example\\",
+        "valid": false,
+        "host": null
+      },
+      {
+        "text": "https://shop .example",
+        "valid": false,
+        "host": null
+      },
+      {
+        "text": "https://shop.example\n",
         "valid": false,
         "host": null
       }
@@ -6050,6 +6095,62 @@
           "field"
         ],
         "origin": "https://whatever.example",
+        "admits": true
+      },
+      {
+        "sites": [
+          "example.com"
+        ],
+        "slots": [
+          "field"
+        ],
+        "origin": "https://some_name.example.com",
+        "admits": false
+      },
+      {
+        "sites": [
+          "shop.example"
+        ],
+        "slots": [
+          "field"
+        ],
+        "origin": "https://Shop.example",
+        "admits": false
+      },
+      {
+        "sites": [
+          "shop.example"
+        ],
+        "slots": [
+          "field"
+        ],
+        "origin": "https://shop.example:80a",
+        "admits": false
+      },
+      {
+        "sites": [
+          "shop.example"
+        ],
+        "slots": [
+          "field"
+        ],
+        "origin": "https://[2001:db8::1]:8443",
+        "admits": false
+      },
+      {
+        "sites": "any",
+        "slots": [
+          "field"
+        ],
+        "origin": "https://some_name.example.com",
+        "admits": true
+      },
+      {
+        "sites": "any",
+        "slots": [
+          "field"
+        ],
+        "origin": "https://[2001:db8::1]:8443",
         "admits": true
       }
     ],
