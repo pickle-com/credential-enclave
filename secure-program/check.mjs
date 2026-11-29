@@ -25,7 +25,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
-import { assemble, readScreenFiles } from "./build.mjs";
+import { assemble, readScreenFiles, startedAs } from "./build.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const COMMITTED = path.join(HERE, "secure-program.js");
@@ -765,7 +765,7 @@ async function main(argv) {
   return failed === 0 ? 0 : 1;
 }
 
-if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (startedAs(import.meta.url)) {
   main(process.argv.slice(2)).then((status) => { process.exitCode = status; }, (error) => {
     console.error(String(error && error.message ? error.message : error));
     process.exitCode = 1;

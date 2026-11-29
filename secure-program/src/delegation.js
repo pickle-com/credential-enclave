@@ -37,7 +37,11 @@ function leads(a, b) {
  *  The program does not ask whether known is later than what it kept: a record of on turns into
  *  off of the same gen when its time passes, and the setting is gone when the records are removed.
  *  A device that never kept a setting of the key does not keep "no record" here: keepNoRecord is
- *  the one place that does. */
+ *  the one place that does. A turning off that waits for its confirmation is confirmed by a
+ *  setting of off only. "No record" does not confirm it: the delegation is off then, but the off
+ *  the user pressed is not recorded, and a set command that shows "no setting" (one made before
+ *  the press and carried after it, or the move of what a user set before the rebuild on another
+ *  device) would turn the delegation on. Such a device goes on sending the off command. */
 function follow(keyId, known) {
   const kept = keptDelegation(keyId);
   if (kept === null && known === null) return;
@@ -47,9 +51,12 @@ function follow(keyId, known) {
     period_days: kept === null ? FIRST_PERIOD_DAYS : kept.period_days,
   };
   if (known !== null && known.state === "on") next.period_days = known.days;
-  if (known === null || known.state === "off") next.off_pending = false;
+  if (known !== null && known.state === "off") next.off_pending = false;
   writeStored("delegation." + keyId, next);
   publishState();
+  // The device learns that the delegation is off, and its user did not turn it off here.
+  const knewOff = kept !== null && (kept.off_pending || (kept.setting !== null && kept.setting.state === "off"));
+  if (known !== null && known.state === "off" && !knewOff) compatLearnedOff(keyId);
 }
 
 // What the runtime remembers of each key, in memory only: running (the commands in progress),
@@ -258,13 +265,20 @@ function innerTurn(limitMs, turn) {
 
 // ---- The renewal ----
 
+/** Whether one of the answers to a command says that its node holds the delegation of the key. */
+function delegationPlaced(sent) {
+  return sent.replies.some(function (reply) { return reply.ok === true && reply.deadline_ms > 0; });
+}
+
 /** The renewal of the delegation of the key the account uses, at an app that came to the screen.
  *  A device on which a turning off waits for its confirmation sends the off command once, every
  *  time. A device that does not know that the delegation is on reads the setting from the list of
  *  the setting records first, with a request that carries no user key, and ends unless that
  *  setting is on. Then the renew command goes to every verified node of the assignment. A renewal
- *  that came to a result is not repeated within RENEW_INTERVAL_MS; one that did not is tried at
- *  the next event. */
+ *  after which a node holds the delegation is not repeated within RENEW_INTERVAL_MS, and neither
+ *  is a read that found the setting not on. A renewal no node took (the backend or the nodes did
+ *  not answer, or every answer is a failure) is tried again at the next event, so a user who
+ *  opens the app once more a moment later does not wait for the interval. */
 async function renew(key) {
   if (appState().foreground !== true) return;
   const state = commandState(key.keyId);
@@ -287,7 +301,11 @@ async function renew(key) {
     }
   }
   const sent = await sendRenew(key);
-  if (sent.replies.length > 0) state.renewedAt = native.nowMs();
+  // The interval begins once a node holds the delegation, or once the answers stated a setting
+  // that is not on (the device then reads the list at the next event, with the same interval).
+  if (delegationPlaced(sent) || (sent.stated !== "unknown" && !knowsOn(keptDelegation(key.keyId)))) {
+    state.renewedAt = native.nowMs();
+  }
 }
 
 /** Sends the off command for every other master key of the device whose turning off waits for its
@@ -317,14 +335,18 @@ async function changeSetting(key, days, seen, turn) {
   const sent = await sendCommands(key, function (base) { return setCommand(key, base, seen, days, firstGen); }, own);
   const target = { gen: seen === null ? firstGen : seen.gen + 1, state: "on", days: days };
   if (sent.stated === "unknown") throw fail("change_unconfirmed", sent.failure === null ? "" : sent.failure);
-  if (!sameSetting(sent.stated, target)) throw fail("setting_changed");
-  return { setting: target, changed: true };
+  if (sameSetting(sent.stated, target)) return { setting: target, changed: true };
+  // The answers state the setting the screen showed: no one changed it, and no node recorded the
+  // change (a node that read that setting records the change unless it cannot).
+  if (sameSetting(sent.stated, seen)) throw fail("change_unconfirmed", "not recorded");
+  throw fail("setting_changed");
 }
 
 /** Turns the delegation of a key off. The device keeps that the user pressed it before a command
  *  leaves, and from then on makes no command that carries the user key of that key. Returns
- *  {confirmed}: whether an answer of a node stated that off is recorded. The delegations the
- *  nodes of the structure before the rebuild hold are revoked as well (compatRevokeEarlier). */
+ *  {confirmed}: whether the setting the answers state is a setting of off. An answer that states
+ *  "no record" does not confirm it: its node could not record the off. The delegations the nodes
+ *  of the structure before the rebuild hold are revoked as well (compatRevokeEarlier). */
 async function turnOff(key, turn) {
   const own = innerTurn(CHANGE_DEADLINE_MS, turn);
   const kept = keptDelegation(key.keyId);
@@ -335,7 +357,7 @@ async function turnOff(key, turn) {
   publishState();
   compatRevokeEarlier(key).then(noop, noop);
   const sent = await sendOff(key, own);
-  return { confirmed: sent.stated !== "unknown" && (sent.stated === null || sent.stated.state === "off") };
+  return { confirmed: sent.stated !== "unknown" && sent.stated !== null && sent.stated.state === "off" };
 }
 
 // ---- The requests that need a delegation at a node ----
@@ -374,6 +396,6 @@ async function withGrant(key, request, turn) {
   const sent = await sendRenew(key, turn);
   if (!knowsOn(keptDelegation(key.keyId))) throw fail("delegation_off");
   if (sent.failure !== null) throw fail(sent.failure);
-  if (sent.replies.length > 0) commandState(key.keyId).renewedAt = native.nowMs();
+  if (delegationPlaced(sent)) commandState(key.keyId).renewedAt = native.nowMs();
   return await request();
 }

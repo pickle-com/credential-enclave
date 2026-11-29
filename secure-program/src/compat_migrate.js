@@ -101,17 +101,32 @@ function compatOpenLedger(key, userId, shared) {
 }
 
 /** Moves what the user set before the rebuild to the key the account uses, for a device that
- *  never kept a setting of the key, after a verified node listed no setting record of it (timeMs:
- *  the time of that node). Returns what keepNoRecord keeps: {period_days} when "no record" may be
- *  kept (nothing to move, a setting of off, a time after MIGRATE_UNTIL_MS), and null when nothing
- *  may be kept: the app is not on the screen, the backend did not answer the request of the shared
- *  ledger with 200 or 404 (a move from the device alone would miss a turning off of another
- *  device), the command that sets on was not confirmed, or its answer was followed already. A
- *  setting of on goes out as a set command that shows "no setting": a node records it only while
- *  the key has no setting record, so in whatever order the devices of an account do this, the
- *  setting is recorded once. */
+ *  never kept a setting of the key, right after a verified node listed no setting record of it
+ *  (timeMs: the time of that node). Returns what keepNoRecord keeps: {period_days} when "no
+ *  record" may be kept (nothing to move, or a time after MIGRATE_UNTIL_MS), and null when
+ *  keepNoRecord keeps nothing: the app is not on the screen, the backend did not answer the
+ *  request of the shared ledger with 200 or 404 (a move from the device alone would miss a
+ *  turning off of another device), the command of the move was not confirmed, or its answer was
+ *  followed already.
+ *
+ *  A setting of on goes out as a set command that shows "no setting": a node records it only
+ *  while the key has no setting record, so in whatever order the devices of an account do this,
+ *  the setting is recorded once. A setting of off goes out as an off command, which carries no
+ *  user key: off becomes the first setting record of the key, and the move of another device
+ *  that could not read the off from the shared ledger finds a setting and is refused. A node
+ *  records off whatever it reads, so that command leaves only here, right after a node listed no
+ *  record; an off no node confirmed keeps nothing, and the next read that finds no record sends
+ *  it again.
+ *
+ *  Where no delegation is moved to the rebuilt structure, the delegations the nodes before the
+ *  rebuild may hold for the account are revoked. The backend learns from it that the delegation
+ *  of the account is off. */
 async function compatMigrate(key, timeMs) {
-  if (timeMs > MIGRATE_UNTIL_MS) return { period_days: FIRST_PERIOD_DAYS };
+  const unmoved = function (days) {
+    compatRevokeEarlier(key).then(noop, noop);
+    return { period_days: days };
+  };
+  if (timeMs > MIGRATE_UNTIL_MS) return unmoved(FIRST_PERIOD_DAYS);
   if (appState().foreground !== true) return null;
   const judged = judgedKey();
   if (judged === null) return null;
@@ -121,23 +136,30 @@ async function compatMigrate(key, timeMs) {
   else if (answered.error === null || typeof answered.error !== "object" || answered.error.status !== 404) return null;
   for (const ledger of compatLocalLedgers()) merged = merged === null ? ledger : compatMergeLedger(merged, ledger);
   if (merged === null || !(merged.granted || merged.revoked_ms > 0 || merged.resumed_ms > 0 || merged.ttl_set_ms > 0)) {
-    return { period_days: FIRST_PERIOD_DAYS };
-  }
-  if (merged.revoked_ms > merged.resumed_ms) {
-    compatRevokeEarlier(key).then(noop, noop);
-    return { period_days: merged.ttl_days };
+    return unmoved(FIRST_PERIOD_DAYS);
   }
   const firstGen = randomGen();
+  const guard = function () {
+    return keptDelegation(key.keyId) === null && appState().foreground === true ? null : "invalid_state";
+  };
+  if (merged.revoked_ms > merged.resumed_ms) {
+    compatRevokeEarlier(key).then(noop, noop);
+    await sendCommands(key, function (base) { return offCommand(key, base, firstGen); }, null, guard);
+    // An answer that stated a setting was followed: the device keeps it now, with the period the
+    // user had set before the rebuild, which the next turning on offers.
+    const kept = keptDelegation(key.keyId);
+    if (kept !== null && !knowsOn(kept) && kept.period_days !== merged.ttl_days) {
+      writeStored("delegation." + key.keyId, { setting: kept.setting, off_pending: kept.off_pending, period_days: merged.ttl_days });
+      publishState();
+    }
+    return null;
+  }
   const sent = await sendCommands(key, function (base) {
     return setCommand(key, base, null, merged.ttl_days, firstGen);
-  }, null, function () {
-    return keptDelegation(key.keyId) === null && appState().foreground === true ? null : "invalid_state";
-  });
+  }, null, guard);
   // The delegations of the nodes before the rebuild are revoked only after a node of the rebuilt
   // structure answered that it holds the delegation: until then the calls of the account go on.
-  if (sent.replies.some(function (reply) { return reply.ok === true && reply.deadline_ms > 0; })) {
-    compatRevokeEarlier(key).then(noop, noop);
-  }
+  if (delegationPlaced(sent)) compatRevokeEarlier(key).then(noop, noop);
   return null;
 }
 
@@ -161,12 +183,29 @@ function compatEarlierBinding(response) {
   return sign === null || seal === null ? null : { node: b64u(sign), seal: b64u(seal) };
 }
 
+// When this runtime last began to revoke the delegations of the nodes before the rebuild.
+let compatRevokeAt = null;
+// Within this time of such a revoking, a setting of off the device learns starts no other one.
+const COMPAT_REVOKE_AGAIN_MS = 30000;
+
+/** A device learned from a node that the delegation of a key is off, and its user did not turn
+ *  it off on this device: the delegations the nodes before the rebuild hold for the account are
+ *  revoked once. Another device that still ran a program before the rebuild may have handed
+ *  them a delegation after the turning off. */
+function compatLearnedOff(keyId) {
+  const now = native.nowMs();
+  if (compatRevokeAt !== null && now >= compatRevokeAt && now - compatRevokeAt < COMPAT_REVOKE_AGAIN_MS) return;
+  const key = deviceKey(keyId);
+  if (key !== null) compatRevokeEarlier(key).then(noop, noop);
+}
+
 /** Sends the revoke command of the structure before the rebuild to every node of its pool, for the
  *  key the account uses. The command carries no secret, so those nodes are not verified. Once
  *  that pool is gone the backend answers 404 and nothing is sent. The outcome decides nothing. */
 async function compatRevokeEarlier(key) {
   const judged = judgedKey();
   if (judged === null || judged.keyId !== key.keyId) return;
+  compatRevokeAt = native.nowMs();
   let listed = null;
   try {
     listed = await api("GET", "/api/secure/nodes", null, { nonce: native.randomBytes(32) });

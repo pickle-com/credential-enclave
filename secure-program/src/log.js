@@ -194,6 +194,12 @@ async function readSetting(key, turn) {
 // earlier: the place of the records of the nodes before the rebuild (compat_log.js).
 const logPlaces = new Map();
 
+/** Whether a page of a list {names, complete} was read: a page that holds no name and does not
+ *  say that the list ended tells nothing of the list, and counts as a page that was not read. */
+function pageRead(page) {
+  return page.complete === true || page.names.length > 0;
+}
+
 /** Takes up to PAGE_ITEMS records from the names kept in memory. With more true, one more page of
  *  the list is read when the names run out before that; when that page is not read, the names
  *  taken go back to where they were and the failure is thrown. */
@@ -214,12 +220,13 @@ async function takeRecords(key, place, more, turn) {
     let page = null;
     try {
       page = await listPage(key, "e", place.after, 0, 1000, turn);
+      if (!pageRead(page)) throw fail("unavailable", "list");
     } catch (error) {
       place.rest = before;
       throw error;
     }
     place.rest = page.names;
-    place.complete = page.complete || page.names.length === 0;
+    place.complete = page.complete;
     if (page.names.length > 0) place.after = page.names[page.names.length - 1];
     pull();
   }
@@ -288,14 +295,15 @@ async function pageRows(key, place, records, turn) {
 async function readFirst(key, onListed) {
   const turn = newTurn(FIRST_CONTENT_DEADLINE_MS);
   const settingWork = settled(within(FIRST_CONTENT_DEADLINE_MS, readSetting(key, turn)));
-  const listed = await settled(listPage(key, "e", "", 0, 1000, turn));
+  let listed = await settled(listPage(key, "e", "", 0, 1000, turn));
+  if (listed.ok && !pageRead(listed.value)) listed = { ok: false, error: fail("unavailable", "list") };
   const place = { rest: [], after: "", complete: true, nowMs: 0, settings: [], earlier: null };
   let first = null;
   let records = [];
   if (listed.ok) {
     first = listed.value;
     place.rest = first.names;
-    place.complete = first.complete || first.names.length === 0;
+    place.complete = first.complete;
     place.after = first.names.length > 0 ? first.names[first.names.length - 1] : "";
     place.nowMs = first.time_ms;
     writeStored("log." + key.keyId, { read_ms: first.time_ms });

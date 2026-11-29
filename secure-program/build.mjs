@@ -221,6 +221,17 @@ function main(argv) {
   else fs.writeFileSync(out, source);
 }
 
-if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main(process.argv.slice(2));
+/** Whether node was started with the file of this URL as its script. The two paths are compared
+ *  without their symbolic links: node names its script by the path it was given and a module by
+ *  the path the links lead to, so a comparison of the two as they stand would take a script
+ *  started through a link for an imported module, and the script would do nothing. */
+export function startedAs(url) {
+  if (process.argv[1] === undefined) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(url));
+  } catch (error) {
+    return false;
+  }
 }
+
+if (startedAs(import.meta.url)) main(process.argv.slice(2));

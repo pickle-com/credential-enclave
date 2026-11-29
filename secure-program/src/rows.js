@@ -135,13 +135,20 @@ function formatTime(ms, style) {
   return timeFormats[style].format(new Date(ms));
 }
 
-/** The host of an origin (https://host). */
+/** The host of an origin (https://host or https://host:port) as its event wrote it: what stands
+ *  between the scheme and the port. A port is a colon with 1 to 5 digits at the end, behind a
+ *  text without a colon or behind an address in brackets, which keeps its brackets. Where no such
+ *  port ends the text, all of it is shown. The origin is a text the caller of the node stated, so
+ *  the host is shown as it is, whatever characters it holds (a host is not asked for the grammar
+ *  of a host name), without line breaks and control characters and within DECLARED_CONTEXT_CHARS. */
 function originHost(origin) {
   const value = typeof origin === "string" ? origin : "";
   const start = value.indexOf("://");
-  const rest = start < 0 ? value : value.slice(start + 3);
-  const end = rest.indexOf("/");
-  return declaredText(end < 0 ? rest : rest.slice(0, end), DECLARED_CONTEXT_CHARS);
+  let rest = start < 0 ? value : value.slice(start + 3);
+  const end = rest.search(/[\/?#]/);
+  if (end >= 0) rest = rest.slice(0, end);
+  const ported = /^(\[[^\]]*\]|[^:]+):[0-9]{1,5}$/.exec(rest);
+  return declaredText(ported === null ? rest : ported[1], DECLARED_CONTEXT_CHARS);
 }
 
 function textOf(value) {

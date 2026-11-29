@@ -309,6 +309,38 @@ test("a deposit to nodes without a delegation sends the renew command once and d
   assert.equal(world.received("deposit").length, 6);
 });
 
+test("the registration of a deposited value that the backend did not take is sent again with the same id", async () => {
+  const world = new World();
+  const { device } = await withKey(world);
+  const account = world.account("user-1");
+  account.secrets.set("ONE_TIME", { name: "ONE_TIME", label: "", sites: ["a.example.com"], slots: ["field"], record: null, one_time: true, source: "" });
+  const path = "/api/secure/v4/vault/secret/ONE_TIME";
+  const entered = { name: "ONE_TIME", value: "123456", sites: "a.example.com", slots: "field" };
+  // The backend answers 503 once and is not reached once: the third registration is taken.
+  world.fault({ method: "PUT", path: path }, { status: 503, detail: "unavailable" }, 1);
+  world.fault({ method: "PUT", path: path }, { transport: true }, 1);
+  const started = world.clock.now;
+  assert.deepEqual(await device.run("store_secret", entered), { name: "ONE_TIME", state: "ready" });
+  const puts = world.sent(path, "PUT");
+  assert.equal(puts.length, 3);
+  assert.equal(new Set(puts.map((put) => put.body.one_time_id)).size, 1);
+  assert.deepEqual(puts[2].body, puts[0].body);
+  assert.equal(world.clock.now - started >= 3000, true);
+  // The value went to the nodes once.
+  assert.equal(world.received("deposit").length, 3);
+  assert.equal(account.oneTimes.get("ONE_TIME").id, world.received("deposit")[0].command.one_time.id);
+  // A backend that takes none of three registrations ends the procedure with its failure.
+  world.fault({ method: "PUT", path: path }, { status: 503, detail: "unavailable" });
+  assert.equal(await failureOf(device.run("store_secret", entered)), "unavailable");
+  assert.equal(world.sent(path, "PUT").length, 6);
+  assert.equal(new Set(world.sent(path, "PUT").slice(3).map((put) => put.body.one_time_id)).size, 1);
+  world.clearFaults();
+  // A registration the backend refuses is not sent again.
+  world.fault({ method: "PUT", path: path }, { status: 409, detail: "binding_changed" }, 1);
+  assert.equal(await failureOf(device.run("store_secret", entered)), "binding_changed");
+  assert.equal(world.sent(path, "PUT").length, 7);
+});
+
 test("reveal_secret and update_secret leave a value of a protected screen alone", async () => {
   const world = new World();
   const { device, keys } = await withKey(world);
