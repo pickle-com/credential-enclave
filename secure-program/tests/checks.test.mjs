@@ -2,6 +2,7 @@
 // run on a small definition written here: what a definition that holds is, and what each check
 // finds in one that does not.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -205,4 +206,20 @@ test("strings finds a text that is not written in every language, a text no one 
   assert.match(after("strings", () => {}, { serviceImages: ["product-gmail"] }), /no image product-gmail/);
   // A language one text is written in is a language of every text.
   assert.match(after("strings", (written) => { written.strings["sample.title"].ja = "こんにちは"; }), /sample\.confirm is not written in ja/);
+});
+
+test("the script of the checks runs when it is started through a symbolic link", () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "secure-program-link-"));
+  try {
+    const linked = path.join(folder, "linked");
+    fs.symlinkSync(path.join(FIXTURES, "..", ".."), linked, "dir");
+    // An argument the script does not know ends it at once with a status that is not 0. A script
+    // that took itself for an imported module would say nothing and end with the status 0, and a
+    // release would pass its checks without one of them having run.
+    const run = spawnSync(process.execPath, [path.join(linked, "check.mjs"), "no-such-check"], { encoding: "utf8" });
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /unknown argument no-such-check/);
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
 });
