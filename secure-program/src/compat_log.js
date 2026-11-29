@@ -82,9 +82,31 @@ function compatEarlierItem(id, timeMs, event) {
   return item;
 }
 
+/** From what time on the grant events of the nodes before the rebuild are no rows of the access
+ *  log of a key. settings is the setting records of the key a verified node listed to their end,
+ *  or null when that list was not read.
+ *
+ *  Once a key has a setting record, the setting of its delegation is what those records state,
+ *  and the rows of the delegation are made from them. What the nodes before the rebuild recorded
+ *  about the delegation from then on states no setting of the user: the move of the setting
+ *  revokes the delegations those nodes held (compatMigrate), and every such node records that as
+ *  a grant it revoked, right after the setting record that says the delegation is on. Shown as
+ *  rows, those records would tell the user that the access was turned off when it was not. So
+ *  the grant events of those nodes are rows only up to EARLIER_GRANT_SLACK_MS before the first
+ *  setting record of the key. A key with no setting record shows all of them (0), and a reading
+ *  that did not learn the setting records shows none (1): it cannot tell the two apart. */
+function compatGrantCut(settings) {
+  if (settings === null) return 1;
+  let first = 0;
+  for (const record of settings) {
+    if (record.time_ms > 0 && (first === 0 || record.time_ms < first)) first = record.time_ms;
+  }
+  return first === 0 ? 0 : Math.max(1, first - EARLIER_GRANT_SLACK_MS);
+}
+
 /** The items of one record of the structure before the rebuild, or none when it is of another key
- *  or does not open. */
-function compatEarlierItems(key, entry) {
+ *  or does not open. cutMs: the grant events at or after this time are left out (0: none is). */
+function compatEarlierItems(key, entry, cutMs) {
   try {
     const body = compatEntryBody(member(entry, "body"), 0);
     if (body === null || body.key_id !== key.keyId || [1, 2, 3].indexOf(body.v) < 0) return [];
@@ -105,7 +127,9 @@ function compatEarlierItems(key, entry) {
     events.forEach(function (event, index) {
       if (!isObject(event) || typeof event.t !== "string") return;
       const time = Number.isSafeInteger(event.time_ms) && event.time_ms > 0 ? event.time_ms : recorded;
-      if (time > 0) items.push(compatEarlierItem(base + String(index), time, event));
+      if (time <= 0) return;
+      if (cutMs > 0 && time >= cutMs && (event.t === "grant_accepted" || event.t === "grant_revoked")) return;
+      items.push(compatEarlierItem(base + String(index), time, event));
     });
     return items;
   } catch (error) {
@@ -130,7 +154,7 @@ async function compatEarlierFetch(key, state, turn) {
   for (const entry of entries) {
     const time = isObject(entry) && Number.isSafeInteger(entry.time_ms) ? entry.time_ms : 0;
     if (time > 0 && (oldest === 0 || time < oldest)) oldest = time;
-    const items = compatEarlierItems(key, entry);
+    const items = compatEarlierItems(key, entry, state.cutMs);
     if (items.length > 0) state.buffer.push({ time_ms: time > 0 ? time : items[0].time_ms, items: items });
   }
   state.more = answered.has_more === true && entries.length > 0 && oldest !== state.beforeMs;
@@ -143,7 +167,7 @@ async function compatEarlierFetch(key, state, turn) {
  *  structure are all read (then the page is filled up to PAGE_ITEMS records). Returns
  *  {items, more}. */
 async function compatEarlierRows(key, place, floor, taken, turn) {
-  if (place.earlier === null) place.earlier = { buffer: [], beforeMs: 0, more: true };
+  if (place.earlier === null) place.earlier = { buffer: [], beforeMs: 0, more: true, cutMs: place.grantCutMs };
   const state = place.earlier;
   if (state.buffer.length === 0 && state.more) await compatEarlierFetch(key, state, turn);
   let items = [];

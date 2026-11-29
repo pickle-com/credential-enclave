@@ -339,6 +339,52 @@ test("the records the nodes before the rebuild wrote are rows among the others, 
   assert.equal(without.status, "verified");
 });
 
+test("what the nodes before the rebuild recorded about the delegation from the first setting record of the key on is no row", async () => {
+  const world = new World();
+  const { device, node, keys } = reader(world);
+  const now = world.clock.now;
+  const moved = now - 10 * 60000;
+  // The setting record of the move, and the grants the nodes before the rebuild revoked right
+  // after it: two nodes, one record each.
+  world.putSetting(node, { gen: 5, state: "on", days: 14 }, moved);
+  world.earlier.entries.set("user-1", [
+    earlierEntry(keys, "user-1", [{ t: "grant_revoked" }], moved + 900, 2, 7),
+    earlierEntry(keys, "user-1", [{ t: "grant_revoked" }], moved + 400, 2, 6),
+    // A use one of those nodes recorded after the move stays a row.
+    earlierEntry(keys, "user-1", [{ t: "provider_request", time_ms: moved + 200, provider: "slack", method: "POST", host: "slack.com", path: "/api/chat.postMessage", context: "cli:x" }], moved + 200, 2, 5),
+    // A grant within the slack before the setting record: the program before the rebuild renewed
+    // it when the app opened, right before this program moved the setting.
+    earlierEntry(keys, "user-1", [{ t: "grant_accepted", not_after_ms: moved - 5000 + 14 * DAY_MS }], moved - 5000, 2, 4),
+    // What the user did before the move stays: turned the access off, and on before that.
+    earlierEntry(keys, "user-1", [{ t: "grant_revoked" }], moved - 3600000, 2, 3),
+    earlierEntry(keys, "user-1", [{ t: "grant_accepted", not_after_ms: moved - 7200000 + 30 * DAY_MS }], moved - 7200000, 2, 2),
+  ]);
+  const log = await device.run("read_log", { limit: 50 });
+  const groups = groupsOf(log);
+  assert.deepEqual(groups.map((group) => [group.kind, group.time_ms]), [
+    ["request", moved + 200],
+    ["grant_renewed", moved],
+    ["grant_revoked", moved - 3600000],
+    ["grant_renewed", moved - 7200000],
+  ]);
+
+  // A reading that did not learn the setting records cannot tell which grant events came after
+  // the move: it shows none of them, and the uses stay.
+  const unread = new World();
+  const other = reader(unread);
+  const then = unread.clock.now;
+  unread.putEvents(other.node, [request(then - 1000)], then - 1000);
+  unread.earlier.entries.set("user-1", [
+    earlierEntry(other.keys, "user-1", [{ t: "grant_revoked" }], then - 2000, 2, 2),
+    earlierEntry(other.keys, "user-1", [{ t: "provider_request", time_ms: then - 3000, provider: "slack", method: "POST", host: "slack.com", path: "/api/chat.postMessage", context: "cli:x" }], then - 3000, 2, 1),
+  ]);
+  // The list of the setting records is the first request of the read; the list of the event
+  // records follows it and is answered.
+  unread.fault({ path: "/api/secure/v4/log/list" }, { status: 503, detail: "unavailable" }, 1);
+  const partial = await other.device.run("read_log", { limit: 50 });
+  assert.deepEqual(groupsOf(partial).map((group) => group.kind), ["request", "request"]);
+});
+
 test("a list that cannot be read is a failure of the read and no state of a problem", async () => {
   const world = new World();
   const { device } = reader(world);

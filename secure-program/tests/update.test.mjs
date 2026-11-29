@@ -9,6 +9,8 @@ import { EarlierDevice } from "./earlier.mjs";
 import * as party from "./parties.mjs";
 
 const SOURCE = buildSource();
+// The version of the assembly of this work tree: the program the devices of these tests run.
+const RUNNING = Number(/\n {2}const VERSION = ([0-9]+);\n/.exec(SOURCE)[1]);
 
 /** A release the backend serves: the source of a version with its proof and the operator signature
  *  for an env. edit changes the served values. */
@@ -37,7 +39,7 @@ test("a served program of a higher version that verifies is handed over", async 
   assert.equal(device.accepted.length, 1);
   assert.equal(device.accepted[0].version, 104);
   assert.equal(device.accepted[0].source, world.programs[1].source);
-  assert.deepEqual(world.sent("/api/secure/v4/program")[0].query, { running: "100" });
+  assert.deepEqual(world.sent("/api/secure/v4/program")[0].query, { running: String(RUNNING) });
   assert.deepEqual(world.sent("/api/secure/v4/program/").map((request) => request.path), ["/api/secure/v4/program/104"]);
 });
 
@@ -115,8 +117,8 @@ test("a list, a source or a request that fails ends the check and the program ru
 
 test("a device whose env is local hands over a source with another SHA-256 without verification, at every check", async () => {
   const world = new World({ env: "local" });
-  const other = withVersion(SOURCE, 100) + "// edited\n";
-  world.programs = [{ version: 100, sha256: c.sha256(c.utf8(other)).toString("hex"), source: other, proof: null, operator_signature: null }];
+  const other = withVersion(SOURCE, RUNNING) + "// edited\n";
+  world.programs = [{ version: RUNNING, sha256: c.sha256(c.utf8(other)).toString("hex"), source: other, proof: null, operator_signature: null }];
   const device = await started(world, "local");
   assert.equal(device.accepted.length, 1);
   assert.equal(device.accepted[0].source, other);
@@ -125,7 +127,7 @@ test("a device whose env is local hands over a source with another SHA-256 witho
   assert.equal(device.accepted.length, 2);
   // The same source as the running one is not handed over.
   const same = new World({ env: "local" });
-  same.programs = [{ version: 100, sha256: c.sha256(c.utf8(SOURCE)).toString("hex"), source: SOURCE, proof: null, operator_signature: null }];
+  same.programs = [{ version: RUNNING, sha256: c.sha256(c.utf8(SOURCE)).toString("hex"), source: SOURCE, proof: null, operator_signature: null }];
   const unchanged = await started(same, "local");
   assert.equal(unchanged.accepted.length, 0);
 });

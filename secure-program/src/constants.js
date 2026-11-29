@@ -20,6 +20,10 @@ const SETTING_READ_PAGES = 2;
 // The records of one page of the access log, and the names one request for record contents
 // carries.
 const PAGE_ITEMS = 100;
+// How long before the first setting record of a key the grant events of the nodes before the
+// rebuild stop being rows of the access log (compatGrantCut). The clocks of two nodes may differ
+// by less than this.
+const EARLIER_GRANT_SLACK_MS = 60000;
 // The length of the use summary of the access log, in days.
 const SUMMARY_DAYS = 7;
 // The most further requests the read that fills the use summary sends.

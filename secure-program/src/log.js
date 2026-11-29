@@ -297,7 +297,7 @@ async function readFirst(key, onListed) {
   const settingWork = settled(within(FIRST_CONTENT_DEADLINE_MS, readSetting(key, turn)));
   let listed = await settled(listPage(key, "e", "", 0, 1000, turn));
   if (listed.ok && !pageRead(listed.value)) listed = { ok: false, error: fail("unavailable", "list") };
-  const place = { rest: [], after: "", complete: true, nowMs: 0, settings: [], earlier: null };
+  const place = { rest: [], after: "", complete: true, nowMs: 0, settings: [], earlier: null, grantCutMs: 1 };
   let first = null;
   let records = [];
   if (listed.ok) {
@@ -316,6 +316,7 @@ async function readFirst(key, onListed) {
     if (place.nowMs === 0) place.nowMs = setting.time_ms;
     place.settings = settingRows(setting.names);
   }
+  place.grantCutMs = compatGrantCut(setting === null ? null : setting.names);
   let page = { rows: [], has_more: false };
   if (listed.ok) {
     page = await pageRows(key, place, records, turn);
