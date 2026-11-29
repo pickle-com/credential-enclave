@@ -633,3 +633,670 @@ pub fn program_statement(version: u64, source: &[u8]) -> Value {
         "sha256": hex(&Sha256::digest(source)),
     })
 }
+
+// The cases of the test vectors that hold a signature this crate does not make the same way
+// twice.
+
+/// The order of the group of P-256, big-endian.
+const P256_ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
+
+/// The two integers of an ECDSA signature in ASN.1 DER, each as 32 big-endian bytes.
+fn der_integers(signature: &[u8]) -> ([u8; 32], [u8; 32]) {
+    assert_eq!(signature[0], 0x30);
+    let mut at = 2;
+    let mut integers = [[0u8; 32]; 2];
+    for integer in &mut integers {
+        assert_eq!(signature[at], 0x02);
+        let length = usize::from(signature[at + 1]);
+        let bytes = &signature[at + 2..at + 2 + length];
+        let bytes = bytes.strip_prefix(&[0u8]).unwrap_or(bytes);
+        integer[32 - bytes.len()..].copy_from_slice(bytes);
+        at += 2 + length;
+    }
+    (integers[0], integers[1])
+}
+
+/// The ASN.1 DER of an ECDSA signature with the integers `r` and `s`.
+fn der_signature(r: &[u8; 32], s: &[u8; 32]) -> Vec<u8> {
+    let integer = |value: &[u8; 32]| {
+        let first = value.iter().position(|byte| *byte != 0).unwrap_or(31);
+        let mut bytes = value[first..].to_vec();
+        if bytes[0] & 0x80 != 0 {
+            bytes.insert(0, 0);
+        }
+        let mut out = vec![0x02, bytes.len() as u8];
+        out.extend(bytes);
+        out
+    };
+    let body = [integer(r), integer(s)].concat();
+    let mut out = vec![0x30, body.len() as u8];
+    out.extend(body);
+    out
+}
+
+/// The signature that states the same as `signature` with the other of the two values of `s`:
+/// `s` and the order of the group minus `s` verify alike, and a signer may write either.
+fn with_the_other_s(signature: &[u8]) -> Vec<u8> {
+    let (r, s) = der_integers(signature);
+    let mut other = [0u8; 32];
+    let mut borrow = 0i16;
+    for index in (0..32).rev() {
+        let difference = i16::from(P256_ORDER[index]) - i16::from(s[index]) - borrow;
+        borrow = i16::from(difference < 0);
+        other[index] = (difference + 256 * borrow) as u8;
+    }
+    der_signature(&r, &other)
+}
+
+/// True when the `s` of `signature` is above half the order of the group.
+fn has_high_s(signature: &[u8]) -> bool {
+    const HALF_ORDER: [u8; 32] = [
+        0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31,
+        0x92, 0xa8,
+    ];
+    der_integers(signature).1 > HALF_ORDER
+}
+
+/// The file the cases are kept in: the generator of the test vectors reads it.
+const CASES_FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/verification-cases.json"
+);
+
+/// The cases of the verification of a proof, of an operator signature and of a node, as the
+/// file of the cases holds them: the trust they are verified with, and for each case its
+/// input and the verdict it is made for.
+///
+/// - `proofs`: `check` is 0 for a proof that verifies, and the number of the check that fails
+///   otherwise.
+/// - `operator_signatures`: `error` is the empty string for a signature that verifies, and
+///   `form`, `env`, `key` or `signature` otherwise.
+/// - `nodes`: `condition` is the empty string for a node that passes, and the name of the
+///   condition that fails otherwise.
+pub fn verification_cases() -> Value {
+    use crate::binding::{Binding, LogStore, Role};
+    use crate::release::{read_statement, ReleaseKind};
+
+    let releases = Releases::new();
+    let other = Releases::new();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let node = node_statement("v3.0.0", &PCRS);
+    let identity = RunIdentity::of("v3.0.0", commit);
+
+    let mut proofs: Vec<Value> = Vec::new();
+    let mut proof = |name: &str, kind: &str, proof: Value, check: u8| {
+        proofs.push(json!({"name": name, "kind": kind, "proof": proof, "check": check}));
+    };
+    let changed = |change: &dyn Fn(&mut Value)| {
+        let mut proof = releases.proof(&node);
+        change(&mut proof);
+        proof
+    };
+    let changed_entry = |change: &dyn Fn(&mut Value)| {
+        changed(&|proof: &mut Value| change(&mut proof["verificationMaterial"]["tlogEntries"][0]))
+    };
+    let with_payload = |change: &dyn Fn(String) -> String| {
+        let mut parts = ProofParts::new(&releases, &node, &identity);
+        parts.payload = change(String::from_utf8(parts.payload.clone()).unwrap()).into_bytes();
+        parts.sign();
+        parts.bundle(&releases)
+    };
+
+    proof("a node release", "node", releases.proof(&node), 0);
+    proof(
+        "a node release whose tag is a release candidate",
+        "node",
+        releases.proof(&node_statement("v3.0.0-rc.1", &PCRS)),
+        0,
+    );
+    proof(
+        "a program release",
+        "program",
+        releases.proof(&program_statement(44, b"the source of a secure program")),
+        0,
+    );
+    let definitions = definitions_statement("definitions-v1", b"{}");
+    proof(
+        "a definition release",
+        "definitions",
+        releases.proof(&definitions),
+        0,
+    );
+
+    // 1
+    proof(
+        "check 1: no entry of the log",
+        "node",
+        changed(&|proof| proof["verificationMaterial"]["tlogEntries"] = json!([])),
+        1,
+    );
+    proof(
+        "check 1: two signatures of the envelope",
+        "node",
+        changed(&|proof| {
+            let signature = proof["dsseEnvelope"]["signatures"][0].clone();
+            proof["dsseEnvelope"]["signatures"] = json!([signature.clone(), signature]);
+        }),
+        1,
+    );
+    proof(
+        "check 1: a chain of certificates in the place of the certificate",
+        "node",
+        changed(&|proof| {
+            let certificate = proof["verificationMaterial"]["certificate"].clone();
+            let material = proof["verificationMaterial"].as_object_mut().unwrap();
+            material.remove("certificate");
+            material.insert(
+                "x509CertificateChain".to_string(),
+                json!({"certificates": [certificate]}),
+            );
+        }),
+        1,
+    );
+
+    // 2
+    proof(
+        "check 2: another payload type",
+        "node",
+        changed(&|proof| proof["dsseEnvelope"]["payloadType"] = json!("application/json")),
+        2,
+    );
+    proof(
+        "check 2: another predicate type",
+        "node",
+        with_payload(&|payload| payload.replace("statement/v4", "statement/v3")),
+        2,
+    );
+    proof(
+        "check 2: a payload that names a key twice",
+        "node",
+        with_payload(&|payload| {
+            payload.replacen(
+                "\"kind\":\"node\"",
+                "\"kind\":\"program\",\"kind\":\"node\"",
+                1,
+            )
+        }),
+        2,
+    );
+    proof(
+        "check 2: the statement of a definition release asked for as a node release",
+        "node",
+        releases.proof(&definitions),
+        2,
+    );
+    proof(
+        "check 2: a tag of another form",
+        "node",
+        releases.proof(&node_statement("v3.0.0-alpha-check", &PCRS)),
+        2,
+    );
+    proof(
+        "check 2: the measurement of an enclave in debug mode",
+        "node",
+        releases.proof(&node_statement(
+            "v3.0.0",
+            &[[0xa0; 48], [0x00; 48], [0xa2; 48]],
+        )),
+        2,
+    );
+
+    // 3
+    proof(
+        "check 3: the time of the entry as a JSON number",
+        "node",
+        changed_entry(&|entry| entry["integratedTime"] = json!(INTEGRATED_TIME)),
+        3,
+    );
+
+    // 4
+    proof(
+        "check 4: a certificate of a certificate authority that is not of the trust",
+        "node",
+        other.proof(&node),
+        4,
+    );
+    let mut late = ProofParts::new(&releases, &node, &identity);
+    late.integrated_time = INTEGRATED_TIME + 40 * 86_400;
+    proof(
+        "check 4: an entry the log took after the certificate ended",
+        "node",
+        late.bundle(&releases),
+        4,
+    );
+    proof(
+        "check 4: the intermediate certificate in the place of the certificate",
+        "node",
+        changed(&|proof| {
+            proof["verificationMaterial"]["certificate"]["rawBytes"] =
+                json!(base64(&releases.intermediate_der))
+        }),
+        4,
+    );
+
+    // 5
+    for (number, value, what) in [
+        (8u8, "https://accounts.google.com", "another token issuer"),
+        (
+            12,
+            "https://github.com/pickle-com/other",
+            "another repository",
+        ),
+        (
+            13,
+            "ffffffffffffffffffffffffffffffffffffffff",
+            "another commit",
+        ),
+        (14, "refs/heads/main", "a branch in the place of the tag"),
+        (15, "1", "another repository identifier"),
+        (17, "2", "another owner identifier"),
+        (20, "workflow_dispatch", "a run that no push started"),
+    ] {
+        proof(
+            &format!("check 5: {what}"),
+            "node",
+            releases.proof_with(&node, &identity.clone().with(number, value)),
+            5,
+        );
+    }
+    proof(
+        "check 5: a certificate that does not state the commit",
+        "node",
+        releases.proof_with(&node, &identity.clone().without(13)),
+        5,
+    );
+
+    // 6
+    let mut forged = ProofParts::new(&releases, &node, &identity);
+    forged.signature = ProofParts::new(&releases, &node, &identity).signature;
+    proof(
+        "check 6: the signature of another key",
+        "node",
+        forged.bundle(&releases),
+        6,
+    );
+
+    // 7
+    let parts = ProofParts::new(&releases, &node, &identity);
+    proof(
+        "check 7: the entry of a log that is not of the trust",
+        "node",
+        parts.bundle(&other),
+        7,
+    );
+    let mut body: Value = serde_json::from_slice(&parts.entry_body()).unwrap();
+    body["spec"]["payloadHash"]["value"] = json!(hex(&[0u8; 32]));
+    proof(
+        "check 7: an entry that records another payload",
+        "node",
+        parts.bundle_of(&releases, &to_json(&body)),
+        7,
+    );
+    proof(
+        "check 7: another index than the one the log signed for",
+        "node",
+        changed_entry(&|entry| entry["logIndex"] = json!("150000005")),
+        7,
+    );
+    proof(
+        "check 7: an audit path that does not lead to the root hash",
+        "node",
+        changed_entry(&|entry| entry["inclusionProof"]["hashes"][0] = json!(base64(&[9u8; 32]))),
+        7,
+    );
+    proof(
+        "check 7: a checkpoint of another tree size",
+        "node",
+        changed_entry(&|entry| {
+            let note = entry["inclusionProof"]["checkpoint"]["envelope"]
+                .as_str()
+                .unwrap()
+                .replacen("\n5\n", "\n6\n", 1);
+            entry["inclusionProof"]["checkpoint"]["envelope"] = json!(note);
+        }),
+        7,
+    );
+
+    // The operator signature.
+    let stated = read_statement(&node, ReleaseKind::Node).unwrap();
+    let mut signatures: Vec<Value> = Vec::new();
+    let mut signature = |name: &str, env: Env, statement: &Value, signature: Value, error: &str| {
+        signatures.push(json!({
+            "name": name,
+            "env": env.as_str(),
+            "statement": statement,
+            "operator_signature": signature,
+            "error": error,
+        }));
+    };
+    let for_prod = releases.operator_signature(&stated, Env::Prod);
+    let raw = crate::encoding::b64u_decode(for_prod["sig"].as_str().unwrap()).unwrap();
+    let (low, high) = match has_high_s(&raw) {
+        true => (with_the_other_s(&raw), raw),
+        false => (raw.clone(), with_the_other_s(&raw)),
+    };
+    let with_sig = |sig: &[u8]| {
+        let mut signature = for_prod.clone();
+        signature["sig"] = json!(b64u(sig));
+        signature
+    };
+    signature("a signature for prod", Env::Prod, &node, with_sig(&low), "");
+    signature(
+        "the same signature with the other value of s",
+        Env::Prod,
+        &node,
+        with_sig(&high),
+        "",
+    );
+    signature(
+        "a signature of a definition release for dev",
+        Env::Dev,
+        &definitions,
+        releases.operator_signature(
+            &read_statement(&definitions, ReleaseKind::Definitions).unwrap(),
+            Env::Dev,
+        ),
+        "",
+    );
+    signature(
+        "a signature for prod at a verifier of dev",
+        Env::Dev,
+        &node,
+        for_prod.clone(),
+        "env",
+    );
+    let mut renamed = releases.operator_signature(&stated, Env::Dev);
+    renamed["env"] = json!("prod");
+    signature(
+        "a signature for dev that names prod",
+        Env::Prod,
+        &node,
+        renamed,
+        "signature",
+    );
+    signature(
+        "a signature for another release",
+        Env::Prod,
+        &node_statement("v3.0.1", &PCRS),
+        for_prod.clone(),
+        "signature",
+    );
+    signature(
+        "a signature of a key that is not of the trust",
+        Env::Prod,
+        &node,
+        other.operator_signature(&stated, Env::Prod),
+        "key",
+    );
+    let mut earlier = for_prod.clone();
+    earlier["v"] = json!(3);
+    signature(
+        "a signature of another version",
+        Env::Prod,
+        &node,
+        earlier,
+        "form",
+    );
+
+    // The node.
+    let log = LogStore::new("pickle-credential-log", "us-west-2", "000000000000", 32).unwrap();
+    let keys = crate::keys::NodeKeys::from_random(&[0x11; 32], &[0x22; 32]);
+    let bound =
+        |env: Env, role: Role, log: &LogStore| Binding::of(&keys, env, role, log).to_bytes();
+    let material = |binding: &[u8], pcrs: &[[u8; 48]; 3]| {
+        json!({
+            "document": b64u(&nitro_document(&releases.nitro, binding, pcrs)),
+            "proof": releases.proof(&node),
+            "operator_signature": releases.operator_signature(&stated, Env::Prod),
+        })
+    };
+    let call = bound(Env::Prod, Role::Call, &log);
+    let mut nodes: Vec<Value> = Vec::new();
+    let mut verified = |name: &str, roles: &[&str], material: Value, condition: &str| {
+        nodes.push(json!({
+            "name": name,
+            "verifier": {"env": "prod", "log": log.to_value(), "format": 4, "local": false},
+            "roles": roles,
+            "material": material,
+            "condition": condition,
+        }));
+    };
+    let holders = ["call", "reserve"];
+    verified(
+        "a node of the call role",
+        &holders,
+        material(&call, &PCRS),
+        "",
+    );
+    verified(
+        "a node of the send role",
+        &["send"],
+        material(&bound(Env::Prod, Role::Send, &log), &PCRS),
+        "",
+    );
+    let mut under_another_root = material(&call, &PCRS);
+    under_another_root["document"] = json!(b64u(&nitro_document(&other.nitro, &call, &PCRS)));
+    verified(
+        "attestation: a document under a root that is not of the trust",
+        &holders,
+        under_another_root,
+        "attestation",
+    );
+    verified(
+        "attestation: the document of an enclave in debug mode",
+        &holders,
+        material(&call, &[[0u8; 48], [0u8; 48], [0u8; 48]]),
+        "attestation",
+    );
+    let mut unbound = material(&call, &PCRS);
+    unbound["document"] = json!(b64u(
+        &NitroParts::new(&releases.nitro, &call, &PCRS)
+            .with_null_user_data()
+            .signed_by(&releases.nitro.leaf_key)
+    ));
+    verified(
+        "attestation: a document without a binding",
+        &holders,
+        unbound,
+        "attestation",
+    );
+    let mut local = material(&call, &PCRS);
+    local["document"] = json!(b64u(&crate::attestation::local_document(&call)));
+    verified(
+        "attestation: the document of a development node",
+        &holders,
+        local,
+        "attestation",
+    );
+    verified(
+        "proof: a release statement of another measurement",
+        &holders,
+        material(&call, &[[0xb0; 48], [0xb1; 48], [0xb2; 48]]),
+        "proof",
+    );
+    let mut for_dev = material(&call, &PCRS);
+    for_dev["operator_signature"] = releases.operator_signature(&stated, Env::Dev);
+    verified(
+        "operator_signature: a signature for another env",
+        &holders,
+        for_dev,
+        "operator_signature",
+    );
+    let mut unsigned = material(&call, &PCRS);
+    unsigned
+        .as_object_mut()
+        .unwrap()
+        .remove("operator_signature");
+    verified(
+        "operator_signature: no signature",
+        &holders,
+        unsigned,
+        "operator_signature",
+    );
+    verified(
+        "placement: a node of another env",
+        &holders,
+        material(&bound(Env::Dev, Role::Call, &log), &PCRS),
+        "placement",
+    );
+    let elsewhere =
+        LogStore::new("pickle-credential-log", "us-west-2", "000000000000", 64).unwrap();
+    verified(
+        "placement: a node of another log store",
+        &holders,
+        material(&bound(Env::Prod, Role::Call, &elsewhere), &PCRS),
+        "placement",
+    );
+    verified(
+        "role: a node of the send role asked for as a holder of delegations",
+        &holders,
+        material(&bound(Env::Prod, Role::Send, &log), &PCRS),
+        "role",
+    );
+
+    json!({
+        "trust": {
+            "nitro_roots": [b64u(&releases.nitro.root)],
+            "certificate_authorities": [{
+                "root": b64u(&releases.root_der),
+                "intermediate": b64u(&releases.intermediate_der),
+            }],
+            "transparency_logs": [b64u(&releases.log_spki)],
+            "repository": {
+                "address": repository().address,
+                "id": repository().id,
+                "owner_id": repository().owner_id,
+            },
+            "operator_keys": [{
+                "key": releases.operator_key_id(),
+                "public": b64u(releases.operator_key.public_key().as_ref()),
+            }],
+        },
+        "proofs": proofs,
+        "operator_signatures": signatures,
+        "nodes": nodes,
+    })
+}
+
+/// The trust a file of cases names.
+fn trust_of_cases(cases: &Value) -> Trust {
+    let trust = &cases["trust"];
+    let bytes = |value: &Value| crate::encoding::b64u_decode(value.as_str().unwrap()).unwrap();
+    let list =
+        |key: &str| -> Vec<Vec<u8>> { trust[key].as_array().unwrap().iter().map(bytes).collect() };
+    let text = |key: &str| trust["repository"][key].as_str().unwrap().to_string();
+    Trust::new(
+        list("nitro_roots"),
+        trust["certificate_authorities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|authority| (bytes(&authority["root"]), bytes(&authority["intermediate"])))
+            .collect(),
+        list("transparency_logs"),
+        Repository {
+            address: text("address"),
+            id: text("id"),
+            owner_id: text("owner_id"),
+        },
+        trust["operator_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| bytes(&key["public"]))
+            .collect(),
+    )
+    .unwrap()
+}
+
+/// Asserts that every case of `cases` gets the verdict it is made for.
+fn assert_verdicts(cases: &Value) {
+    use crate::binding::{LogStore, Role};
+    use crate::release::{
+        read_statement, verify_operator_signature, verify_proof, ApprovalError, ReleaseKind,
+    };
+    use crate::verification::{verify_node, Verifier};
+
+    let trust = trust_of_cases(cases);
+    for case in cases["proofs"].as_array().unwrap() {
+        let kind = ReleaseKind::parse(case["kind"].as_str().unwrap()).unwrap();
+        let check =
+            verify_proof(&case["proof"], kind, &trust).map_or_else(|error| error.check(), |_| 0);
+        assert_eq!(
+            u64::from(check),
+            case["check"].as_u64().unwrap(),
+            "{}",
+            case["name"]
+        );
+    }
+    for case in cases["operator_signatures"].as_array().unwrap() {
+        let statement = ReleaseKind::ALL
+            .into_iter()
+            .find_map(|kind| read_statement(&case["statement"], kind))
+            .unwrap();
+        let env = Env::parse(case["env"].as_str().unwrap()).unwrap();
+        let verdict =
+            verify_operator_signature(&case["operator_signature"], &statement, env, &trust);
+        let error = match verdict {
+            Ok(()) => "",
+            Err(ApprovalError::Form) => "form",
+            Err(ApprovalError::Env) => "env",
+            Err(ApprovalError::Key) => "key",
+            Err(ApprovalError::Signature) => "signature",
+        };
+        assert_eq!(error, case["error"].as_str().unwrap(), "{}", case["name"]);
+    }
+    for case in cases["nodes"].as_array().unwrap() {
+        let verifier = &case["verifier"];
+        let log = LogStore::from_value(&verifier["log"]).unwrap();
+        let verifier = Verifier {
+            trust: &trust,
+            env: Env::parse(verifier["env"].as_str().unwrap()).unwrap(),
+            log: &log,
+            format: verifier["format"].as_u64().unwrap(),
+            local: verifier["local"].as_bool().unwrap(),
+        };
+        let roles: Vec<Role> = case["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|role| Role::parse(role.as_str().unwrap()).unwrap())
+            .collect();
+        let condition = verify_node(&case["material"], &verifier, &roles)
+            .map_or_else(|unverified| unverified.condition(), |_| "");
+        assert_eq!(
+            condition,
+            case["condition"].as_str().unwrap(),
+            "{}",
+            case["name"]
+        );
+    }
+}
+
+#[test]
+fn the_cases_of_the_test_vectors_have_the_verdicts_they_are_made_for() {
+    assert_verdicts(&verification_cases());
+}
+
+#[test]
+fn the_committed_cases_of_the_test_vectors_have_the_verdicts_they_are_made_for() {
+    let committed = std::fs::read(CASES_FILE).unwrap();
+    assert_verdicts(&serde_json::from_slice(&committed).unwrap());
+}
+
+/// Writes the file of the cases anew. The signatures inside it are made with fresh random
+/// bytes, so every run writes other bytes: the file is committed, and the generator of the
+/// test vectors reads the committed file.
+#[test]
+#[ignore = "writes protocol/tests/fixtures/verification-cases.json anew"]
+fn write_the_cases_of_the_test_vectors() {
+    let cases = verification_cases();
+    assert_verdicts(&cases);
+    let mut text = serde_json::to_string_pretty(&cases).unwrap();
+    text.push('\n');
+    std::fs::write(CASES_FILE, text).unwrap();
+}
