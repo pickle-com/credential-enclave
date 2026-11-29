@@ -74,7 +74,7 @@ test("the vault events are rows with the name and the place of the value", async
   const { device, node } = reader(world);
   const now = world.clock.now;
   world.putEvents(node, [{ t: "secret_release", time_ms: now - 900, record_id: "r", kind: "vault_secret", field: "value", origin: "https://pay.shop.example/checkout", name: "SHOP_KEY" }], now - 900);
-  world.putEvents(node, [{ t: "secret_release", time_ms: now - 950, one_time_id: "two", kind: "one_time", field: "value", origin: "tel:+8215881234", name: "RESIDENT_NUMBER" }], now - 950);
+  world.putEvents(node, [{ t: "secret_release", time_ms: now - 950, one_time_id: "two", kind: "one_time", field: "value", origin: "tel:+8215881234", name: "RESIDENT_NUMBER", context: "phone:keypad" }], now - 950);
   world.putEvents(node, [{ t: "totp_code", time_ms: now - 800, record_id: "r", origin: "https://login.example" }], now - 800);
   world.putEvents(node, [{ t: "secret_request", time_ms: now - 700, record_id: "r", name: "API_KEY", method: "POST", host: "api.example.com", path: "/v1/run", query: "", slot: "header:authorization", body_bytes: 2, body_sha256: "" }], now - 700);
   world.putEvents(node, [{ t: "secret_store", time_ms: now - 600, record_id: "r", kind: "vault_password", provider: "vault" }], now - 600);
@@ -89,6 +89,8 @@ test("the vault events are rows with the name and the place of the value", async
     ["one_time_discarded", "one_time_kept", "secret_saved", "secret_sent", "code", "filled", "pressed"]);
   // A value that was handed out for the keypad of a call names the number of the call.
   assert.deepEqual([groups[6].name, groups[6].detail], ["RESIDENT_NUMBER", "+8215881234"]);
+  // The text the caller declared for that use is not shown as it is: the row says it by its kind.
+  assert.deepEqual([groups[6].context, groups[6].context_kind], ["phone:keypad", ""]);
   assert.equal(groups[0].time_ms, now - 400);
   // The three nodes of the account each recorded the deposit: one row, at the earliest time.
   assert.equal(groups[1].time_ms, now - 500);
