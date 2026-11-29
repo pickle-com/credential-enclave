@@ -4,7 +4,10 @@
       "surfaceScreen": "#FFFFFF/#101114",
       "surfaceCard": "#FFFFFF/#1B1D22",
       "surfaceCardSoft": "#FAFAFA/#FFFFFF@0.05",
+      "surfaceSheet": "#FFFFFF/#33363F",
+      "surfaceRaised": "#F4F4F4/#FFFFFF@0.09",
       "surfaceControl": "#EBEBEB/#FFFFFF@0.14",
+      "surfaceFlatButton": "#F7F7F7/#FFFFFF@0.06",
       "surfaceFillFaint": "#000000@0.03/#FFFFFF@0.05",
       "surfaceFillSoft": "#000000@0.05/#FFFFFF@0.08",
       "textPrimary": "#000000/#F4F5F7",
@@ -37,6 +40,11 @@
   },
   "styles": {},
   "motion": {
+    "sheet-present": {
+      "kind": "appear_slide",
+      "curves": {"enter": {"type": "timing_curve", "c1x": 0.22, "c1y": 1, "c2x": 0.36, "c2y": 1, "duration": 0.48}, "exit": {"type": "timing_curve", "c1x": 0.4, "c1y": 0, "c2x": 1, "c2y": 1, "duration": 0.32}},
+      "scalars": {"enter_offset": 360}
+    },
     "screen-crossfade": {
       "kind": "curve",
       "curves": {"main": {"type": "ease", "kind": "in_out", "duration": 0.35}}

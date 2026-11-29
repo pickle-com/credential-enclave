@@ -1,307 +1,668 @@
 {
   "props": {},
+  "derived": {
+    "setting_busy": "local.setting_busy ?? false",
+    "days_open": "local.days_open ?? false"
+  },
   "tree": {
     "type": "screen",
-    "style": {
-      "background": "@surfaceScreen"
+    "style": {"background": "#F7F7F7/#101114", "edge_to_edge": ["top"]},
+    "props": {
+      "header": {
+        "type": "presentation_header_bar",
+        "props": {
+          "background": "#F7F7F7/#101114",
+          "title": {
+            "type": "text",
+            "props": {"content": {"$m": "dataPrivacy.activity"}},
+            "style": {"font_size": 18, "font_weight": 510, "tracking": 0.08, "color": "@textPrimary"}
+          },
+          "trailing": [
+            {
+              "type": "button",
+              "props": {"accessibility_label": {"$m": "credentialActivity.access_settings"}},
+              "style": {
+                "height": "device.platform == 'android' ? 42 : 44",
+                "padding_horizontal": "device.platform == 'android' ? 14 : 12",
+                "shape": "capsule",
+                "glass": "buttonCircleSystem"
+              },
+              "on": {"tap": [{"action": "set_local", "name": "view", "value": "'settings'"}]},
+              "children": [
+                {
+                  "type": "text",
+                  "visible": "device.platform != 'android'",
+                  "props": {"content": {"$m": "characterLook.settings"}, "line_limit": 1},
+                  "style": {"font_size": 16, "font_weight": 510, "color": "@textOnGlass", "fixed_size": "both"}
+                },
+                {
+                  "type": "text",
+                  "visible": "device.platform == 'android'",
+                  "props": {"content": {"$m": "characterLook.settings"}, "line_limit": 1},
+                  "style": {"font_size": 15, "font_weight": "regular", "color": "@textOnGlass", "fixed_size": "both"}
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "footer_scrim": {
+        "type": "stack",
+        "props": {"axis": "z"},
+        "style": {"max_width": "fill", "max_height": "fill"},
+        "children": [
+          {
+            "type": "sheet_panel",
+            "visible": "(local.view ?? '') == 'entry'",
+            "props": {
+              "content": [
+                {"type": "credential_activity_detail"}
+              ]
+            }
+          },
+          {
+            "type": "sheet_panel",
+            "visible": "(local.view ?? '') == 'settings'",
+            "props": {
+              "content": [
+                {
+                  "type": "stack",
+                  "props": {"axis": "v", "spacing": 16, "align": "leading"},
+                  "style": {
+                    "max_width": "fill",
+                    "padding_horizontal": "device.platform == 'android' ? 16 : 20",
+                    "padding_top": "device.platform == 'android' ? 18 : 20",
+                    "padding_bottom": "device.platform == 'android' ? 16 : 14"
+                  },
+                  "children": [
+                    {
+                      "type": "text",
+                      "props": {"content": {"$m": "credentialActivity.access_settings"}},
+                      "style": {
+                        "font_size": "device.platform == 'android' ? 18 : 20",
+                        "color": "@textPrimary",
+                        "font_weight": 590,
+                        "line_height": "device.platform == 'android' ? 26 : 25",
+                        "text_align": "leading",
+                        "max_width": "fill",
+                        "frame_align": "leading",
+                        "fixed_size": "vertical",
+                        "padding_horizontal": "device.platform == 'android' ? 8 : null"
+                      }
+                    },
+                    {
+                      "type": "stack",
+                      "props": {"axis": "v", "spacing": 0},
+                      "style": {"max_width": "fill", "background": "@surfaceFlatButton", "corner_radius": "device.platform == 'android' ? 20 : 24", "clip": true},
+                      "children": [
+                        {
+                          "type": "button",
+                          "visible": "params.setting.state == 'on' && params.selected_current",
+                          "props": {"press": "plain", "haptic": "light_impact", "accessibility_selected": "derived.days_open"},
+                          "style": {"max_width": "fill"},
+                          "on": {"tap": [{"action": "set_local", "name": "days_open", "value": "!(local.days_open ?? false)"}]},
+                          "children": [
+                            {
+                              "type": "stack",
+                              "props": {"axis": "h", "align": "center", "spacing": 12},
+                              "style": {"max_width": "fill", "padding_leading": "device.platform == 'android' ? 16 : 20", "padding_trailing": 16, "padding_vertical": 16},
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "props": {"content": {"$m": "credentialActivity.keep_access_for"}},
+                                  "style": {"font_size": 16, "color": "@textPrimary", "line_height": 20, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                                },
+                                {
+                                  "type": "text",
+                                  "props": {"content": {"$m": "access_log.days_value"}, "line_limit": 1},
+                                  "style": {"font_size": 15, "line_height": 19, "color": "@textSecondary", "fixed_size": "both"}
+                                },
+                                {
+                                  "type": "text",
+                                  "props": {"content": "›"},
+                                  "style": {"font_size": 18, "color": "@textTertiary", "fixed_size": "both"}
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "stack",
+                          "visible": "derived.days_open && params.setting.state == 'on' && params.selected_current",
+                          "props": {"axis": "v", "spacing": 0},
+                          "style": {"max_width": "fill", "padding_horizontal": "device.platform == 'android' ? 16 : 20", "padding_bottom": 16},
+                          "children": [
+                            {
+                              "type": "slider",
+                              "props": {
+                                "value": "local.days_draft ?? params.setting.days",
+                                "value_local": "days_draft",
+                                "stops": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
+                                "track_height": 5,
+                                "track_color": "#000000@0.08/#FFFFFF@0.12",
+                                "fill_color": "@accentBlue",
+                                "knob_diameter": 28,
+                                "knob_width": 40,
+                                "knob_height": 28,
+                                "knob_glass": true,
+                                "knob_color": "#FFFFFF@0.32",
+                                "haptic": "selection"
+                              },
+                              "style": {"max_width": "fill", "height": 28, "hit_inset": -8, "hit_disabled": "derived.setting_busy", "opacity": "derived.setting_busy ? 0.4 : 1"},
+                              "on": {
+                                "commit": [
+                                  {
+                                    "action": "secure_run",
+                                    "procedure": "set_days",
+                                    "args": {"days": "${local.days_draft}"},
+                                    "when": "local.days_draft != null && local.days_draft != params.setting.days",
+                                    "busy_local": "setting_busy",
+                                    "error_local": "setting_error",
+                                    "on_success": [
+                                      {"action": "haptic", "name": "success_notification"}
+                                    ],
+                                    "on_failure": [
+                                      {"action": "set_local", "name": "days_draft", "value": "params.setting.days"}
+                                    ]
+                                  }
+                                ]
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "type": "shape",
+                          "visible": "params.setting.state == 'on' && params.selected_current",
+                          "props": {"kind": "rect", "fill": "#000000@0.08/#FFFFFF@0.12"},
+                          "style": {"max_width": "fill", "height": 1}
+                        },
+                        {
+                          "type": "button",
+                          "visible": "params.setting.state == 'on'",
+                          "props": {"press": "plain", "haptic": "light_impact", "disabled": "derived.setting_busy"},
+                          "style": {"max_width": "fill", "opacity": "derived.setting_busy ? 0.4 : 1"},
+                          "on": {
+                            "tap": [
+                              {
+                                "action": "secure_run",
+                                "procedure": "set_delegation",
+                                "args": {"enabled": false},
+                                "busy_local": "setting_busy",
+                                "error_local": "setting_error",
+                                "on_success": [
+                                  {"action": "haptic", "name": "success_notification"}
+                                ]
+                              }
+                            ]
+                          },
+                          "children": [
+                            {
+                              "type": "stack",
+                              "props": {"axis": "h", "align": "center", "spacing": 12},
+                              "style": {"max_width": "fill", "padding_leading": "device.platform == 'android' ? 16 : 20", "padding_trailing": 16, "padding_vertical": 16},
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "props": {"content": {"$m": "credentialActivity.turn_off_card_and_connection_access"}},
+                                  "style": {"font_size": 16, "color": "#C0392B/#F96E6E", "line_height": 20, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "button",
+                          "visible": "params.setting.state != 'on' && params.selected_current",
+                          "props": {"press": "plain", "haptic": "light_impact", "disabled": "derived.setting_busy"},
+                          "style": {"max_width": "fill", "opacity": "derived.setting_busy ? 0.4 : 1"},
+                          "on": {
+                            "tap": [
+                              {
+                                "action": "secure_run",
+                                "procedure": "set_delegation",
+                                "args": {"enabled": true},
+                                "busy_local": "setting_busy",
+                                "error_local": "setting_error",
+                                "on_success": [
+                                  {"action": "haptic", "name": "success_notification"}
+                                ]
+                              }
+                            ]
+                          },
+                          "children": [
+                            {
+                              "type": "stack",
+                              "props": {"axis": "h", "align": "center", "spacing": 12},
+                              "style": {"max_width": "fill", "padding_leading": "device.platform == 'android' ? 16 : 20", "padding_trailing": 16, "padding_vertical": 16},
+                              "children": [
+                                {
+                                  "type": "text",
+                                  "props": {"content": {"$m": "credentialActivity.turn_on_card_and_connection_access"}},
+                                  "style": {"font_size": 16, "color": "@accentBlue", "line_height": 20, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "type": "stack",
+                          "visible": "params.setting.state != 'on' && !params.selected_current",
+                          "props": {"axis": "h", "align": "center", "spacing": 12},
+                          "style": {"max_width": "fill", "padding_leading": "device.platform == 'android' ? 16 : 20", "padding_trailing": 16, "padding_vertical": 16},
+                          "children": [
+                            {
+                              "type": "text",
+                              "props": {"content": {"$m": "credentialActivity.card_and_connection_access_is_off"}},
+                              "style": {"font_size": 16, "color": "@textPrimary", "line_height": 20, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "visible": "params.setting.state == 'on'",
+                      "props": {"content": {"$m": "access_log.auto_off"}},
+                      "style": {"font_size": 13, "color": "@textSecondary", "line_height": 16, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                    },
+                    {
+                      "type": "text",
+                      "visible": "params.read_state != 'reading' && !params.setting_read",
+                      "props": {"content": {"$m": "access_log.setting_unread"}},
+                      "style": {"font_size": 13, "color": "@textSecondary", "line_height": 16, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                    },
+                    {"type": "access_log_setting_failure"}
+                  ]
+                }
+              ]
+            }
+          },
+          {"type": "marker_layer"}
+        ]
+      }
     },
     "children": [
       {
-        "type": "stack",
-        "props": {
-          "axis": "v",
-          "spacing": 8,
-          "align": "leading"
-        },
-        "style": {
-          "max_width": "fill",
-          "max_height": "fill",
-          "frame_align": "top_leading",
-          "padding_top": 24,
-          "padding_horizontal": 20
-        },
+        "type": "scroll",
+        "props": {"axis": "v", "indicators": true},
         "children": [
           {
-            "type": "text",
-            "props": {
-              "content": "access_log"
-            },
+            "type": "stack",
+            "props": {"axis": "v", "spacing": 16, "align": "leading"},
             "style": {
-              "font_size": 18,
-              "font_weight": "medium",
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "keys ${params.keys != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "selected ${params.selected != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "selected_current ${params.selected_current != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "read_state ${params.read_state != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "read_text ${params.read_text != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "setting ${params.setting != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "setting_read ${params.setting_read != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "off_pending ${params.off_pending != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "days ${params.days != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "has_more ${params.has_more != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "older_state ${params.older_state != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "summary ${params.summary != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "character_name ${params.character_name != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "character_name_subject ${params.character_name_subject != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "close"
-              }
+              "max_width": "fill",
+              "padding_horizontal": "device.platform == 'android' ? 16 : 20",
+              "padding_top": "device.platform == 'android' ? 8 : 0",
+              "padding_bottom": "device.platform == 'android' ? 48 : 32"
             },
             "children": [
               {
-                "type": "text",
-                "props": {
-                  "content": "close"
-                },
-                "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
-              }
-            ]
-          },
-          {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "refresh"
-              }
-            },
-            "children": [
+                "type": "scroll",
+                "visible": "params.keys.length > 1",
+                "props": {"axis": "h", "indicators": false},
+                "style": {"max_width": "fill"},
+                "children": [
+                  {
+                    "type": "stack",
+                    "props": {"axis": "h", "spacing": 8, "align": "center"},
+                    "children": [
+                      {
+                        "type": "access_log_key_chip",
+                        "repeat": {"source": "params.keys", "item_name": "key", "id_field": "key_id"},
+                        "props": {"short": "${key.short}", "current": "key.current == true", "selected": "key.key_id == params.selected"},
+                        "on": {"tap": [{"action": "secure_run", "procedure": "select_key", "args": {"key_id": "${key.key_id}"}, "when": "key.key_id != params.selected"}]}
+                      }
+                    ]
+                  }
+                ]
+              },
               {
-                "type": "text",
-                "props": {
-                  "content": "refresh"
-                },
-                "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
-              }
-            ]
-          },
-          {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "load_older"
-              }
-            },
-            "children": [
+                "type": "button",
+                "style": {"max_width": "fill"},
+                "on": {"tap": [{"action": "secure_run", "procedure": "refresh", "when": "params.read_state != 'reading'"}]},
+                "children": [
+                  {
+                    "type": "stack",
+                    "props": {"axis": "v", "spacing": 0},
+                    "style": {"max_width": "fill", "background": "@surfaceCard", "corner_radius": 20, "padding_horizontal": 16, "padding_vertical": 14},
+                    "children": [
+                      {
+                        "type": "stack",
+                        "visible": "params.read_state == 'read'",
+                        "props": {"axis": "h", "align": "top", "spacing": 10},
+                        "style": {"max_width": "fill"},
+                        "children": [
+                          {
+                            "type": "stack",
+                            "props": {"axis": "z", "align": "center"},
+                            "style": {"width": 20, "height": 20, "shape": "circle", "background": "@actionPrimary"},
+                            "children": [
+                              {
+                                "type": "image",
+                                "props": {"system": "checkmark", "fit": "fit", "tint": "@textInverse"},
+                                "style": {"font_size": 11, "font_weight": 700}
+                              }
+                            ]
+                          },
+                          {
+                            "type": "stack",
+                            "props": {"axis": "v", "spacing": 3, "align": "leading"},
+                            "style": {"max_width": "fill", "frame_align": "leading"},
+                            "children": [
+                              {
+                                "type": "text",
+                                "props": {"runs": [{"text": {"$m": "credentialActivity.all_records_verified"}}, {"text": "${params.read_text ?? ''}"}]},
+                                "style": {"font_size": 15, "font_weight": 510, "line_height": 19, "color": "@textPrimary", "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                              },
+                              {
+                                "type": "text",
+                                "props": {"content": {"$m": "access_log.description"}},
+                                "style": {"font_size": 13, "color": "@textSecondary", "line_height": 16, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                              }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "type": "stack",
+                        "visible": "params.read_state == 'reading'",
+                        "props": {"axis": "h", "align": "top", "spacing": 10},
+                        "style": {"max_width": "fill"},
+                        "children": [
+                          {
+                            "type": "stack",
+                            "props": {"axis": "z", "align": "center"},
+                            "style": {"width": 20, "height": 20},
+                            "children": [
+                              {"type": "progress_spinner", "props": {"size": "small"}}
+                            ]
+                          },
+                          {
+                            "type": "text",
+                            "props": {"content": {"$m": "credentialActivity.checking_records"}},
+                            "style": {"font_size": 15, "color": "@textPrimary", "font_weight": 510, "line_height": 19, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                          }
+                        ]
+                      },
+                      {
+                        "type": "stack",
+                        "visible": "params.read_state == 'unread'",
+                        "props": {"axis": "h", "align": "top", "spacing": 10},
+                        "style": {"max_width": "fill"},
+                        "children": [
+                          {
+                            "type": "stack",
+                            "props": {"axis": "z", "align": "center"},
+                            "style": {"width": 20, "height": 20, "shape": "circle", "background": "#C0392B/#F96E6E"},
+                            "children": [
+                              {
+                                "type": "text",
+                                "props": {"content": "!"},
+                                "style": {"font_size": 12, "font_weight": 590, "color": "#FFFFFF", "fixed_size": "both"}
+                              }
+                            ]
+                          },
+                          {
+                            "type": "stack",
+                            "props": {"axis": "v", "spacing": 3, "align": "leading"},
+                            "style": {"max_width": "fill", "frame_align": "leading"},
+                            "children": [
+                              {
+                                "type": "text",
+                                "props": {"content": {"$m": "credentialActivity.couldn_t_load_the_records"}},
+                                "style": {"font_size": 15, "color": "@textPrimary", "font_weight": 510, "line_height": 19, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                              },
+                              {
+                                "type": "text",
+                                "visible": "params.read_text != null",
+                                "props": {"runs": [{"text": {"$m": "access_log.last_read_at"}}, {"text": "${params.read_text ?? ''}"}]},
+                                "style": {"font_size": 13, "color": "@textSecondary", "line_height": 16, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                              },
+                              {
+                                "type": "text",
+                                "props": {"content": {"$m": "access_log.tap_to_retry"}},
+                                "style": {"font_size": 13, "color": "@textSecondary", "line_height": 16, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
               {
-                "type": "text",
-                "props": {
-                  "content": "load_older"
-                },
-                "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
-              }
-            ]
-          },
-          {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "select_key"
-              }
-            },
-            "children": [
+                "type": "stack",
+                "visible": "params.setting.state == 'off'",
+                "props": {"axis": "v", "spacing": 8, "align": "leading"},
+                "style": {"max_width": "fill", "background": "@surfaceCard", "corner_radius": 20, "padding_leading": 16, "padding_trailing": 16, "padding_vertical": 14},
+                "children": [
+                  {
+                    "type": "stack",
+                    "props": {"axis": "h", "align": "center", "spacing": 12},
+                    "style": {"max_width": "fill"},
+                    "children": [
+                      {
+                        "type": "text",
+                        "props": {"content": {"$m": "credentialActivity.card_and_connection_access_is_off"}},
+                        "style": {"font_size": 15, "color": "@textPrimary", "font_weight": 510, "line_height": 19, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                      },
+                      {
+                        "type": "button",
+                        "visible": "params.selected_current",
+                        "props": {"haptic": "light_impact", "disabled": "derived.setting_busy", "accessibility_label": {"$m": "credentialActivity.turn_access_on"}},
+                        "style": {"opacity": "derived.setting_busy ? 0.4 : 1"},
+                        "on": {
+                          "tap": [
+                            {
+                              "action": "secure_run",
+                              "procedure": "set_delegation",
+                              "args": {"enabled": true},
+                              "busy_local": "setting_busy",
+                              "error_local": "setting_error",
+                              "on_success": [
+                                {"action": "haptic", "name": "success_notification"}
+                              ]
+                            }
+                          ]
+                        },
+                        "children": [
+                          {
+                            "type": "text",
+                            "props": {"content": {"$m": "credentialActivity.turn_on"}},
+                            "style": {"font_size": 15, "font_weight": 510, "color": "@accentBlue", "fixed_size": "both"}
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "text",
+                    "visible": "params.off_pending",
+                    "props": {"content": {"$m": "access_log.off_unconfirmed"}},
+                    "style": {"font_size": 13, "color": "@textSecondary", "line_height": 16, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                  }
+                ]
+              },
               {
-                "type": "text",
-                "props": {
-                  "content": "select_key"
-                },
-                "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
-              }
-            ]
-          },
-          {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "set_delegation"
-              }
-            },
-            "children": [
+                "type": "stack",
+                "visible": "(local.view ?? '') != 'settings'",
+                "props": {"axis": "v", "align": "leading"},
+                "style": {"max_width": "fill", "padding_horizontal": 4},
+                "children": [
+                  {"type": "access_log_setting_failure"}
+                ]
+              },
               {
-                "type": "text",
-                "props": {
-                  "content": "set_delegation"
-                },
-                "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
-              }
-            ]
-          },
-          {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "set_days"
-              }
-            },
-            "children": [
+                "type": "stack",
+                "visible": "params.selected != null && !params.selected_current",
+                "props": {"axis": "v", "align": "leading"},
+                "style": {"max_width": "fill", "background": "@surfaceCard", "corner_radius": 20, "padding_horizontal": 16, "padding_vertical": 14},
+                "children": [
+                  {
+                    "type": "text",
+                    "props": {"content": {"$m": "access_log.other_key_notice"}},
+                    "style": {"font_size": 13, "color": "@textSecondary", "line_height": 16, "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+                  }
+                ]
+              },
               {
-                "type": "text",
-                "props": {
-                  "content": "set_days"
-                },
+                "type": "stack",
+                "visible": "params.summary != null",
+                "props": {"axis": "v", "spacing": 14, "align": "leading"},
                 "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
+                  "max_width": "fill",
+                  "background": "@surfaceCard",
+                  "corner_radius": "device.platform == 'android' ? 20 : 24",
+                  "padding_horizontal": "device.platform == 'android' ? 16 : 20",
+                  "padding_top": 16,
+                  "padding_bottom": "device.platform == 'android' ? 16 : 18"
+                },
+                "children": [
+                  {
+                    "type": "text",
+                    "props": {"content": {"$m": "credentialActivity.last_7_days"}, "line_limit": 1},
+                    "style": {"font_size": 16, "font_weight": 510, "line_height": 20, "color": "@textPrimary", "fixed_size": "both"}
+                  },
+                  {
+                    "type": "stack",
+                    "props": {"axis": "v", "spacing": 2, "align": "leading"},
+                    "style": {
+                      "max_width": "fill",
+                      "frame_align": "leading",
+                      "background": "@surfaceFlatButton",
+                      "corner_radius": "device.platform == 'android' ? 16 : 14",
+                      "padding_horizontal": 14,
+                      "padding_vertical": 12
+                    },
+                    "children": [
+                      {
+                        "type": "text",
+                        "props": {"content": "${params.summary.uses}${params.summary.truncated ? '+' : ''}", "line_limit": 1},
+                        "style": {"font_size": 22, "font_weight": 590, "line_height": 28, "color": "@textPrimary", "text_align": "leading", "max_width": "fill", "frame_align": "leading"}
+                      },
+                      {
+                        "type": "text",
+                        "props": {"content": {"$m": "access_log.summary_uses"}, "line_limit": 1},
+                        "style": {"font_size": 13, "line_height": 16, "color": "@textSecondary", "text_align": "leading", "max_width": "fill", "frame_align": "leading"}
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "stack",
+                "props": {"axis": "v", "spacing": 16, "align": "leading"},
+                "style": {"max_width": "fill"},
+                "children": [
+                  {
+                    "type": "stack",
+                    "repeat": {"source": "params.days", "item_name": "day", "id_field": "key"},
+                    "props": {"axis": "v", "spacing": 0, "align": "leading"},
+                    "style": {"max_width": "fill", "frame_align": "leading"},
+                    "children": [
+                      {
+                        "type": "text",
+                        "props": {"content": {"$m": "common.key"}, "line_limit": 1},
+                        "style": {"font_size": 13, "line_height": 16, "color": "@textSecondary", "padding_leading": 4, "padding_top": 4, "padding_bottom": 16, "fixed_size": "both"}
+                      },
+                      {
+                        "type": "stack",
+                        "props": {"axis": "v", "spacing": 0},
+                        "style": {"max_width": "fill", "background": "@surfaceCard", "corner_radius": "device.platform == 'android' ? 20 : 24", "clip": true},
+                        "children": [
+                          {
+                            "type": "button",
+                            "repeat": {"source": "day.rows", "item_name": "entry", "id_field": "id"},
+                            "props": {"press": "plain"},
+                            "style": {"max_width": "fill"},
+                            "on": {
+                              "tap": [
+                                {"action": "set_local", "name": "detail", "value": "entry", "when": "entry.requests.length > 0 || entry.definitions != ''"},
+                                {"action": "set_local", "name": "view", "value": "'entry'", "when": "entry.requests.length > 0 || entry.definitions != ''"}
+                              ]
+                            },
+                            "children": [
+                              {
+                                "type": "credential_activity_row",
+                                "props": {
+                                  "kind": "${entry.kind}",
+                                  "action": "${entry.action}",
+                                  "service_name": "${entry.service_name}",
+                                  "provider_name": "${entry.provider_name}",
+                                  "count": "${entry.count}",
+                                  "field": "${entry.field}",
+                                  "name": "${entry.name}",
+                                  "detail": "${entry.detail}",
+                                  "context": "${entry.context}",
+                                  "context_kind": "${entry.context_kind}",
+                                  "time_text": "${entry.time_text}",
+                                  "icon_image": "${entry.icon_image}",
+                                  "icon_glyph": "entry.icon_glyph == true",
+                                  "opened": "entry.opened == true",
+                                  "has_detail": "entry.requests.length > 0 || entry.definitions != ''",
+                                  "divider": "!entry_first"
+                                }
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "stack",
+                    "visible": "params.has_more && params.older_state == 'idle'",
+                    "props": {"axis": "v"},
+                    "style": {"max_width": "fill", "height": 24},
+                    "on": {"seen": [{"action": "secure_run", "procedure": "load_older"}]}
+                  },
+                  {
+                    "type": "stack",
+                    "visible": "params.older_state == 'reading'",
+                    "props": {"axis": "v", "align": "center"},
+                    "style": {"max_width": "fill", "padding_vertical": 12},
+                    "children": [
+                      {"type": "progress_spinner", "props": {"size": "small"}}
+                    ]
+                  },
+                  {
+                    "type": "button",
+                    "visible": "params.older_state == 'unread'",
+                    "props": {"haptic": "light_impact"},
+                    "style": {"max_width": "fill"},
+                    "on": {"tap": [{"action": "secure_run", "procedure": "load_older"}]},
+                    "children": [
+                      {
+                        "type": "stack",
+                        "props": {"axis": "v", "spacing": 4, "align": "center"},
+                        "style": {"max_width": "fill", "padding_vertical": 20},
+                        "children": [
+                          {
+                            "type": "text",
+                            "props": {"content": {"$m": "credentialActivity.couldn_t_load_the_records"}},
+                            "style": {"font_size": 13, "color": "@textSecondary", "text_align": "center", "max_width": "fill", "fixed_size": "vertical"}
+                          },
+                          {
+                            "type": "text",
+                            "props": {"content": {"$m": "credentialActivity.load_older_activity"}},
+                            "style": {"font_size": 15, "color": "@accentBlue", "text_align": "center", "max_width": "fill", "fixed_size": "vertical"}
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "text",
+                    "visible": "params.read_state == 'read' && params.days.length == 0 && !params.has_more",
+                    "props": {"content": {"$m": "credentialActivity.nothing_yet_every_time_your_cards_or"}},
+                    "style": {"font_size": 15, "color": "@textSecondary", "text_align": "center", "max_width": "fill", "fixed_size": "vertical", "padding_vertical": 24}
+                  }
+                ]
               }
             ]
           }
         ]
-      },
-      {
-        "type": "marker_layer"
       }
     ]
   }
