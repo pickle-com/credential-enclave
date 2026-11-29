@@ -1,5 +1,5 @@
-//! OAuth inside the node (enclave.md sections 5.5 to 5.7 and 6): the authorization address,
-//! the token address call, the merge rules of protocol.md 8.3 and the public fields.
+//! OAuth inside the node: the authorization address, the requests to the token address and to
+//! the revocation address, the token object, its merge rules and the public fields.
 //!
 //! Tokens are issued to the node and stay in it. This module owns the types that hold them:
 //! the response of a token address ([`TokenResponse`]), the plaintext of a record of kind
@@ -8,60 +8,64 @@
 //! to this module and are secrets of the protocol crate, so no other module of the node can
 //! read a token.
 //!
-//! The kind of a record says where its token came from (rule E6 of the egress policy). A
-//! record of kind `oauth` holds a token this node, or another node that held the user key of
-//! the account, received from the token address itself. A record of kind `oauth_imported` holds a token the operator
-//! domain had before the device of the account encrypted it. The node keeps the two apart: a
-//! plaintext carries its kind from the record it was opened from to the record it is sealed
-//! into, a token response becomes kind `oauth` only, and `oauth/merge` takes kind `oauth`
-//! only.
+//! The kind of a record says where its token came from. A record of kind `oauth` holds a token
+//! a node received from the token address itself. A record of kind `oauth_imported` holds a
+//! token the operator domain had before the device of the account encrypted it. The node keeps
+//! the two apart: a plaintext carries its kind from the record it was opened from to the
+//! record it is sealed into, a token response becomes kind `oauth` only, and `oauth/merge`
+//! takes kind `oauth` only.
 //!
-//! What leaves this module, and in which form (the egress policy, `docs/egress-policy.md`):
+//! What leaves this module, and in which form:
 //!
-//! - a record, encrypted under the user key (sink K1: [`OauthPlaintext::seal`]);
+//! - a record, encrypted under the user key ([`OauthPlaintext::seal`]);
 //! - a request to the token address or the revocation address of the provider, and the
-//!   credential of a `forward` request, as secrets that only the TLS client reads (sink K3);
+//!   credential of a `forward` request, as secrets that only the TLS client reads;
 //! - the public fields: the leaves the definition lists, each checked for its type and its
-//!   length, and refused as a whole when one of them contains a token (rule E4:
-//!   [`OauthPlaintext::public_fields`]);
+//!   length, and refused as a whole when one of them contains a token
+//!   ([`OauthPlaintext::public_fields`]);
 //! - one bit: whether the token object holds a refresh token;
 //! - the S256 challenge of a PKCE verifier;
-//! - of a refused token request: the HTTP status and a word of a closed vocabulary (rule E5:
-//!   [`ProviderError`]).
+//! - of a refused token request: the HTTP status and a word of a closed vocabulary
+//!   ([`ProviderError`]).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use credential_enclave_protocol::definitions::{
+    BodyFormat, ClientAuth, Definition, Destination, FieldType, Inject, PublicField, Revoke,
+    PUBLIC_STRING_BYTES, TOKEN_KEYS,
+};
 use credential_enclave_protocol::encoding::{b64u, to_json};
-use credential_enclave_protocol::record::{self, Kind, Record};
+use credential_enclave_protocol::record::{Kind, Record};
 use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::{limits, ProtocolError};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::egress::{OutboundBody, OutboundHeader, OutboundRequest};
-use crate::provider_response::Forms;
-use crate::providers::{
-    BodyFormat, ClientAuth, Definition, Destination, FieldType, Inject, PublicField, Revoke,
-    PUBLIC_STRING_BYTES, TOKEN_KEYS,
-};
-use crate::room::Marks;
-use crate::state::{open_for, GrantView, Node};
+use crate::egress::{EgressError, OutboundBody, OutboundHeader, OutboundRequest};
+use crate::limits::parsed_bound;
+use crate::response_check::{Forms, Withheld};
+use crate::state::{Node, View};
 
-/// Time limit of a revocation address call.
+/// Time limit of a request to the token address.
+pub const TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Time limit of a request to the revocation address.
 pub const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most arrays and objects inside one another of a token response a node reads.
+const TOKEN_RESPONSE_DEPTH: usize = 32;
 /// Longest token response a node reads: 1 MiB. A response is longer than the token object a
 /// node makes of it: what a node keeps of a response is its tokens and its short values
 /// ([`kept_of`]), so a response with a long value that is no token is read and taken.
 const TOKEN_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
 /// The most room the JSON text of a token response may take once it is parsed
-/// (`Marks::value_room`): the room of the bytes of the longest response, a quarter more than
-/// those bytes, and the room a token object may take ([`TOKEN_OBJECT_ROOM_BYTES`]) for its
-/// values. A response above it is not parsed. So a response of as many values as a token
-/// object may have is parsed whatever the length of its strings, within the longest response.
+/// ([`parsed_bound`]): the bytes of the longest response, a quarter more than those bytes for
+/// the structure of what a node does not keep of it, and the room a token object may take
+/// ([`TOKEN_OBJECT_ROOM_BYTES`]) for the values it keeps. A response above it is not parsed.
+/// So a response of as many values as a token object may have is parsed whatever the length
+/// of its strings, within the longest response.
 const TOKEN_RESPONSE_ROOM_BYTES: usize =
     TOKEN_RESPONSE_LIMIT_BYTES + TOKEN_RESPONSE_LIMIT_BYTES / 4 + TOKEN_OBJECT_ROOM_BYTES;
 /// Longest string a node keeps of a token response beside its tokens, and longest name of a
@@ -73,45 +77,33 @@ const TOKEN_RESPONSE_STRING_BYTES: usize = PUBLIC_STRING_BYTES;
 const PARAM_VALUE_CHARS: usize = 1024;
 
 /// The most room the JSON text of a token object may take once it is parsed
-/// (`Marks::value_room`): 262,144 bytes. A token object is the plaintext of a record of kind
+/// ([`parsed_bound`]): 262,144 bytes. A token object is the plaintext of a record of kind
 /// `oauth` or `oauth_imported`, and what a node keeps of the response of a token address
 /// ([`kept_of`]). A node parses no plaintext that would take more, and takes no response
-/// whose kept part does. `refresh` holds the parsed plaintext of its record while it waits
-/// for its provider, so that room is a share of the body budget the call takes before it
-/// knows the plaintext ([`REFRESH_SHARE_BYTES`]).
+/// whose kept part does.
 ///
 /// The token objects of the defined providers have up to some thirty values. The bound
-/// leaves a text of the longest plaintext, 65,536 bytes, 350 arrays and objects or 400
-/// further elements, and a text of 3,000 bytes 502 or 574.
+/// leaves a text of the longest plaintext, 65,536 bytes, 384 arrays and objects or 438
+/// further elements, and a text of 3,000 bytes 506 or 578.
 pub const TOKEN_OBJECT_ROOM_BYTES: usize = 262_144;
 
-/// The share of the body budget of the node a call holds for the response of a token address
-/// while that response arrives: the bytes of the longest response, 1 MiB. The buffer of the
-/// response has its whole room from the start and does not grow
-/// (`Exchange::read_body_within`). `oauth/complete` holds the same share for what it answers
-/// with, the record of the response and its public fields, while it waits for the log
-/// store: they are no more.
+/// What a call takes of the body memory of the node for the response of a token address
+/// while that response arrives: the bytes of the longest response, 1 MiB. `oauth/complete`
+/// holds the same for what it answers with, the record of the response and its public
+/// fields: they are no more.
 pub const TOKEN_RESPONSE_SHARE_BYTES: usize = TOKEN_RESPONSE_LIMIT_BYTES;
 
-/// The share of the body budget a `refresh` call takes before its entry is created: the room
-/// of the parsed plaintext of its record at the most, and the share of the token response.
-/// The call gives back what its plaintext does not need once the record is open
-/// ([`refresh_share`]).
-pub const REFRESH_SHARE_BYTES: usize = refresh_share(TOKEN_OBJECT_ROOM_BYTES);
-
-/// The share of the body budget a `refresh` call holds from the opening of its record to
-/// the end of its exchange with the token address, for a record whose parsed plaintext takes
-/// `plaintext_room` bytes: that plaintext, which the call merges the response into, and the
-/// response while it arrives.
+/// What a call that opens a token record takes of the body memory of the node for the parsed
+/// plaintext of that record: the room of a token object at the most. `refresh` takes the
+/// share of the token response beside it, and `oauth/merge` takes this twice, for its two
+/// records.
 ///
-/// What the call makes of the response once it has arrived (the parsed response, what the
+/// What a call makes of a token response once it has arrived (the parsed response, what the
 /// node keeps of it, the merged plaintext, the search of the public fields, the new record)
 /// it makes in one piece, without a wait: a node does that work for as many calls at once as
 /// it has threads for its calls, and each of those values is bounded by a constant (the room
 /// of a parsed response, the room of a token object, the longest token).
-pub const fn refresh_share(plaintext_room: usize) -> usize {
-    plaintext_room.saturating_add(TOKEN_RESPONSE_SHARE_BYTES)
-}
+pub const TOKEN_RECORD_SHARE_BYTES: usize = TOKEN_OBJECT_ROOM_BYTES;
 
 /// Why a node does not use the plaintext of a token record for a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,9 +114,9 @@ pub enum Unusable {
     /// The plaintext, or a token of it the call would handle, is above what a node reads:
     /// the text takes more room than [`TOKEN_OBJECT_ROOM_BYTES`], or a token is longer than
     /// `limits::TOKEN_BYTES`. The node made no copy of that token and did not parse that
-    /// text. A call that creates an entry ends with `record_invalid` once the log store
-    /// confirmed that entry, and has sent nothing: the judgement depends on the content of
-    /// the plaintext, so it has an entry.
+    /// text. The call ends with `record_invalid` once the log store confirmed its record, and
+    /// has sent nothing: the judgement depends on the content of the plaintext, so it is made
+    /// after the record of the call is stored.
     AboveBounds,
 }
 
@@ -136,13 +128,13 @@ impl From<Unusable> for ProtocolError {
 
 /// The successful response of a token address, as a node keeps it ([`kept_of`]): a JSON
 /// object with an access token in the token place, and a bound of the room of that object
-/// (`Marks::value_room` of its text). The whole of it is a secret. Only
+/// ([`parsed_bound`] of its text). The whole of it is a secret. Only
 /// [`call_token_address`] creates one.
 pub struct TokenResponse(Secret<Value>, usize);
 
 /// The opened plaintext of a record of kind `oauth` or `oauth_imported`, before it is parsed.
-/// Only [`open_record`] and [`open_records`] create one, so the bytes are those of a record
-/// that opened under the grant of the account and names that kind in its AAD.
+/// Only [`OauthRecord::of`] creates one, from the bytes of a record that opened under the user
+/// key of a delegation and names that kind in its AAD.
 pub struct OauthRecord {
     kind: TokenKind,
     plaintext: Secret<Vec<u8>>,
@@ -178,7 +170,7 @@ impl TokenKind {
     }
 }
 
-/// The plaintext of a record of kind `oauth` or `oauth_imported` (protocol.md section 6):
+/// The plaintext of a record of kind `oauth` or `oauth_imported`:
 /// `{"token": {...}, "obtained_ms": n}`, with `"client_id"` for a dynamically registered
 /// client.
 ///
@@ -191,7 +183,7 @@ impl TokenKind {
 pub struct OauthPlaintext {
     kind: TokenKind,
     plaintext: Secret<Value>,
-    /// A bound of the room of the parsed plaintext (`Marks::value_room` of the text it was
+    /// A bound of the room of the parsed plaintext ([`parsed_bound`] of the text it was
     /// parsed from, or the sum of the rooms of the values it was made of).
     room: usize,
 }
@@ -211,7 +203,7 @@ impl Credential {
 
     /// The length of the token in bytes: what a call holds for the credential of a request
     /// depends on it, the search of the response and the copies of the token the request
-    /// carries (`credential_share` of `api::forward`, `StreamCheck::memory_bound`).
+    /// carries.
     pub fn token_bytes(&self) -> usize {
         self.token.expose_secret().len()
     }
@@ -233,63 +225,22 @@ impl PkceVerifier {
     }
 }
 
-/// A provider response that the node does not hand on, because a value it would return
-/// contains a token (rule E4 of the egress policy). The call fails with `response_withheld`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Withheld;
-
-impl From<Withheld> for ProtocolError {
-    fn from(_: Withheld) -> Self {
-        ProtocolError::ResponseWithheld
-    }
-}
-
-/// Step 6 of the common front for the calls that use a token (`forward`, `refresh`,
-/// `revoke-token`): opens a record and takes it as a token record. The kinds `oauth` and
-/// `oauth_imported` are taken. A vault kind is `not_allowed`.
-pub fn open_record(
-    grant: &GrantView,
-    user_id: &str,
-    record: &Record,
-) -> Result<OauthRecord, ProtocolError> {
-    let (kind, plaintext) = open_for(grant, user_id, record)?;
-    let kind = TokenKind::of(kind).ok_or(ProtocolError::NotAllowed)?;
-    Ok(OauthRecord { kind, plaintext })
-}
-
-/// Opens the two records of `oauth/merge`. Both are of kind `oauth`: the refresh token of an
-/// imported record is not moved into a record the node issued. Both are opened before the
-/// kind of either is judged, so a record that does not open fails with its own code first.
-pub fn open_records(
-    grant: &GrantView,
-    user_id: &str,
-    record: &Record,
-    previous: &Record,
-) -> Result<(OauthRecord, OauthRecord), ProtocolError> {
-    let new = open_for(grant, user_id, record)?;
-    let old = open_for(grant, user_id, previous)?;
-    match (new, old) {
-        ((Kind::Oauth, new), (Kind::Oauth, old)) => Ok((
-            OauthRecord {
-                kind: TokenKind::Issued,
-                plaintext: new,
-            },
-            OauthRecord {
-                kind: TokenKind::Issued,
-                plaintext: old,
-            },
-        )),
-        _ => Err(ProtocolError::NotAllowed),
-    }
-}
-
 impl OauthRecord {
+    /// Takes the opened plaintext of a record of the kind `kind` as that of a token record.
+    /// `None` for a record of a kind that holds no token.
+    pub fn of(kind: Kind, plaintext: Secret<Vec<u8>>) -> Option<OauthRecord> {
+        Some(OauthRecord {
+            kind: TokenKind::of(kind)?,
+            plaintext,
+        })
+    }
+
     /// Parses the plaintext. A plaintext that is not a JSON object with a `token` object is
     /// [`Unusable::Invalid`]. A plaintext whose parsed form would take more room than
     /// [`TOKEN_OBJECT_ROOM_BYTES`] is [`Unusable::AboveBounds`]: the room is computed from
-    /// the bytes (`Marks::value_room`), and such a text is not parsed.
+    /// the bytes ([`parsed_bound`]), and such a text is not parsed.
     pub fn parse(&self) -> Result<OauthPlaintext, Unusable> {
-        let room = Marks::of(self.plaintext.expose_secret()).value_room();
+        let room = parsed_bound(self.plaintext.expose_secret());
         if room > TOKEN_OBJECT_ROOM_BYTES {
             return Err(Unusable::AboveBounds);
         }
@@ -354,6 +305,7 @@ impl OauthPlaintext {
     }
 
     /// A bound of the room of this parsed plaintext.
+    #[cfg(test)]
     pub fn room(&self) -> usize {
         self.room
     }
@@ -361,9 +313,8 @@ impl OauthPlaintext {
     /// `Ok` when no token of this plaintext is longer than `limits::TOKEN_BYTES`: the
     /// strings at `access_token`, `refresh_token` and `id_token` of the token object, at
     /// its top level and in the token place of `definition`, and the strings its injection
-    /// rules name. Those are the strings a call reads as tokens: `refresh` and
-    /// `revoke-token` send one to the provider, and the search of the public fields makes
-    /// the forms of each. A plaintext with a longer one is [`Unusable::AboveBounds`], and
+    /// rules name. Those are the strings a call reads as tokens: `refresh` and `revoke` send
+    /// one to the provider, and the search of the public fields makes the forms of each. A plaintext with a longer one is [`Unusable::AboveBounds`], and
     /// the node makes no copy of that string.
     pub fn within_bounds(&self, definition: &Definition) -> Result<(), Unusable> {
         let token = token_of(self.plaintext.expose_secret());
@@ -373,7 +324,7 @@ impl OauthPlaintext {
         }
     }
 
-    /// The plaintext after a refresh (protocol.md 8.3): the token of this plaintext with the
+    /// The plaintext after a refresh: the token of this plaintext with the
     /// response written over it, obtained at `obtained_ms`. It keeps the kind of this
     /// plaintext: the refreshed token of an imported record is still an imported one.
     pub fn refreshed(
@@ -393,7 +344,7 @@ impl OauthPlaintext {
         OauthPlaintext::from_parts(self.kind, merged, obtained_ms, client_id_of(old), room)
     }
 
-    /// The plaintext of a reconnect (protocol.md 8.3): this plaintext, with the refresh token
+    /// The plaintext `oauth/merge` makes: this plaintext, with the refresh token
     /// of `previous` when this one holds none.
     pub fn with_refresh_token_of(
         &self,
@@ -467,7 +418,7 @@ impl OauthPlaintext {
             .map(|client_id| Secret::new(client_id.to_string()))
     }
 
-    /// The public fields of the token (enclave.md 6.4, rule E4 of the egress policy).
+    /// The public fields of the token.
     ///
     /// `response` is the token response this plaintext was made from, when the call received
     /// one. When a value the node would return holds the string at `access_token`,
@@ -511,9 +462,9 @@ impl OauthPlaintext {
         Ok(fields)
     }
 
-    /// Creates the record of this plaintext under the user key of the grant, with the kind this
-    /// plaintext came from. This is the one place where a token leaves this module as a record
-    /// (sink K1).
+    /// Creates the record of this plaintext under the user key of the delegation `view`, for
+    /// the account and the key of that delegation, with the kind this plaintext came from.
+    /// This is the one place where a token leaves this module as a record.
     ///
     /// `None` for a plaintext a node would not read again: its text is longer than
     /// `limits::RECORD_PLAINTEXT_BYTES`, or takes more room than [`TOKEN_OBJECT_ROOM_BYTES`]
@@ -521,60 +472,47 @@ impl OauthPlaintext {
     /// node creates no record that it, or another node of its release, refuses to open.
     pub fn seal(
         &self,
-        grant: &GrantView,
+        view: &View,
         id: &[u8; 16],
         nonce: &[u8; 12],
-        user_id: &str,
         provider: &str,
     ) -> Option<Record> {
         let plaintext = Secret::new(to_json(self.plaintext.expose_secret()));
         let text = plaintext.expose_secret();
         if text.len() > limits::RECORD_PLAINTEXT_BYTES
-            || Marks::of(text).value_room() > TOKEN_OBJECT_ROOM_BYTES
+            || parsed_bound(text) > TOKEN_OBJECT_ROOM_BYTES
         {
             return None;
         }
-        Some(record::seal(
-            &grant.user_key,
+        Record::seal(
+            &view.user_key,
             id,
             nonce,
-            user_id,
-            &grant.key_id,
-            grant.custody,
+            &view.user_id,
+            &view.key_id,
             self.kind.kind(),
             provider,
             &plaintext,
-        ))
+        )
+        .ok()
+    }
+
+    /// True when this plaintext holds a refresh token: in the token place or at the top level.
+    pub fn has_refresh_token(&self, container: &str) -> bool {
+        refresh_token_of(token_of(self.plaintext.expose_secret()), container).is_some()
     }
 }
 
-/// The public fields of enclave.md 6.4:
+/// The public fields:
 /// `{"token": {the listed leaves}, "id_token_claims": {the listed claims}, "obtained_ms": n,
-/// "has_refresh_token": bool}`. Only [`OauthPlaintext::public_fields`] creates one, so every
-/// value in it passed rule E4.
+/// "has_refresh_token": bool}`. Only [`OauthPlaintext::public_fields`] creates one, so no
+/// value in it holds a token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PublicFields {
     token: Map<String, Value>,
     id_token_claims: Map<String, Value>,
     obtained_ms: u64,
     has_refresh_token: bool,
-}
-
-impl PublicFields {
-    /// The scope string among the public fields: the `scope` of the token place, else the
-    /// `scope` of the top level. Empty when the definition lists neither or the provider
-    /// returned none.
-    pub fn scope(&self, definition: &Definition) -> &str {
-        let nested = self
-            .token
-            .get(&definition.token_container)
-            .and_then(|place| place.get("scope"))
-            .and_then(Value::as_str)
-            .filter(|scope| !scope.is_empty());
-        nested
-            .or_else(|| self.token.get("scope").and_then(Value::as_str))
-            .unwrap_or_default()
-    }
 }
 
 #[expect(
@@ -687,7 +625,7 @@ fn json_body(pairs: &[(&str, Field<'_>)]) -> Secret<Vec<u8>> {
     Secret::new(to_json(object.expose_secret()))
 }
 
-/// Checks the authorization parameters a caller chose (enclave.md 5.5 step 2): every key is in
+/// Checks the authorization parameters a caller chose: every key is in
 /// `authorize.allowed`, every value is a string of at most 1,024 characters without control
 /// characters, and when the definition lists `scopes`, every requested scope is in that list.
 /// A violation is `not_allowed`.
@@ -720,7 +658,7 @@ pub fn check_params(
     Ok(checked)
 }
 
-/// Assembles the authorization address (enclave.md 5.5 step 5). The query parameters are in
+/// Assembles the authorization address. The query parameters are in
 /// this fixed order: `response_type=code`, `client_id`, `redirect_uri`, `state`, the PKCE
 /// challenge with `code_challenge_method=S256`, the fixed pairs of the definition, the
 /// `publishable_key` under `key_param`, and the caller's parameters sorted by key.
@@ -761,8 +699,7 @@ pub fn authorization_url(
 
 /// The client identifier of a token or revocation request.
 pub enum ClientId<'a> {
-    /// The identifier of the operator configuration, or the one the caller of `oauth/begin`
-    /// gave for a dynamically registered client.
+    /// The identifier the call carries.
     Configured(&'a str),
     /// The identifier a record holds for a dynamically registered client.
     Recorded(&'a Secret<String>),
@@ -818,8 +755,8 @@ fn outbound(
     OutboundRequest::new(destination, "POST", headers, OutboundBody::Secret(body))
 }
 
-/// Builds the token address request of enclave.md 6.3. The request goes to the token address
-/// of the definition and to no other address.
+/// Builds the request to the token address. The request goes to the token address of the
+/// definition and to no other address.
 ///
 /// Exchange body: `grant_type=authorization_code`, `code`, `redirect_uri`, the `code_verifier`
 /// when PKCE is used, the client authentication values, the fixed pairs. Refresh body:
@@ -895,7 +832,7 @@ pub fn token_request(
     Ok(outbound(definition.token_destination()?, headers, body))
 }
 
-/// Builds the revocation address request (enclave.md 5.7): a form body with `token` and
+/// Builds the request to the revocation address: a form body with `token` and
 /// `token_type_hint`, and the client authentication of the definition. `destination` is the
 /// revocation address of the definition ([`Definition::revoke_destination`]): the request goes
 /// there and to no other address.
@@ -933,7 +870,7 @@ pub fn revoke_request(
     outbound(destination, headers, form_body(&pairs))
 }
 
-/// The error word of a refused token request (rule E5 of the egress policy).
+/// The error word of a refused token request.
 ///
 /// The node reads the error string of the provider response and compares it with the list
 /// below. The value that leaves the node is an element of the list, `other` for a string that
@@ -948,9 +885,12 @@ impl ProviderError {
     /// The response carried an error string that the list does not hold.
     pub const OTHER: ProviderError = ProviderError("other");
 
-    /// The words a node hands on. The last one is a sentence with a space: the error text of
-    /// the token address of Link.
-    pub const VOCABULARY: [&'static str; 41] = [
+    /// The words a node hands on: the words of OAuth 2.0, and the words providers answer
+    /// with in their place when a refresh token no longer works or when they cannot serve a
+    /// request for a while. A caller tells a connection that needs a new authorization from
+    /// a passing failure by these words. The last one is a sentence with a space: the error
+    /// text of the token address of Link.
+    pub const VOCABULARY: [&'static str; 42] = [
         "invalid_request",
         "invalid_client",
         "invalid_grant",
@@ -958,6 +898,7 @@ impl ProviderError {
         "unsupported_grant_type",
         "invalid_scope",
         "access_denied",
+        "expired_token",
         "server_error",
         "temporarily_unavailable",
         "invalid_target",
@@ -1012,15 +953,18 @@ impl ProviderError {
     }
 }
 
-/// A refused or failed token address call: the HTTP status of the provider (0 for a transport
-/// failure or a timeout) and the error word of its response.
+/// A refused or failed request to a token address: the HTTP status of the provider (0 when no
+/// response arrived), the error word of its response, and whether the node began to send the
+/// request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TokenFailure {
     pub status: u16,
     pub error: ProviderError,
+    /// False when no byte of the request left the node.
+    pub sent: bool,
 }
 
-/// The error word of a provider response (enclave.md 5.7). The candidates are the error
+/// The error word of a provider response. The candidates are the error
 /// strings of the response, in this order: when the response is a JSON object, a string
 /// `error`; for an object `error` its string `code` and then its string `message`; and, when
 /// none of those is a non-empty string, the top-level string `code`. Each candidate is
@@ -1111,23 +1055,24 @@ fn inject_token<'a>(rule: &Inject, token: &'a Map<String, Value>) -> Option<&'a 
     })
 }
 
-/// Calls the token address and judges the response (enclave.md 6.3): success is status 200, a
+/// Sends a request to the token address and judges the response: success is status 200, a
 /// JSON object, a passed `ok_field` check and an `access_token` string in the token place.
+/// The node follows no redirection.
 ///
-/// The response body is a secret from the moment it was read. Of a refused call, only the
-/// status and the error word leave this function. The time limit of the call is the caller's:
-/// `oauth/complete` bounds the call with the time limit of a token address call
-/// (`Limits::token_timeout`), and `refresh` runs it on a task of its own that it waits for
-/// that long and lets go on until the late limit (enclave.md 5.7). The opening of the
-/// connection takes the time limit of a token address call as the budget of its attempts.
+/// The response body is a secret from the moment it was read. Of a refused request, only the
+/// status and the error word leave this function. The time limit of the request is the
+/// caller's: `oauth/complete` bounds this function with [`TOKEN_TIMEOUT`], and `refresh` runs
+/// it on a task of its own that it waits for that long and lets go on until its late limit.
+/// The opening of the connection takes [`TOKEN_TIMEOUT`] as the budget of its attempts.
 pub async fn call_token_address(
     node: &Node,
     definition: &Definition,
     request: OutboundRequest,
 ) -> Result<TokenResponse, TokenFailure> {
-    let transport = TokenFailure {
+    let failure = |sent| TokenFailure {
         status: 0,
         error: ProviderError::NONE,
+        sent,
     };
     let exchange = node
         .egress
@@ -1136,27 +1081,62 @@ pub async fn call_token_address(
             None,
             request,
             node.now_ms(),
-            node.limits.token_timeout,
+            TOKEN_TIMEOUT,
         )
         .await
-        .map_err(|_| transport)?;
+        .map_err(|error| {
+            failure(!matches!(
+                error,
+                EgressError::Invalid | EgressError::Unconnected
+            ))
+        })?;
     let status = exchange.status;
-    // The buffer of the response has its whole room from the start: the call holds the
-    // bytes of the longest response at the most while the response arrives, which is the
-    // share of the body budget it took for it.
     let body = exchange
-        .read_body_within(TOKEN_RESPONSE_LIMIT_BYTES)
+        .read_body(TOKEN_RESPONSE_LIMIT_BYTES)
         .await
         .map(Secret::new)
-        .map_err(|_| transport)?;
+        .map_err(|_| failure(true))?;
     judge_token_response(definition, status, &body)
+}
+
+/// True when at most `most` arrays and objects of the JSON text `text` stand inside one
+/// another. The text is read without parsing it: the brackets outside its strings are
+/// counted.
+fn nested_within(text: &[u8], most: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for byte in text {
+        if in_string {
+            match (escaped, byte) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > most {
+                    return false;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Judges the response of a token address, and makes of a response it takes what a node
 /// keeps of it ([`kept_of`]).
 ///
 /// A node takes a response within its bounds only. A response whose parsed form would take
-/// more room than [`TOKEN_RESPONSE_ROOM_BYTES`] is not parsed. A response with a token of
+/// more room than [`TOKEN_RESPONSE_ROOM_BYTES`], or with more than [`TOKEN_RESPONSE_DEPTH`]
+/// arrays and objects inside one another, is not parsed. A response with a token of
 /// more than `limits::TOKEN_BYTES` bytes is not taken, and neither is one whose kept part
 /// would take more room than a token object may take ([`TOKEN_OBJECT_ROOM_BYTES`]). Each is
 /// a failure with the status of the provider and no error word, like a response that is no
@@ -1170,8 +1150,11 @@ fn judge_token_response(
     let unread = TokenFailure {
         status,
         error: ProviderError::NONE,
+        sent: true,
     };
-    if Marks::of(body.expose_secret()).value_room() > TOKEN_RESPONSE_ROOM_BYTES {
+    if parsed_bound(body.expose_secret()) > TOKEN_RESPONSE_ROOM_BYTES
+        || !nested_within(body.expose_secret(), TOKEN_RESPONSE_DEPTH)
+    {
         return Err(unread);
     }
     let Ok(parsed) = serde_json::from_slice::<Value>(body.expose_secret()) else {
@@ -1181,6 +1164,7 @@ fn judge_token_response(
     let failure = TokenFailure {
         status,
         error: provider_error(response.expose_secret()),
+        sent: true,
     };
     let Some(object) = response.expose_secret().as_object() else {
         return Err(failure);
@@ -1197,7 +1181,7 @@ fn judge_token_response(
     let places: Vec<&[&str]> = paths.iter().map(Vec::as_slice).collect();
     let kept = Secret::new(Value::Object(kept_of(object, &places)));
     let text = Secret::new(to_json(kept.expose_secret()));
-    let room = Marks::of(text.expose_secret()).value_room();
+    let room = parsed_bound(text.expose_secret());
     if room > TOKEN_OBJECT_ROOM_BYTES {
         return Err(unread);
     }
@@ -1278,7 +1262,7 @@ fn kept_elements(elements: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// The refresh rule of protocol.md 8.3: the old token with the keys of the response written
+/// The refresh rule: the old token with the keys of the response written
 /// over it. A response without `scope` keeps the old value, and a response without
 /// `expires_in` removes that key. For a provider with a `token_container`, the `access_token`,
 /// `refresh_token` and `expires_in` of the response are written into that place.
@@ -1337,7 +1321,7 @@ fn merge_refresh(
     merged
 }
 
-/// The reconnect rule of protocol.md 8.3: a new token without a `refresh_token` takes the
+/// The rule of `oauth/merge`: a new token without a `refresh_token` takes the
 /// `refresh_token` of the previous record, in the token place.
 fn merge_reconnect(new: &mut Map<String, Value>, previous: &Map<String, Value>, container: &str) {
     if refresh_token_of(new, container).is_some() {
@@ -1358,8 +1342,8 @@ fn merge_reconnect(new: &mut Map<String, Value>, previous: &Map<String, Value>, 
     };
 }
 
-/// The value of a public field, when the response holds a value of its type within its limit
-/// (rule E4). A value of another type, an object, an array and a longer string are left out.
+/// The value of a public field, when the response holds a value of its type within its
+/// limit. A value of another type, an object, an array and a longer string are left out.
 fn public_leaf(field: &PublicField, value: &Value) -> Option<Value> {
     let fits = match (field.kind, value) {
         (FieldType::String, Value::String(text)) => field.max.is_some_and(|max| text.len() <= max),
@@ -1418,7 +1402,7 @@ fn public_claims(fields: &[PublicField], token: &Map<String, Value>) -> Map<Stri
         .and_then(Value::as_str)
         .and_then(|jwt| jwt.split('.').nth(1))
         .and_then(|part| URL_SAFE_NO_PAD.decode(part.trim_end_matches('=')).ok())
-        .filter(|bytes| Marks::of(bytes).value_room() <= TOKEN_OBJECT_ROOM_BYTES)
+        .filter(|bytes| parsed_bound(bytes) <= TOKEN_OBJECT_ROOM_BYTES)
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     if let Some(Value::Object(body)) = body {
         for field in fields {
@@ -1485,11 +1469,10 @@ fn carries_any(fields: &Map<String, Value>, tokens: &[&str], forms: &Forms) -> b
 pub mod tests {
     use super::*;
     use crate::egress::HeaderText;
-    use crate::providers::Definitions;
     use serde_json::json;
 
     fn definition(name: &str) -> Definition {
-        Definitions::embedded().get(name).unwrap().clone()
+        crate::testing::definitions().get(name).unwrap().clone()
     }
 
     fn object(value: Value) -> Map<String, Value> {
@@ -1530,24 +1513,14 @@ pub mod tests {
 
     /// A plaintext of kind `oauth` with the given token object, obtained at 77.
     fn issued(token: Value) -> OauthPlaintext {
-        let room = Marks::of(&to_json(&token)).value_room();
+        let room = parsed_bound(&to_json(&token));
         OauthPlaintext::from_parts(TokenKind::Issued, object(token), 77, None, room)
     }
 
     /// The response of a token address that the node took: the object `response`.
     fn answered(response: Value) -> TokenResponse {
-        let room = Marks::of(&to_json(&response)).value_room();
+        let room = parsed_bound(&to_json(&response));
         TokenResponse(Secret::new(response), room)
-    }
-
-    /// Public fields without a value, for the tests of other modules that need the type.
-    pub fn empty_public_fields() -> PublicFields {
-        PublicFields {
-            token: Map::new(),
-            id_token_claims: Map::new(),
-            obtained_ms: 0,
-            has_refresh_token: false,
-        }
     }
 
     fn public(definition: &Definition, token: Value) -> Value {
@@ -1893,7 +1866,7 @@ pub mod tests {
     #[test]
     fn the_provider_error_is_a_word_of_the_closed_vocabulary() {
         let word = |response: Value| provider_error(&response).as_str();
-        // The error string is read by the rule of enclave.md 5.7.
+        // The error string is read from `error` first and from the top-level `code` last.
         assert_eq!(
             word(json!({"error": "invalid_grant", "error_description": "x"})),
             "invalid_grant"
@@ -1963,7 +1936,7 @@ pub mod tests {
             assert_eq!(word(json!({"error": listed})), listed);
             assert!(!listed.is_empty() && listed != "other");
         }
-        assert_eq!(ProviderError::VOCABULARY.len(), 41);
+        assert_eq!(ProviderError::VOCABULARY.len(), 42);
         assert_eq!(ProviderError::NONE.as_str(), "");
         assert_eq!(ProviderError::OTHER.as_str(), "other");
     }
@@ -1983,6 +1956,7 @@ pub mod tests {
             Err(TokenFailure {
                 status: 400,
                 error: ProviderError("invalid_grant"),
+                sent: true,
             })
         );
         assert_eq!(
@@ -1990,6 +1964,7 @@ pub mod tests {
             Err(TokenFailure {
                 status: 400,
                 error: ProviderError::OTHER,
+                sent: true,
             })
         );
         assert_eq!(
@@ -1997,6 +1972,7 @@ pub mod tests {
             Err(TokenFailure {
                 status: 502,
                 error: ProviderError::NONE,
+                sent: true,
             })
         );
         // A 200 response without an access token is a failure.
@@ -2005,6 +1981,7 @@ pub mod tests {
             Err(TokenFailure {
                 status: 200,
                 error: ProviderError::NONE,
+                sent: true,
             })
         );
         assert_eq!(judge(200, r#"{"access_token":"ya29.a"}"#), Ok(()));
@@ -2020,6 +1997,7 @@ pub mod tests {
             Err(TokenFailure {
                 status: 200,
                 error: ProviderError("invalid_code"),
+                sent: true,
             })
         );
     }
@@ -2213,7 +2191,6 @@ pub mod tests {
             "scope": "bot:scope",
         });
         let fields = issued(token).public_fields(&slack, None).unwrap();
-        assert_eq!(fields.scope(&slack), "chat:write");
         let public = serde_json::to_value(&fields).unwrap();
         assert_eq!(
             public["token"],
@@ -2531,12 +2508,12 @@ pub mod tests {
     fn a_plaintext_is_parsed_within_the_room_of_a_token_object() {
         let plaintext = |token: Value| to_json(&json!({"token": token, "obtained_ms": 1}));
         // The room of a parsed plaintext is the room of its text: for a text of 56 bytes with
-        // two objects and one comma, its bytes and a quarter, 512 bytes for each object, 448
-        // for the comma, and 1,024.
+        // two objects and one comma, its bytes, 512 bytes for each object and 448 for the
+        // comma.
         let small = plaintext(json!({"access_token": "ya29.access"}));
         assert_eq!(small.len(), 56);
         let parsed = opened(&small).parse().unwrap();
-        assert_eq!(parsed.room(), 56 + 14 + 2 * 512 + 448 + 1024);
+        assert_eq!(parsed.room(), 56 + 2 * 512 + 448);
         // A plaintext that is no token object.
         for text in [
             &b"[]"[..],
@@ -2550,12 +2527,12 @@ pub mod tests {
         // the room of a token object, and is not parsed above it: 400 arrays in 1,700 bytes
         // of text take more.
         let within = plaintext(of_many_values(200));
-        let room = Marks::of(&within).value_room();
+        let room = parsed_bound(&within);
         assert!(room <= TOKEN_OBJECT_ROOM_BYTES, "{room}");
         assert_eq!(opened(&within).parse().unwrap().room(), room);
         let above = plaintext(of_many_values(400));
         assert!(above.len() < 2000, "{}", above.len());
-        assert!(Marks::of(&above).value_room() > TOKEN_OBJECT_ROOM_BYTES);
+        assert!(parsed_bound(&above) > TOKEN_OBJECT_ROOM_BYTES);
         assert_eq!(opened(&above).parse().err(), Some(Unusable::AboveBounds));
         // The room is judged before the text is parsed: a text above it that is no JSON text
         // is above the bounds, not invalid.
@@ -2622,15 +2599,13 @@ pub mod tests {
         let unread = Err(TokenFailure {
             status: 200,
             error: ProviderError::NONE,
+            sent: true,
         });
         let longest = "t".repeat(limits::TOKEN_BYTES);
         let longer = format!("{longest}t");
         // The room of a response the node took is the room of its text.
         let response = json!({"access_token": longest, "refresh_token": longest});
-        assert_eq!(
-            judge(&response),
-            Ok(Marks::of(&to_json(&response)).value_room())
-        );
+        assert_eq!(judge(&response), Ok(parsed_bound(&to_json(&response))));
         // A token of one byte more: the response is not taken.
         for key in TOKEN_KEYS {
             let mut response = json!({"access_token": "ya29.access"});
@@ -2644,25 +2619,35 @@ pub mod tests {
         assert_eq!(judge(&of_many_values(400)), unread);
         let many = of_many_values(2_000);
         assert!(to_json(&many).len() < 10_000);
-        assert!(Marks::of(&to_json(&many)).value_room() > TOKEN_RESPONSE_ROOM_BYTES);
+        assert!(parsed_bound(&to_json(&many)) > TOKEN_RESPONSE_ROOM_BYTES);
         assert_eq!(judge(&many), unread);
-        // That holds also for a response of which the node would keep no more than a token
-        // object may take: 127 strings of 8,193 bytes, which a node does not keep, and 560
-        // further elements.
+        // A response of the longest length whose kept part is what a token object may take
+        // is parsed and taken: 127 strings of 8,193 bytes, which a node does not keep, and
+        // 560 further elements.
         let mut elements = vec![json!("l".repeat(8193)); 127];
         elements.extend(vec![json!(0); 560]);
         let response = json!({"access_token": "ya29.access", "more": elements});
         let kept = json!({"access_token": "ya29.access", "more": vec![json!(0); 560]});
         assert!(to_json(&response).len() <= TOKEN_RESPONSE_LIMIT_BYTES);
-        assert!(Marks::of(&to_json(&response)).value_room() > TOKEN_RESPONSE_ROOM_BYTES);
-        assert!(Marks::of(&to_json(&kept)).value_room() <= TOKEN_OBJECT_ROOM_BYTES);
-        assert_eq!(judge(&response), unread);
+        assert!(parsed_bound(&to_json(&response)) <= TOKEN_RESPONSE_ROOM_BYTES);
+        assert_eq!(judge(&response), Ok(parsed_bound(&to_json(&kept))));
+        // More than 32 arrays and objects inside one another: the response is not parsed.
+        let mut nested = json!("x");
+        for _ in 0..32 {
+            nested = json!([nested]);
+        }
+        assert_eq!(
+            judge(&json!({"access_token": "ya29.access", "more": nested})),
+            unread
+        );
         // A long string that is no token is no reason of a failure: the response is taken
         // without it, and its room is that of what the node keeps of it.
         let response = json!({"access_token": "ya29.access", "workspace_icon": "i".repeat(40_000)});
         assert_eq!(
             judge(&response),
-            Ok(Marks::of(&to_json(&json!({"access_token": "ya29.access"}))).value_room())
+            Ok(parsed_bound(&to_json(
+                &json!({"access_token": "ya29.access"})
+            )))
         );
         // So is a response of the longest length a node reads that is one such string, with
         // tokens of the longest length a node handles.
@@ -2772,16 +2757,17 @@ pub mod tests {
 
     #[test]
     fn a_node_creates_no_record_it_would_not_read() {
-        let grant = GrantView {
+        let view = View {
             key_id: "0123456789abcdef".to_string(),
+            user_id: "user-1".to_string(),
             sign_pk: [1; 32],
             log_pk: [2; 32],
-            custody: credential_enclave_protocol::keys::Custody::Enclave,
             user_key: Secret::new([3; 32]),
-            revoke_serial: 0,
+            name_key: Secret::new([6; 32]),
+            instance: 1,
         };
         let sealed = |plaintext: &OauthPlaintext| {
-            plaintext.seal(&grant, &[4; 16], &[5; 12], "user-1", "google_workspace")
+            plaintext.seal(&view, &[4; 16], &[5; 12], "google_workspace")
         };
         // The plaintext of a record is at most 65,536 bytes: a string of the token object
         // that is no token fills it.

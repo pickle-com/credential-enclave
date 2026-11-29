@@ -28,8 +28,9 @@
 #
 # egress/secret-access.tsv holds one line per function, with five columns separated by tabs:
 # file, function, uses, use, note. The first three are what this script prints. `use` says by
-# which of the cases a secret leaves a node the function sends what it read, or that it
-# computes with it inside the node. `note` says what the function does with what it read.
+# which of the cases a secret leaves a node the function sends what it read, that it computes
+# with it inside the node, or that a value that is no secret leaves in the clear. `note` says
+# what the function does with what it read.
 #
 #   record      a credential record: the ciphertext of a credential under the user key, which
 #               goes to the operator domain
@@ -51,6 +52,10 @@
 #   in-node     the bytes are used inside the node: the result is a secret again, a public key,
 #               a signature or a message authentication code, a ciphertext, a length, or the
 #               outcome of a check
+#   declassify  a value that depends on what was read leaves the node in the clear and is no
+#               secret: a part of an opened envelope or of a plaintext that is not the
+#               credential, a value a protocol publishes, or the outcome of a check that the
+#               answer of a call states. The note names the value
 
 set -euo pipefail
 
@@ -62,7 +67,7 @@ ACCESS_LIST="egress/secret-access.tsv"
 ACCESSOR="expose_secret"
 
 # The uses a line of the list can state.
-USES="record peer-node provider mail caller send-node bound-host log-store in-node"
+USES="record peer-node provider mail caller send-node bound-host log-store in-node declassify"
 
 # The line that defines the accessor: `fn expose_secret(`. A definition is not a use.
 DEFINITION="fn $ACCESSOR[(<]"

@@ -1,318 +1,298 @@
-//! Typed mail calls. A record is opened after the grant checks, and its plaintext is read and
-//! used after the log store confirmed the entry of the call.
+//! `POST /v4/mail/verify`, `POST /v4/mail/read` and `POST /v4/mail/submit`.
+//!
+//! A mail call signs in to the mail service of its record with the mail application password
+//! of that record. The record of the call is stored, and the setting of its key is read,
+//! before the node connects to the mail service, and the password of the record is read only
+//! after that.
+//!
+//! When the mail service answered the commands of a call, the call ends with the status 200
+//! and a word in `result` of its meta: `ok`, or what the service refused
+//! (`crate::mail::Refused`). A service the node could not reach, a connection that ended
+//! before an answer and bytes that are no answer are `provider_unreachable`. So a caller
+//! tells a mailbox that does not exist from a service that could not be reached, and does not
+//! send the same command again and again.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::header::CONTENT_LENGTH;
 use axum::response::Response;
-use credential_enclave_protocol::encoding::{b64u, to_json};
-use credential_enclave_protocol::log::EntryKind;
-use credential_enclave_protocol::{purpose, ProtocolError};
+use credential_enclave_protocol::encoding::to_json;
+use credential_enclave_protocol::record::Kind;
+use credential_enclave_protocol::ProtocolError;
 use hyper::body::Bytes;
-use serde_json::json;
-use sha2::{Digest, Sha256};
+use serde_json::{json, Value};
 
-use super::responses::forward_frame;
-use super::{invalid, read_body, record_of, request_share_of, respond, ApiError, JsonBody};
-use crate::frame::{self, META_LIMIT_BYTES};
-use crate::log_store;
-use crate::mail::{self, MailData, MailError, ReadMail, Share};
-use crate::mail_sessions::{Delegation, SessionKey};
-use crate::state::{events, lock, AccountLock, GrantState, Node};
+use super::forward::payload_of;
+use super::responses::{frame_response, Held, MailMeta};
+use super::{event, provider_of, record_of, respond_use, ApiError, FrameRequest, Use};
+use crate::mail::{
+    self, is_submission, AppPassword, MailData, MailError, ReadMail, Refused, CALL_TIMEOUT,
+    IMAP_ADDRESS, SMTP_ADDRESS,
+};
+use crate::mail_sessions::SessionKey;
+use crate::state::{Node, View};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Verify,
+    Read,
+    Submit,
+}
 
 pub async fn verify(State(node): State<Arc<Node>>, request: Request) -> Response {
-    call(node, request, "verify").await
+    let outcome = called(&node, request, Operation::Verify).await;
+    respond_use(&node, outcome)
 }
+
 pub async fn read(State(node): State<Arc<Node>>, request: Request) -> Response {
-    call(node, request, "read").await
+    let outcome = called(&node, request, Operation::Read).await;
+    respond_use(&node, outcome)
 }
+
 pub async fn submit(State(node): State<Arc<Node>>, request: Request) -> Response {
-    call(node, request, "submit").await
+    let outcome = called(&node, request, Operation::Submit).await;
+    respond_use(&node, outcome)
 }
 
-async fn call(node: Arc<Node>, request: Request, operation: &'static str) -> Response {
-    respond(
-        match tokio::time::timeout(mail::CALL_TIMEOUT, run(&node, request, operation)).await {
-            Ok(result) => result,
-            Err(_) => Err(ProtocolError::Timeout.into()),
-        },
-    )
-}
-
-fn admission_error(error: tokio::sync::TryAcquireError) -> ApiError {
+/// The failure of a mail call that ended without an answer of the mail service.
+fn failure_of(error: MailError) -> Result<Refused, ApiError> {
     match error {
-        tokio::sync::TryAcquireError::NoPermits => ProtocolError::CapacityUnavailable.into(),
-        tokio::sync::TryAcquireError::Closed => ApiError::internal(),
+        MailError::Refused(refused) => Ok(refused),
+        MailError::Unreachable { used: false } => Err(ProtocolError::ProviderUnreachable.into()),
+        MailError::Unreachable { used: true } => {
+            Err(ApiError::from(ProtocolError::ProviderUnreachable).used())
+        }
+        MailError::TooLarge => Err(ApiError::from(ProtocolError::TooLarge).used()),
+        MailError::Memory(refusal) => Err(ApiError::from(refusal).used()),
+        MailError::OutcomeUnknown => Err(ApiError::from(ProtocolError::OutcomeUnknown).used()),
     }
 }
 
-/// The part of the share of the body budget of a mail call that does not follow its protocol
-/// input, without its request frame (`mail::Share`). The share of a call is what the call
-/// holds in memory at once:
-///
-/// | operation | taken before the request frame is read | taken as the protocol input arrives |
-/// | --- | --- | --- |
-/// | verify | the frame, `CALL_BYTES`, the input bounds of its IMAP connection and of its SMTP connection | nothing |
-/// | read: folders, search | the frame, `CALL_BYTES` | 6 bytes per byte of IMAP input (bound: 4 MiB) |
-/// | read: read | the frame, `CALL_BYTES` | 2 bytes per byte of IMAP input (bound: the body limit + 1 MiB) |
-/// | submit | the frame (the payload is part of it), `CALL_BYTES`, the input bound of its SMTP connection | nothing |
-///
-/// The frame is taken by its declared length (the frame limit when none is declared) and by
-/// its length once it was read. With the frame read, every call takes the share of its
-/// request as well (a bound of its parsed meta and of what it makes of it, computed from the
-/// bytes of the meta before they are parsed: `Marks::request_share`), without waiting, and
-/// holds it to its end. A verification and a submission take the whole of their share here,
-/// before a credential is opened: such a call never ends with `capacity_unavailable` after
-/// its entry was created. A read takes the second part while it reads, after its entry.
-fn fixed_share(operation: &str) -> usize {
-    match operation {
-        "verify" => mail::CALL_BYTES + mail::LOGIN_INPUT_BYTES + mail::SMTP_INPUT_BYTES,
-        "submit" => mail::CALL_BYTES + mail::SMTP_INPUT_BYTES,
-        _ => mail::CALL_BYTES,
-    }
-}
-
-/// The failure of a read whose input the body budget of the node had no room for. The entry
-/// of the call is on the chain, the call read from the mailbox and changed nothing in it, and
-/// nothing of what it read leaves.
-fn no_room_for_the_input() -> ApiError {
-    ApiError::with_message(
-        ProtocolError::CapacityUnavailable,
-        "the node has no room for the mail the call reads; the call changed nothing",
-    )
-}
-
-/// True while the delegation a call ran under is in force and the node is open, at this
-/// moment: the node is not closing, the grant of the account is within its time and is the
-/// grant of the signing public key the call ran under, and the account accepted no revoke
-/// since the call created its event. A kept session is taken, and a session is kept, only
-/// while this holds (`crate::mail_sessions`). It does not hold for an account the node
-/// halted (`Account::halt`), which has no grant: a call that asks for the lock here after a
-/// panic under it halts the account before it reads the state.
-fn in_force(node: &Node, account: &AccountLock, delegation: &Delegation) -> bool {
-    if node.closing.load(Ordering::SeqCst) {
-        return false;
-    }
-    let mut account = lock(account);
-    account.expire(node.now_ms());
-    account.revoke_serial == delegation.revoke_serial
-        && matches!(
-            account.grant(),
-            GrantState::Active(grant) if grant.sign_pk == delegation.sign_pk
-        )
-}
-
-async fn run(node: &Node, request: Request, operation: &str) -> Result<Response, ApiError> {
-    let _slot = node.forward_slots.try_acquire().map_err(admission_error)?;
-    let frame_limit = 4 + META_LIMIT_BYTES + node.limits.body_bytes;
-    let declared = request
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > frame_limit) {
-        return Err(ProtocolError::TooLarge.into());
-    }
-    // The same budget also admits HTTP forwarding; no separate unbounded mail pool exists.
-    // The call takes the share of its frame and its fixed share without waiting.
-    let fixed = fixed_share(operation);
-    let mut share = Share::admit(
-        &node.body_budget,
-        declared.unwrap_or(frame_limit).saturating_add(fixed),
-    )
-    .ok_or(ProtocolError::CapacityUnavailable)?;
-    let frame_bytes = Bytes::from(read_body(request, frame_limit).await?);
-    let (meta_bytes, payload) = frame::split(&frame_bytes)?;
-    // The frame is in memory: its share is its length. The meta is parsed under the share
-    // of the request (a bound of the parsed meta and of what the call makes of it, computed
-    // from its bytes), which the call holds to its end with the rest of its share.
-    let held = frame_bytes
-        .len()
-        .saturating_add(fixed)
-        .saturating_add(request_share_of(&meta_bytes)?);
-    drop(frame_bytes);
-    if !share.resize(held) {
-        return Err(ProtocolError::CapacityUnavailable.into());
-    }
-    let meta = JsonBody::of_meta(&meta_bytes)?;
-    drop(meta_bytes);
-    if payload.len() > node.limits.body_bytes {
-        return Err(ProtocolError::TooLarge.into());
-    }
-    let user = meta.user_id()?;
-    let record = record_of(&meta, "record")?;
-    let context = meta.context()?;
-    let params = meta.get("request").cloned().unwrap_or_else(|| json!({}));
-    let read_request = if operation == "read" {
-        Some(
-            serde_json::from_value::<ReadMail>(params.clone())
-                .map_err(|_| invalid("mail request"))?,
-        )
-    } else {
-        None
+/// The response of a call the mail service refused: the word, and no payload.
+fn refused(refused: Refused, log_item: String) -> Response {
+    let meta = MailMeta {
+        result: refused.word(),
+        log_item,
+        uid_validity: match refused {
+            Refused::MailboxChanged(validity) => Some(validity),
+            _ => None,
+        },
+        smtp_code: match refused {
+            Refused::Rejected(code) => Some(code),
+            _ => None,
+        },
     };
-    if let Some(read) = &read_request {
-        read.validate().map_err(|_| invalid("mail request"))?;
-    }
-    if operation == "verify" && params != json!({}) {
-        return Err(invalid("verify request"));
-    }
-    if operation == "submit"
-        && !params
-            .as_object()
-            .is_some_and(|p| p.len() == 1 && p.contains_key("recipients"))
-    {
-        return Err(invalid("submit request"));
-    }
-    let recipients: Vec<String> = if operation == "submit" {
-        serde_json::from_value(
-            params
-                .get("recipients")
-                .cloned()
-                .ok_or_else(|| invalid("recipients"))?,
-        )
-        .map_err(|_| invalid("recipients"))?
-    } else {
-        Vec::new()
-    };
-    if operation != "submit" && !payload.is_empty() {
-        return Err(invalid("mail payload"));
-    }
-    if operation == "submit" {
-        // The form of the submission. Whether its sender is the account of the record is
-        // judged after the entry: that answer depends on the content of the record.
-        mail::submission_sender(&recipients, &payload).map_err(|_| invalid("mail submission"))?;
-    }
+    let nothing: Held = Arc::new(());
+    frame_response(&meta, Vec::new(), nothing)
+}
 
-    node.ensure_open()?;
-    if node.log_store.id().is_none() {
-        return Err(ProtocolError::NotConfigured.into());
-    }
-    let account = node.account(user).ok_or(ProtocolError::GrantRequired)?;
-    log_store::admit(node, &account).await?;
-    // The record a kept session belongs to: its `id` and the hash of its ciphertext, both
-    // values of the caller. The record opens under the grant of the account below, so a call
-    // with this key carries the application password the session was authenticated with.
-    let session_key = SessionKey::of(user, &record);
-    let (opened, place, sign_pk, key_id, delegation) = {
-        let mut account = lock(&account);
-        node.ensure_open()?;
-        let now_ms = node.now_ms();
-        let grant = account.active(now_ms)?;
-        let delegation = Delegation::of(&grant);
-        // What is judged before the event is the same for every value the record can hold:
-        // the grant, the AEAD verification, and the kind and the provider of the record.
-        let opened = mail::open_record(&grant, user, &record)?;
-        let place = node.create_event(
-            &mut account,
-            user,
-            &grant.key_id,
-            &grant.log_pk,
-            now_ms,
-            EntryKind::Use,
-            events::mail_request(&record.id, operation, &params, &payload, context),
-        )?;
-        (opened, place, grant.sign_pk, grant.key_id, delegation)
-    };
-    let log = log_store::commit(node, user, &account, &[(place, true)])
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(ApiError::internal)?;
-    // The plaintext of the record is read only now, after the log store confirmed the entry
-    // that holds the event: an answer that depends on the content of the plaintext has an
-    // entry. A plaintext the call cannot use is `record_invalid` here: nothing goes to the
-    // provider, and the entry stays.
-    let credentials = opened.credentials()?;
-    let outcome = match operation {
-        "verify" => credentials.verify(node).await.map(|()| {
-            let identity = credentials.identity();
-            let statement = node.keys.sign(
-                purpose::STATEMENT,
-                &to_json(&json!({
-                    "v": 1, "type": "app_password_verified", "node": node.node,
-                    "user_id": user, "provider": "naver_mail", "record_id": record.id,
-                    "key_id": key_id, "sign_pk": b64u(&sign_pk),
-                    "ciphertext_sha256": b64u(&Sha256::digest(record.ct.as_bytes())),
-                    "identity": identity, "time_ms": node.now_ms(),
-                })),
-            );
-            MailData::Json(to_json(
-                &json!({"identity": identity, "node": node.node, "statement": statement}),
-            ))
+/// True while a kept connection may be taken, and a connection may be kept, for a read that
+/// ran under the delegation `view` looked at: that delegation is on this node, and the node
+/// did not begin to end.
+fn in_force(node: &Node, view: &View) -> bool {
+    !node.is_closing()
+        && node
+            .delegations
+            .holds(&view.key_id, view.instance, node.now_ms())
+}
+
+fn mail_event(
+    node: &Node,
+    record_id: &str,
+    context: &str,
+    action: &str,
+    address: (&str, u16),
+    recipients: usize,
+) -> Value {
+    event(
+        "mail_request",
+        node.now_ms(),
+        Some(record_id),
+        context,
+        json!({
+            "provider": mail::PROVIDER,
+            "action": action,
+            "host": address.0,
+            "port": address.1,
+            "recipients": recipients,
         }),
-        "read" => {
-            let read = read_request.as_ref().ok_or_else(|| invalid("request"))?;
-            let sessions = &node.egress.mail_sessions;
-            // The entry of this call is confirmed: the call may send its commands, over the
-            // session the node kept for this record or over a new one. A call takes a kept
-            // session only here, so no command goes over one for a call without an entry,
-            // and only while the delegation it ran under is in force.
-            let kept = match in_force(node, &account, &delegation) {
-                true => sessions.take(&log, &session_key, &delegation, node.now_ms()),
+    )
+}
+
+async fn called(
+    node: &Arc<Node>,
+    request: Request,
+    operation: Operation,
+) -> Result<Response, ApiError> {
+    // 1
+    let mut frame = FrameRequest::read(node, request).await?;
+    let user_id = frame.meta.user_id()?.to_string();
+    let context = frame.meta.context()?.to_string();
+    let call = Use::begin(node, &user_id, provider_of(&frame.meta, "record"))?;
+    frame.meta.attribute(&user_id)?;
+    let (payload, _payload_share) = payload_of(node, &user_id, &mut frame).await?;
+    let meta = frame.meta;
+    // 2
+    let invalid = || ApiError::invalid("request is missing or invalid");
+    let empty = json!({});
+    let request = meta.get("request").unwrap_or(&empty);
+    let asked = request.as_object().ok_or_else(invalid)?;
+    let mut read_request = None;
+    let mut recipients: Vec<String> = Vec::new();
+    match operation {
+        Operation::Verify => {
+            if !asked.is_empty() || !payload.is_empty() {
+                return Err(invalid());
+            }
+        }
+        Operation::Read => {
+            if !payload.is_empty() {
+                return Err(invalid());
+            }
+            read_request = Some(ReadMail::from_value(request).ok_or_else(invalid)?);
+        }
+        Operation::Submit => {
+            let listed = asked
+                .get("recipients")
+                .and_then(Value::as_array)
+                .filter(|_| asked.len() == 1)
+                .ok_or_else(invalid)?;
+            for address in listed {
+                recipients.push(address.as_str().ok_or_else(invalid)?.to_string());
+            }
+            if !is_submission(&recipients, &payload) {
+                return Err(invalid());
+            }
+        }
+    }
+    // 3 to 5
+    let record = record_of(&meta, "record")?;
+    drop(meta);
+    let (view, plaintext) = call.open(&record, &[Kind::AppPassword])?;
+    if record.provider != mail::PROVIDER {
+        return Err(ApiError::with_message(
+            ProtocolError::NotAllowed,
+            "the record is of no mail service of this node",
+        ));
+    }
+    // 6 to 9. A verification signs in at both addresses: its record holds one event for
+    // each.
+    let noted = |action: &str, address, recipients| {
+        mail_event(node, &record.id, &context, action, address, recipients)
+    };
+    let events = match (operation, &read_request) {
+        (Operation::Verify, _) => vec![
+            noted("verify", IMAP_ADDRESS, 0),
+            noted("verify", SMTP_ADDRESS, 0),
+        ],
+        (Operation::Submit, _) => vec![noted("submit", SMTP_ADDRESS, recipients.len())],
+        (Operation::Read, Some(read)) => vec![noted(read.action.as_str(), IMAP_ADDRESS, 0)],
+        (Operation::Read, None) => return Err(invalid()),
+    };
+    let log_item = call.record(&view, events).await?;
+    // 10
+    let password = AppPassword::of_plaintext(&plaintext)?;
+    drop(plaintext);
+    // 11. The time limit runs from here.
+    let (data, held): (Vec<u8>, Held) = match operation {
+        Operation::Verify => {
+            match tokio::time::timeout(CALL_TIMEOUT, password.verify(node, &user_id)).await {
+                Err(_) => return Err(ApiError::from(ProtocolError::Timeout).used()),
+                Ok(Err(failure)) => return Ok(refused(failure_of(failure)?, log_item)),
+                Ok(Ok(())) => {
+                    let nothing: Held = Arc::new(());
+                    (to_json(&json!({"identity": password.identity()})), nothing)
+                }
+            }
+        }
+        Operation::Submit => {
+            let sending = AtomicBool::new(false);
+            let sent = tokio::time::timeout(
+                CALL_TIMEOUT,
+                password.submit(node, &recipients, &payload, &sending),
+            )
+            .await;
+            let code = match sent {
+                // The node began to write the message and has no final reply: it does not
+                // know whether the message was sent.
+                Err(_) if sending.load(Ordering::SeqCst) => {
+                    return Err(ApiError::from(ProtocolError::OutcomeUnknown).used())
+                }
+                Err(_) => return Err(ApiError::from(ProtocolError::Timeout).used()),
+                Ok(Err(failure)) => return Ok(refused(failure_of(failure)?, log_item)),
+                Ok(Ok(code)) => code,
+            };
+            let meta = MailMeta {
+                result: "accepted",
+                log_item,
+                uid_validity: None,
+                smtp_code: Some(code),
+            };
+            let nothing: Held = Arc::new(());
+            return Ok(frame_response(&meta, Vec::new(), nothing));
+        }
+        Operation::Read => {
+            let read = read_request.as_ref().ok_or_else(invalid)?;
+            // The record of this call is stored and the setting of its key is read: the call
+            // may send its commands, over the connection the node kept for this record or
+            // over a new one.
+            let key = SessionKey::of(&record);
+            let sessions = &node.mail_sessions;
+            let kept = match in_force(node, &view) {
+                true => sessions.take(&key, view.instance, node.now_ms()),
                 false => {
-                    sessions.end(&session_key);
+                    sessions.end(&key);
                     None
                 }
             };
-            let (data, session) = credentials.read(node, read, kept, &mut share).await;
-            // The session of a call that ended in step is kept for the next call of the
-            // record, while the delegation is in force.
+            let done =
+                tokio::time::timeout(CALL_TIMEOUT, password.read(node, &user_id, read, kept)).await;
+            let Ok((data, session, held)) = done else {
+                return Err(ApiError::from(ProtocolError::Timeout).used());
+            };
+            // The connection of a read that ended in step is kept for the next read of the
+            // record, while the delegation is in place.
             if let Some(session) = session {
-                if in_force(node, &account, &delegation) {
-                    sessions.keep(session_key.clone(), delegation, session, node.now_ms());
+                match in_force(node, &view) {
+                    true => sessions.keep(key.clone(), view.instance, session, node.now_ms()),
+                    false => session.end(),
                 }
             }
-            data
+            let data = match data {
+                Ok(MailData::Json(bytes)) | Ok(MailData::Raw(bytes)) => bytes,
+                Err(failure) => {
+                    let refusal = failure_of(failure)?;
+                    if refusal == Refused::Login {
+                        // The service refuses the password of the record: no connection
+                        // that was signed in with it carries a further read.
+                        sessions.end(&key);
+                    }
+                    return Ok(refused(refusal, log_item));
+                }
+            };
+            let held: Held = match held {
+                Some(held) => Arc::new(held),
+                None => Arc::new(()),
+            };
+            (data, held)
         }
-        "submit" => credentials.submit(node, &recipients, &payload).await,
-        _ => return Err(invalid("operation")),
     };
-    if matches!(outcome, Err(MailError::Auth)) {
-        // The server refuses the application password of the record: no session that was
-        // authenticated with it carries a further call.
-        node.egress.mail_sessions.end(&session_key);
-    }
-    let (status, content_type, body) = match outcome {
-        Ok(MailData::Json(bytes)) => (200, "application/json", bytes),
-        Ok(MailData::Raw(bytes)) => (200, "message/rfc822", bytes),
-        Err(MailError::Auth) => (
-            401,
-            "application/json",
-            to_json(&json!({"code": "authentication_failed"})),
-        ),
-        Err(MailError::MailboxChanged) => (
-            409,
-            "application/json",
-            to_json(&json!({"code": "mailbox_changed"})),
-        ),
-        Err(MailError::Missing) => (
-            404,
-            "application/json",
-            to_json(&json!({"code": "message_not_found"})),
-        ),
-        Err(MailError::Invalid) => (
-            400,
-            "application/json",
-            to_json(&json!({"code": "invalid_mail_request"})),
-        ),
-        Err(MailError::TooLarge) => return Err(ProtocolError::TooLarge.into()),
-        Err(MailError::Capacity) => return Err(no_room_for_the_input()),
-        Err(MailError::Unavailable) => return Err(ProtocolError::ProviderUnreachable.into()),
-    };
-    if body.len() > node.limits.body_bytes {
-        return Err(ProtocolError::TooLarge.into());
-    }
     drop(payload);
-    // The check holds at most one more copy of the body: it runs under the share the input
-    // of the call took. The response frame then keeps the share of what it holds.
-    let response = credentials.check(
-        status,
-        vec![("content-type".into(), content_type.into())],
-        body,
-    )?;
-    let budget = share.settle(response.body_len().saturating_add(mail::CALL_BYTES));
-    Ok(forward_frame(response, Some(log), budget))
+    // What leaves is searched for the password of the record: the search reads the whole
+    // payload, so it runs off the threads that serve the calls.
+    let searched = tokio::task::spawn_blocking(move || password.check(data))
+        .await
+        .map_err(|_| ApiError::from(ProtocolError::ProviderUnreachable).used())?;
+    let payload =
+        searched.map_err(|withheld| ApiError::from(ProtocolError::from(withheld)).used())?;
+    let meta = MailMeta {
+        result: "ok",
+        log_item,
+        uid_validity: None,
+        smtp_code: None,
+    };
+    // The slot of the call is held until its response was written out.
+    let held: Held = Arc::new((call.into_slot(), held));
+    Ok(frame_response(&meta, vec![Bytes::from(payload)], held))
 }

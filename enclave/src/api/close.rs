@@ -1,30 +1,36 @@
-//! `POST /v1/close` (enclave.md 5.11): the orderly shutdown.
+//! `POST /v4/close`: the node begins to end. The host program sends it at a planned end.
 //!
-//! `close` raises the closing flag. From then on every command and every call that uses a
-//! credential is refused with `closing`, and the node creates no further entry for a call. A
-//! call that was in progress runs to its end. `peer/export` keeps working: the caller hands the
-//! delegations of the node on before the node ends.
-//!
-//! The shutdown signs nothing and drops nothing. An entry the log store confirmed is in the
-//! store, and its act may have taken place. An entry the store did not confirm is in the
-//! memory of the node and is gone with it: its act did not take place, and the absence of its
-//! object from the store says so.
+//! A planned end does not fail what a user is doing. A node that began to end takes no new
+//! call that uses a credential, no new authorization, no renew or set command and no
+//! transfer (`closing`). It finishes the calls it is processing, completes the authorizations
+//! it began (a user may be on the consent page of a provider), takes off commands and the
+//! calls that discard one-time values, and ends the signed-in IMAP connections it keeps. It
+//! does not move its delegations: they are on the other two nodes of the assignment of their
+//! accounts. A node does not take this back.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::response::Response;
 
-use super::json_ok;
 use super::responses::Closed;
+use super::{json_ok, respond, ApiError, JsonBody};
 use crate::state::Node;
 
-/// Starts the orderly shutdown. `accounts` is the number of accounts this node created an
-/// entry for.
-pub async fn close(State(node): State<Arc<Node>>) -> Response {
-    node.closing.store(true, Ordering::SeqCst);
-    json_ok(&Closed {
-        accounts: node.account_count(),
-    })
+pub async fn close(State(node): State<Arc<Node>>, request: Request) -> Response {
+    respond(closed(&node, request).await)
+}
+
+async fn closed(node: &Node, request: Request) -> Result<Response, ApiError> {
+    JsonBody::read(node, request).await?;
+    node.close();
+    node.mail_sessions.end_all();
+    Ok(json_ok(&Closed {
+        closing: true,
+        // The calls the node is processing, and the authorizations it began that no call
+        // completed yet: once both are 0 nothing of a user waits on this node. An
+        // authorization is gone 600 seconds after it began.
+        slots_in_use: node.limits.slots_in_use(),
+        pending_authorizations: node.authorizations.count(node.now_ms()),
+    }))
 }

@@ -1,12 +1,20 @@
-//! The call surface of a node (enclave.md sections 4 and 5): the router, the failure
-//! responses and the helpers every call shares.
+//! The calls of a node: the router, the role rule, the failure responses, and what the calls
+//! that use a credential share.
 //!
-//! The caller is the operator domain and is not trusted. A call succeeds with 200. A failure
-//! is a status of the table in enclave.md section 4 with the body
-//! `{"code": "<code of protocol.md section 11>", "message": "..."}`.
+//! A call is HTTP/1.1 and its path begins with `/v4/`. The caller is the operator domain and
+//! is not trusted: a node believes a delegation, a signature, the AEAD check of a credential
+//! record and a definition release that passed verification, and nothing else of a request.
+//!
+//! A call succeeds with the status 200. A failure is a status with the body
+//! `{"code": "...", "message": "...", "used": false}`. `used` tells the caller whether the
+//! node sent a byte that carries a credential out of itself in this call: a call that ended
+//! with `used` false can be sent to another node.
 
+use std::future::Future;
+use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::extract::{Request, State};
@@ -16,227 +24,717 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{on, MethodFilter, MethodRouter};
 use axum::Router;
-use credential_enclave_protocol::encoding::wipe_json;
-use credential_enclave_protocol::keys::Role;
-use credential_enclave_protocol::{is_valid_name, limits, ProtocolError};
-use hyper::body::Body as HttpBody;
+use credential_enclave_protocol::binding::{Binding, Role};
+use credential_enclave_protocol::encoding::{b64u_decode, wipe_json};
+use credential_enclave_protocol::record::{Kind, Record};
+use credential_enclave_protocol::secret::Secret;
+use credential_enclave_protocol::verification::{verify_node, Condition, Verifier};
+use credential_enclave_protocol::{is_valid_context, is_valid_name, ProtocolError, FORMAT};
+use hyper::body::{Body as HttpBody, Bytes, Incoming};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::{Instant, Sleep};
 use zeroize::Zeroizing;
 
-use crate::inbound;
-use crate::oauth::{ProviderError, Unusable, Withheld};
-use crate::platform::{Listener, PlatformError};
-use crate::providers::{ClientKind, Definition};
-use crate::room::Marks;
-use crate::state::{Node, OperatorConfig, ProviderCredentials};
-use credential_enclave_protocol::record::Record;
-use credential_enclave_protocol::subset::Subset;
+use crate::limits::{parsed_bound, Refusal, Reservation, Slot, REQUEST_BOUND_LIMIT_BYTES};
+use crate::oauth::ProviderError;
+use crate::platform::Listener;
+use crate::state::{count, lock, Boot, Node, NodeLock, View};
+use crate::store;
 
 mod attestation;
+mod boot;
+mod challenge;
 mod close;
-mod config;
-mod forward;
+pub mod commands;
+mod credentials;
+pub mod definitions;
+mod delegations;
+pub mod forward;
 mod forward_batch;
-mod grants;
 mod health;
-mod log_store;
+mod log_list;
 mod mail;
-mod messages;
-mod oauth;
-pub(crate) mod peer;
+pub mod oauth;
 mod refresh;
-mod release;
 pub mod responses;
 mod revoke;
-mod status;
-mod vault;
-mod vault_handoff;
-mod vault_send;
+mod transfer;
 
-#[cfg(test)]
-pub(crate) use forward::credential_share;
 pub use responses::json_ok;
 use responses::{json_error, ErrorBody};
 
-/// Body limit of a call whose body is JSON: 1 MiB.
-const JSON_BODY_LIMIT_BYTES: usize = 1024 * 1024;
+/// Longest JSON body of a call: 1 MiB.
+pub const JSON_BODY_LIMIT_BYTES: usize = 1024 * 1024;
+/// The time a request has to arrive whole, from the moment the node began to wait for it on
+/// its connection: 30 seconds. A caller that sends slowly does not hold a slot for longer.
+pub const REQUEST_LIMIT: Duration = Duration::from_secs(30);
+/// The longest time a write of a response waits for the caller to take a byte.
+const RESPONSE_STALL_LIMIT: Duration = Duration::from_secs(60);
+/// Pause between two attempts of a write that the peer of a connection did not take.
+const BLOCKED_WRITE_RETRY: Duration = Duration::from_secs(1);
+/// The bytes the HTTP connection of a caller holds in its read buffer before it stops
+/// reading. A request head the buffer cannot hold is answered with the status 431.
+const READ_BUFFER_BYTES: usize = 32 * 1024;
 
-/// The largest share of the body budget a call holds for its request
-/// (`Marks::request_share`): the share of the largest body, 64 MiB. A request whose share
-/// would be larger is `too_large`: it takes more room than a node gives one request, and
-/// the node does not parse it.
-pub(crate) const REQUEST_SHARE_LIMIT_BYTES: usize = limits::BODY_BYTES;
+/// The most connections from callers a node holds at once, whatever its memory.
+const CONNECTIONS_MAX: usize = 16_384;
+/// The fewest connections from callers a node holds at once, whatever its memory.
+const CONNECTIONS_MIN: usize = 64;
+/// What one connection from a caller can hold outside the bodies of its call: the receive
+/// queue of the socket (262,144 bytes for a vsock connection), the read buffer of the HTTP
+/// connection (twice [`READ_BUFFER_BYTES`]), and the socket, the task and the state of the
+/// connection (16 KiB).
+const CONNECTION_BYTES: u64 = 262_144 + 2 * READ_BUFFER_BYTES as u64 + 16 * 1024;
 
-/// The largest share of the command budget a call of a command (`attestation`, `messages`)
-/// holds for its request: 256 KiB. A command of an app and the nonce of an attestation are
-/// requests of a few kilobytes, whose shares are some tens of kibibytes. A request whose
-/// share would be larger is `too_large` and is not parsed.
-pub(crate) const COMMAND_SHARE_LIMIT_BYTES: usize = 256 * 1024;
+/// The connections from callers a node holds at once in a kernel with `memory_total` bytes of
+/// memory: an eighth of the memory divided by what one connection can hold, at least
+/// [`CONNECTIONS_MIN`] and at most [`CONNECTIONS_MAX`]. A kernel that exposes no memory size
+/// gives [`CONNECTIONS_MAX`].
+pub fn connections_for(memory_total: Option<u64>) -> usize {
+    let Some(memory_total) = memory_total else {
+        return CONNECTIONS_MAX;
+    };
+    usize::try_from(memory_total / 8 / CONNECTION_BYTES)
+        .unwrap_or(CONNECTIONS_MAX)
+        .clamp(CONNECTIONS_MIN, CONNECTIONS_MAX)
+}
 
-/// Longest time a call with a frame (`forward`, `forward/batch`, `vault/send`) waits to be
-/// admitted: for one of the places of the forward calls of the node, and for the shares of
-/// the body budget it takes before anything of it is recorded or sent (the share of the
-/// frame it reads, the share of its request, and the share of what it holds of its
-/// credential) (enclave.md section 8).
-#[cfg(not(test))]
-pub(crate) const ADMISSION_WAIT: Duration = Duration::from_secs(30);
-/// The tests of the node wait for a shorter time: a test that holds every place does not
-/// take 30 seconds.
-#[cfg(test)]
-pub(crate) const ADMISSION_WAIT: Duration = Duration::from_millis(400);
+/// A failed call. The code is one of the closed list of the protocol, the message is a fixed
+/// text of this source, and what a provider said is reduced to its HTTP status and a word of a
+/// closed list. A failure never carries a credential, a key, a body or an address.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub error: ProtocolError,
+    pub message: &'static str,
+    /// True when the node began to send a request that carries a credential.
+    pub used: bool,
+    /// `provider_status` and `provider_error` of a failed token request.
+    pub provider: Option<(u16, ProviderError)>,
+    /// `index` of a failure of `forward/batch`.
+    pub index: Option<usize>,
+    /// The failed condition of `peer_unverified`.
+    pub condition: Option<&'static str>,
+    /// The node ends the connection after this response.
+    pub close: bool,
+}
 
-/// Longest time a call with a JSON body waits to be admitted: for the shares it takes before
-/// anything of it is recorded or sent, the share of the body it reads and of its request
-/// (of the body budget, or of the command budget for a call of a command) and, for `refresh`
-/// and `oauth/complete`, the share of what the call holds of a token response (enclave.md
-/// section 8). The request of such a call is small, and its caller gives the call a few
-/// seconds: a call that is told within two seconds that the node has no room has done
-/// nothing, and its caller can ask another node before its own time limit ends the call.
-#[cfg(not(test))]
-pub(crate) const REQUEST_WAIT: Duration = Duration::from_secs(2);
-/// The tests of the node wait for a shorter time.
-#[cfg(test)]
-pub(crate) const REQUEST_WAIT: Duration = Duration::from_millis(200);
+fn message_of(error: ProtocolError) -> &'static str {
+    use ProtocolError::*;
+    match error {
+        InvalidRequest => "the request is malformed",
+        UnsupportedVersion => "the version is not one this node reads",
+        BadChallenge => "the challenge is unknown, expired or used",
+        BadSignature => "the signature does not verify",
+        UserMismatch => "the account is not the account of the call",
+        WrongNode => "the message names another node",
+        OpenFailed => "the envelope cannot be opened",
+        BadPeriod => "the delegation period is not 1 to 30 days",
+        NotAllowed => "the call is not allowed",
+        PeerUnverified => "the verification failed",
+        ProviderUnknown => "the definition release has no definition of the provider",
+        StateUnknown => "no authorization in progress for this state",
+        DefinitionsUnknown => "the node does not hold the definition release",
+        DelegationAbsent => "the node holds no delegation of the key",
+        KeyMismatch => "the key is not the key the authorization began with",
+        SettingChanged => "the setting of the key is not the one the command saw",
+        OneTimeAbsent => "the node holds no such one-time value",
+        TooLarge => "a body is above the limit",
+        RecordInvalid => "the record cannot be opened or used",
+        AccountLimit => "the account reached a limit of its own",
+        Internal => "the platform failed",
+        ExchangeFailed => "the provider gave no token for the code",
+        RefreshFailed => "the provider gave no token for the refresh",
+        ProviderUnreachable => "the provider cannot be reached",
+        ResponseWithheld => "the response was withheld",
+        OutcomeUnknown => "the node does not know whether the message was sent",
+        NotBooted => "the node has not received its boot values",
+        Closing => "the node is closing",
+        LogStoreUnavailable => "the log store did not confirm",
+        CapacityUnavailable => "the node cannot take the call now",
+        Timeout => "the time limit of the call passed",
+    }
+}
 
-/// The admission of a call: the shares of the body budget of the node it takes before
-/// anything of it is recorded or sent, and, for a call that takes one of the places of the
-/// forward calls of the node (`forward`, `forward/batch`, `vault/send`), that place. A call
-/// waits for them together for a bounded time, counted from the moment it began
-/// ([`ADMISSION_WAIT`] for a call with a frame, [`REQUEST_WAIT`] for a call with a JSON
-/// body), and ends with `capacity_unavailable` when it has not got them by then. It has read
-/// nothing of its body while it waits for the share of that body: a body enters memory only
-/// under its share of the budget. It has created no entry and sent nothing while it waits
-/// for any of them.
+impl From<ProtocolError> for ApiError {
+    fn from(error: ProtocolError) -> Self {
+        ApiError {
+            status: StatusCode::from_u16(error.status())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            error,
+            message: message_of(error),
+            used: false,
+            provider: None,
+            index: None,
+            condition: None,
+            close: false,
+        }
+    }
+}
+
+impl From<Refusal> for ApiError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Account => ProtocolError::AccountLimit.into(),
+            Refusal::Capacity => ProtocolError::CapacityUnavailable.into(),
+        }
+    }
+}
+
+impl From<crate::platform::PlatformError> for ApiError {
+    fn from(_: crate::platform::PlatformError) -> Self {
+        ProtocolError::Internal.into()
+    }
+}
+
+impl ApiError {
+    /// A failure with a message that says which part of the request is wrong.
+    pub fn with_message(error: ProtocolError, message: &'static str) -> ApiError {
+        ApiError {
+            message,
+            ..ApiError::from(error)
+        }
+    }
+
+    /// `invalid_request` for a named part of the request.
+    pub fn invalid(message: &'static str) -> ApiError {
+        ApiError::with_message(ProtocolError::InvalidRequest, message)
+    }
+
+    /// The same failure of a call that began to send a request that carries a credential.
+    pub fn used(mut self) -> ApiError {
+        self.used = true;
+        self
+    }
+
+    /// A failed token request, with the status of the provider (0 without a response) and the
+    /// error word of its response.
+    pub fn provider(error: ProtocolError, status: u16, word: ProviderError) -> ApiError {
+        ApiError {
+            provider: Some((status, word)),
+            ..ApiError::from(error)
+        }
+    }
+
+    /// `peer_unverified` with the name of the condition that failed. The name is no secret.
+    pub fn unverified(condition: &'static str) -> ApiError {
+        ApiError {
+            condition: Some(condition),
+            ..ApiError::from(ProtocolError::PeerUnverified)
+        }
+    }
+
+    /// The same failure, naming the request of a `forward/batch` call it is about.
+    pub fn indexed(mut self, index: usize) -> ApiError {
+        self.index = Some(index);
+        self
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        json_error(
+            self.status,
+            &ErrorBody {
+                code: self.error.code(),
+                message: self.message,
+                used: self.used,
+                provider_status: self.provider.map(|(status, _)| status),
+                provider_error: self.provider.map(|(_, word)| word.as_str()),
+                index: self.index,
+                condition: self.condition,
+            },
+            self.close,
+        )
+    }
+}
+
+/// Turns the outcome of a call into its response.
+pub fn respond(outcome: Result<Response, ApiError>) -> Response {
+    outcome.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// Turns the outcome of a call that uses a credential into its response, and counts how the
+/// call ended.
+pub fn respond_use(node: &Node, outcome: Result<Response, ApiError>) -> Response {
+    let counts = &node.counts;
+    match &outcome {
+        Ok(_) => count(&counts.calls_succeeded),
+        Err(failure) => match failure.error {
+            ProtocolError::DelegationAbsent => count(&counts.calls_delegation_absent),
+            ProtocolError::CapacityUnavailable => count(&counts.calls_refused_capacity),
+            ProtocolError::AccountLimit => count(&counts.calls_account_limit),
+            ProtocolError::DefinitionsUnknown => count(&counts.calls_definitions_unknown),
+            _ => {}
+        },
+    }
+    respond(outcome)
+}
+
+/// Which nodes answer a call. One node program runs in three roles, and a node answers the
+/// calls of its role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Of {
+    /// A call a node of every role answers, also before it received its boot values:
+    /// `health` and `boot`.
+    Unbooted,
+    /// A call a node of every role answers once it received its boot values.
+    EveryRole,
+    /// A call a node that holds delegations answers: the call role and the reserve role. A
+    /// node of the send role refuses it, so no call puts a user key into such a node.
+    Holding,
+    /// A call that opens or creates a credential record or uses a one-time value. A node of
+    /// the call role answers it, and no other node: the bytes a provider or a mail service
+    /// sent do not reach a node of the reserve role.
+    Use,
+    /// The call of the send role.
+    Send,
+}
+
+/// What a node that began to end does with a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closing {
+    /// The node answers the call as before.
+    Answered,
+    /// The node answers `closing`.
+    Refused,
+}
+
+/// One call of a node: its path, the roles that answer it, what a node that began to end does
+/// with it, and its handler.
+pub struct Route {
+    path: &'static str,
+    of: Of,
+    closing: Closing,
+    handler: MethodRouter<Arc<Node>>,
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "runs once at the start of the node, for the rows of the table of `routes`: every \
+              method of the table is GET or POST, and no input of a call reaches this place"
+)]
+pub fn route<H, T>(
+    method: Method,
+    path: &'static str,
+    of: Of,
+    closing: Closing,
+    handler: H,
+) -> Route
+where
+    H: axum::handler::Handler<T, Arc<Node>>,
+    T: 'static,
+{
+    let filter = MethodFilter::try_from(method).expect("a route method is GET or POST");
+    Route {
+        path,
+        of,
+        closing,
+        handler: on(filter, handler),
+    }
+}
+
+/// Every call of a node: its method, its path, the roles that answer it, what a node that
+/// began to end does with it, and its handler. `commands` and `oauth/complete` are answered
+/// by a node that began to end and decide inside: such a node takes an off command and
+/// completes an authorization it began.
+fn routes() -> Vec<Route> {
+    use Closing::{Answered, Refused};
+    let (get, post) = (Method::GET, Method::POST);
+    vec![
+        route(
+            get.clone(),
+            "/v4/health",
+            Of::Unbooted,
+            Answered,
+            health::health,
+        ),
+        route(post.clone(), "/v4/boot", Of::Unbooted, Refused, boot::boot),
+        route(
+            get,
+            "/v4/attestation",
+            Of::EveryRole,
+            Answered,
+            attestation::attestation,
+        ),
+        route(
+            post.clone(),
+            "/v4/log-store/credentials",
+            Of::Holding,
+            Refused,
+            credentials::credentials,
+        ),
+        route(
+            post.clone(),
+            "/v4/challenge",
+            Of::Holding,
+            Answered,
+            challenge::challenge,
+        ),
+        route(
+            post.clone(),
+            "/v4/commands",
+            Of::Holding,
+            Answered,
+            commands::commands,
+        ),
+        route(
+            post.clone(),
+            "/v4/delegations/query",
+            Of::Holding,
+            Refused,
+            delegations::query,
+        ),
+        route(
+            post.clone(),
+            "/v4/log/list",
+            Of::Holding,
+            Refused,
+            log_list::list,
+        ),
+        route(
+            post.clone(),
+            "/v4/transfer/give",
+            Of::Holding,
+            Refused,
+            transfer::give,
+        ),
+        route(
+            post.clone(),
+            "/v4/transfer/take",
+            Of::Holding,
+            Refused,
+            transfer::take,
+        ),
+        route(
+            post.clone(),
+            "/v4/fill/complete",
+            Of::Holding,
+            Refused,
+            transfer::fill_complete,
+        ),
+        route(
+            post.clone(),
+            "/v4/definitions",
+            Of::Use,
+            Refused,
+            definitions::definitions,
+        ),
+        route(
+            post.clone(),
+            "/v4/oauth/begin",
+            Of::Use,
+            Refused,
+            oauth::begin,
+        ),
+        route(
+            post.clone(),
+            "/v4/oauth/complete",
+            Of::Use,
+            Answered,
+            oauth::complete,
+        ),
+        route(
+            post.clone(),
+            "/v4/oauth/merge",
+            Of::Use,
+            Refused,
+            oauth::merge,
+        ),
+        route(
+            post.clone(),
+            "/v4/refresh",
+            Of::Use,
+            Refused,
+            refresh::refresh,
+        ),
+        route(post.clone(), "/v4/revoke", Of::Use, Refused, revoke::revoke),
+        route(
+            post.clone(),
+            "/v4/forward",
+            Of::Use,
+            Refused,
+            forward::forward,
+        ),
+        route(
+            post.clone(),
+            "/v4/forward/batch",
+            Of::Use,
+            Refused,
+            forward_batch::forward_batch,
+        ),
+        route(
+            post.clone(),
+            "/v4/mail/verify",
+            Of::Use,
+            Refused,
+            mail::verify,
+        ),
+        route(post.clone(), "/v4/mail/read", Of::Use, Refused, mail::read),
+        route(
+            post.clone(),
+            "/v4/mail/submit",
+            Of::Use,
+            Refused,
+            mail::submit,
+        ),
+        route(post, "/v4/close", Of::EveryRole, Answered, close::close),
+    ]
+    .into_iter()
+    .chain(crate::vault::routes())
+    .collect()
+}
+
+/// The rule every call passes before its handler reads anything of the request body: the node
+/// received its boot values, its role answers the call, and it did not begin to end.
+fn admit(node: &Node, of: Of, closing: Closing) -> Result<(), ApiError> {
+    if of != Of::Unbooted {
+        let Some(boot) = node.boot() else {
+            return Err(ProtocolError::NotBooted.into());
+        };
+        let answered = match (of, boot.values.role) {
+            (Of::Unbooted | Of::EveryRole, _) => true,
+            (Of::Holding, role) => role.holds_delegations(),
+            (Of::Use, role) => role == Role::Call,
+            (Of::Send, role) => role == Role::Send,
+        };
+        if !answered {
+            return Err(ApiError::with_message(
+                ProtocolError::NotAllowed,
+                "a node of this role does not answer the call",
+            ));
+        }
+    }
+    if closing == Closing::Refused && node.is_closing() {
+        return Err(ProtocolError::Closing.into());
+    }
+    Ok(())
+}
+
+/// The moment up to which the request of a call has to arrive whole.
+#[derive(Clone, Copy)]
+pub struct Deadline(pub Instant);
+
+/// The router of every call. Each call passes [`admit`] before its handler runs. A path that
+/// is not defined is answered with the status 404 and a method a path does not accept with
+/// 405, both with the code `invalid_request`.
+pub fn router(node: Arc<Node>) -> Router {
+    let mut router = Router::new();
+    for route in routes() {
+        let (of, closing) = (route.of, route.closing);
+        let rule = middleware::from_fn_with_state(
+            node.clone(),
+            move |State(node): State<Arc<Node>>, request: Request, next: Next| async move {
+                match admit(&node, of, closing) {
+                    Ok(()) => next.run(request).await,
+                    Err(refusal) => refusal.into_response(),
+                }
+            },
+        );
+        router = router.route(route.path, route.handler.route_layer(rule));
+    }
+    router
+        .fallback(unknown_route)
+        .method_not_allowed_fallback(unknown_method)
+        .with_state(node)
+}
+
+async fn unknown_route() -> Response {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        ..ApiError::with_message(ProtocolError::InvalidRequest, "no such call")
+    }
+    .into_response()
+}
+
+async fn unknown_method() -> Response {
+    ApiError {
+        status: StatusCode::METHOD_NOT_ALLOWED,
+        ..ApiError::with_message(
+            ProtocolError::InvalidRequest,
+            "the call does not accept this method",
+        )
+    }
+    .into_response()
+}
+
+/// The stream of a connection from a caller, with the time limit of its writes.
 ///
-/// The limit is what bounds the time a connection is held by a call that does nothing yet.
-/// The node reads nothing from the connection of a call that waits, so it does not learn
-/// that the caller of such a call is gone (enclave.md section 8).
-pub(super) struct Admission {
-    until: tokio::time::Instant,
+/// A write the peer does not take waits, and the node does not rely on the kernel to end that
+/// wait: the write is asked of the stream again every [`BLOCKED_WRITE_RETRY`], and it fails
+/// when the peer took no byte for `limit`. The kernel of an enclave gives a writer that waits
+/// no event when the peer of its vsock connection closes, so an attempt after the close is
+/// what tells the node (`crate::platform::Attempted`).
+struct TimedStream<S> {
+    stream: S,
+    limit: Duration,
+    /// When the write that waits now began to wait. `None` while no write waits.
+    waiting_since: Option<Instant>,
+    timer: Pin<Box<Sleep>>,
 }
 
-impl Admission {
-    /// The admission of a call with a frame that begins now.
-    pub(super) fn begin() -> Admission {
-        Admission {
-            until: tokio::time::Instant::now() + ADMISSION_WAIT,
+impl<S> TimedStream<S> {
+    fn new(stream: S, limit: Duration) -> TimedStream<S> {
+        TimedStream {
+            stream,
+            limit,
+            waiting_since: None,
+            timer: Box::pin(tokio::time::sleep(limit)),
         }
     }
 
-    /// The admission of a call with a JSON body that begins now.
-    pub(super) fn of_request() -> Admission {
-        Admission {
-            until: tokio::time::Instant::now() + REQUEST_WAIT,
+    fn waited<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        outcome: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if outcome.is_ready() {
+            self.waiting_since = None;
+            return outcome;
         }
-    }
-
-    /// One of the places of the forward calls of the node, held until it is dropped.
-    pub(super) async fn slot(&self, node: &Node) -> Result<OwnedSemaphorePermit, ApiError> {
-        let slot = node.forward_slots.clone().acquire_owned();
-        match tokio::time::timeout_at(self.until, slot).await {
-            Ok(Ok(slot)) => Ok(slot),
-            Ok(Err(_)) => Err(ApiError::internal()),
-            Err(_) => Err(ProtocolError::CapacityUnavailable.into()),
+        let now = Instant::now();
+        let deadline = *self.waiting_since.get_or_insert(now) + self.limit;
+        if now >= deadline {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the peer took no byte of a response within the time limit",
+            )));
         }
-    }
-
-    /// `bytes` of the body budget of the node.
-    pub(super) async fn budget(
-        &self,
-        node: &Node,
-        bytes: usize,
-    ) -> Result<OwnedSemaphorePermit, ApiError> {
-        self.share(&node.body_budget, bytes).await
-    }
-
-    /// `bytes` of `budget`, the body budget or the command budget of the node.
-    async fn share(
-        &self,
-        budget: &Arc<Semaphore>,
-        bytes: usize,
-    ) -> Result<OwnedSemaphorePermit, ApiError> {
-        match tokio::time::timeout_at(self.until, reserve_of(budget, bytes)).await {
-            Ok(reserved) => reserved,
-            Err(_) => Err(ProtocolError::CapacityUnavailable.into()),
-        }
-    }
-
-    /// `held` made a share of `bytes` of `budget`, the budget it was taken from: what it
-    /// lacks is taken within the time of the admission, and what it holds above `bytes` is
-    /// free.
-    async fn resized(
-        &self,
-        budget: &Arc<Semaphore>,
-        mut held: OwnedSemaphorePermit,
-        bytes: usize,
-    ) -> Result<OwnedSemaphorePermit, ApiError> {
-        let lacking = bytes.saturating_sub(held.num_permits());
-        if lacking > 0 {
-            held.merge(self.share(budget, lacking).await?);
-        }
-        Ok(narrowed(held, bytes))
+        self.timer
+            .as_mut()
+            .reset(deadline.min(now + BLOCKED_WRITE_RETRY));
+        // The timer lies ahead: polling it registers the task of the connection with it.
+        let _ = self.timer.as_mut().poll(cx);
+        Poll::Pending
     }
 }
 
-/// Takes `bytes` of the body budget of the node, waiting for them.
-pub(super) async fn reserve(node: &Node, bytes: usize) -> Result<OwnedSemaphorePermit, ApiError> {
-    reserve_of(&node.body_budget, bytes).await
-}
-
-/// Takes `bytes` of `budget`, waiting for them.
-async fn reserve_of(
-    budget: &Arc<Semaphore>,
-    bytes: usize,
-) -> Result<OwnedSemaphorePermit, ApiError> {
-    let permits = u32::try_from(bytes).map_err(|_| ApiError::from(ProtocolError::TooLarge))?;
-    budget
-        .clone()
-        .acquire_many_owned(permits)
-        .await
-        .map_err(|_| ApiError::internal())
-}
-
-/// `budget` without what it holds above `needed` bytes of the body budget: those are free.
-pub(super) fn narrowed(mut budget: OwnedSemaphorePermit, needed: usize) -> OwnedSemaphorePermit {
-    let above = budget.num_permits().saturating_sub(needed);
-    drop(budget.split(above));
-    budget
-}
-
-/// The share of the body budget a call holds for a request of the bytes `text`, the JSON
-/// body of a call or the meta of a frame (`Marks::request_share`): a bound of the parsed
-/// request and of what the call makes of it. It is computed from the bytes before they are
-/// parsed. A request whose share is above [`REQUEST_SHARE_LIMIT_BYTES`] is `too_large`.
-pub(super) fn request_share_of(text: &[u8]) -> Result<usize, ApiError> {
-    request_share_within(text, REQUEST_SHARE_LIMIT_BYTES)
-}
-
-/// The share a call holds for a request of the bytes `text` (`Marks::request_share`), of the
-/// budget whose largest share of one request is `limit`. A request whose share is above
-/// `limit` is `too_large`.
-fn request_share_within(text: &[u8], limit: usize) -> Result<usize, ApiError> {
-    let share = Marks::of(text).request_share();
-    if share > limit {
-        return Err(ApiError::with_message(
-            ProtocolError::TooLarge,
-            "the request takes more room than a node gives one request",
-        ));
+impl<S: AsyncRead + Unpin> AsyncRead for TimedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buffer)
     }
-    Ok(share)
 }
 
-/// The failure of a call whose record is above what a node reads
-/// (`crate::oauth::Unusable::AboveBounds`: the plaintext of a token record takes more room
-/// than a node gives one, or a token of it is longer than a node handles). The entry of the
-/// call is on the chain, and the log store confirmed it: what this answer says of the
-/// plaintext of the record has an entry. Nothing was sent.
-pub(super) fn above_bounds() -> ApiError {
-    ApiError::with_message(
-        ProtocolError::RecordInvalid,
-        "the plaintext of the record is above what a node reads; nothing was sent",
-    )
+impl<S: AsyncWrite + Unpin> AsyncWrite for TimedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let outcome = Pin::new(&mut self.stream).poll_write(cx, bytes);
+        self.waited(cx, outcome)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        slices: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let outcome = Pin::new(&mut self.stream).poll_write_vectored(cx, slices);
+        self.waited(cx, outcome)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// The service of one connection: the router, and the moment the node began to wait for the
+/// request it serves next. Every request gets the [`Deadline`] that follows from that moment.
+struct Connection<S> {
+    service: S,
+    waiting_since: Arc<NodeLock<Instant>>,
+}
+
+impl<S> hyper::service::Service<hyper::Request<Incoming>> for Connection<S>
+where
+    S: hyper::service::Service<hyper::Request<Incoming>>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<S::Response, S::Error>> + Send>>;
+
+    fn call(&self, mut request: hyper::Request<Incoming>) -> Self::Future {
+        let deadline = *lock(&self.waiting_since) + REQUEST_LIMIT;
+        request.extensions_mut().insert(Deadline(deadline));
+        let served = self.service.call(request);
+        let waiting_since = self.waiting_since.clone();
+        Box::pin(async move {
+            let response = served.await;
+            // From here the node waits for the next request of the connection.
+            *lock(&waiting_since) = Instant::now();
+            response
+        })
+    }
+}
+
+/// Serves HTTP/1.1 on every connection of the listener. A connection accepted while the node
+/// holds as many as it has places for is closed without a byte.
+pub async fn serve(listener: Listener, router: Router, node: Arc<Node>) {
+    loop {
+        let stream = match listener.accept().await {
+            Ok(stream) => stream,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Some(place) = node.inbound.admit(node.inbound_connections) else {
+            drop(stream);
+            continue;
+        };
+        let router = router.clone();
+        tokio::spawn(async move {
+            // The place of the connection is held until the connection ends.
+            let _place = place;
+            serve_connection(stream, router).await;
+        });
+    }
+}
+
+/// Serves HTTP/1.1 on one connection until it ends. A panic of a call ends the task of its
+/// connection, and so the connection, without a response: the node goes on.
+///
+/// The head of a request that has not arrived within [`REQUEST_LIMIT`] ends the connection.
+/// A head of more than 32 KiB is answered with the status 431. The handler of a call reads
+/// the body up to the [`Deadline`] of the request.
+pub async fn serve_connection<S>(stream: S, router: Router)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let service = Connection {
+        service: TowerToHyperService::new(router),
+        waiting_since: Arc::new(NodeLock::new(Instant::now())),
+    };
+    // No `Date` header: it would be the only value a node takes from the system clock instead
+    // of its own clock.
+    let _ = hyper::server::conn::http1::Builder::new()
+        .auto_date_header(false)
+        .max_buf_size(READ_BUFFER_BYTES)
+        .timer(TokioTimer::new())
+        .header_read_timeout(REQUEST_LIMIT)
+        .serve_connection(
+            TokioIo::new(TimedStream::new(stream, RESPONSE_STALL_LIMIT)),
+            service,
+        )
+        .await;
 }
 
 /// The length the head of a request declares for its body, when it declares one.
@@ -248,473 +746,129 @@ fn declared_length(request: &Request) -> Option<u64> {
         .and_then(|value| value.parse::<u64>().ok())
 }
 
-type Route = (Method, &'static str, MethodRouter<Arc<Node>>);
-
-#[expect(
-    clippy::expect_used,
-    reason = "runs once at the start of the node, for the rows of the table of `routes`: every \
-              method of the table is GET or POST, and no input of a call reaches this place"
-)]
-fn route<H, T>(method: Method, path: &'static str, handler: H) -> Route
-where
-    H: axum::handler::Handler<T, Arc<Node>>,
-    T: 'static,
-{
-    let filter = MethodFilter::try_from(method.clone()).expect("a route method is GET or POST");
-    (method, path, on(filter, handler))
+/// The deadline of a request: the one its connection gave it.
+fn deadline_of(request: &Request) -> Instant {
+    request
+        .extensions()
+        .get::<Deadline>()
+        .map_or_else(|| Instant::now() + REQUEST_LIMIT, |deadline| deadline.0)
 }
 
-/// Every call of a node: its method, its path and its handler. The router is built from this
-/// table, and so is the list a test compares with the table of `docs/egress-policy.md`.
-fn routes() -> Vec<Route> {
-    vec![
-        route(Method::GET, "/v1/health", health::health),
-        route(Method::POST, "/v1/config", config::config),
-        route(Method::POST, "/v1/attestation", attestation::attestation),
-        route(Method::POST, "/v1/messages", messages::messages),
-        route(Method::POST, "/v1/status", status::status),
-        route(Method::POST, "/v1/oauth/begin", oauth::begin),
-        route(Method::POST, "/v1/oauth/complete", oauth::complete),
-        route(Method::POST, "/v1/oauth/merge", oauth::merge),
-        route(Method::POST, "/v1/refresh", refresh::refresh),
-        route(Method::POST, "/v1/revoke-token", revoke::revoke_token),
-        route(Method::POST, "/v1/forward", forward::forward),
-        route(
-            Method::POST,
-            "/v1/forward/batch",
-            forward_batch::forward_batch,
-        ),
-        route(Method::POST, "/v1/mail/verify", mail::verify),
-        route(Method::POST, "/v1/mail/read", mail::read),
-        route(Method::POST, "/v1/mail/submit", mail::submit),
-        route(Method::POST, "/v1/release", release::release),
-        route(Method::POST, "/v1/vault/store", vault::store),
-        route(Method::POST, "/v1/vault/handoff", vault_handoff::handoff),
-        route(Method::POST, "/v1/vault/send", vault_send::send),
-        route(Method::POST, "/v1/close", close::close),
-        route(Method::POST, "/v1/peer/export", peer::export),
-        route(Method::POST, "/v1/peer/import", peer::import),
-        route(Method::POST, "/v1/grants/prune", grants::prune),
-        route(
-            Method::POST,
-            "/v1/log-store/credentials",
-            log_store::credentials,
-        ),
-    ]
-}
-
-/// The method and the path of every call, in the order of [`routes`]. The tests compare it
-/// with the table of `docs/egress-policy.md` and with the calls the canary tests make.
-#[cfg(test)]
-pub fn route_list() -> Vec<(Method, &'static str)> {
-    routes()
-        .into_iter()
-        .map(|(method, path, _)| (method, path))
-        .collect()
-}
-
-/// Which nodes answer a call (enclave.md section 4). One node program runs in three roles,
-/// and a node answers the calls of its role.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Of {
-    /// A call a node of every role answers, also before it took a role: `health`, `config`,
-    /// `attestation` and `close`. None of them reads or changes a delegation, a record or the
-    /// log of an account.
-    EveryRole,
-    /// A call a node that holds delegations answers, of the delegation role and of the
-    /// reserve role: a call that puts a delegation in place, reads its state, hands it on or
-    /// ends it (`messages`, `status`, `peer/export`, `peer/import`, `grants/prune`), and the
-    /// call that gives the node the credentials of its log store. None of them opens a record
-    /// or calls a provider. A node of the forward role refuses it.
-    Holding,
-    /// A call that uses a credential: a call that opens or creates a record or calls a
-    /// provider. A node of the delegation role answers it, and no other node: a node of the
-    /// reserve role and a node of the forward role refuse it.
-    Use,
-    /// The call of the forward role: `vault/send`. Only a node that took the forward role
-    /// from its operator configuration answers it.
-    Forward,
-}
-
-/// Which nodes answer the call of `path`. The calls of every role, the calls of a node that
-/// holds delegations and the call of the forward role are named here. Every other call is a
-/// call that uses a credential, so a call that is added to the table of [`routes`] is one a
-/// node of the reserve role and a node of the forward role refuse until this function says
-/// otherwise.
-fn role_of(path: &str) -> Of {
-    match path {
-        "/v1/health" | "/v1/config" | "/v1/attestation" | "/v1/close" => Of::EveryRole,
-        "/v1/messages"
-        | "/v1/status"
-        | "/v1/peer/export"
-        | "/v1/peer/import"
-        | "/v1/grants/prune"
-        | "/v1/log-store/credentials" => Of::Holding,
-        "/v1/vault/send" => Of::Forward,
-        _ => Of::Use,
+/// The failure of a request that did not arrive whole within its time: the node answers and
+/// ends the connection.
+fn late() -> ApiError {
+    ApiError {
+        close: true,
+        ..ApiError::invalid("the request did not arrive within the time limit")
     }
 }
 
-/// What a node of the forward role says to a call it does not answer.
-const FORWARD_ROLE_REFUSAL: &str =
-    "the node has the forward role: it holds no delegation and uses no credential";
-/// What a node of the reserve role says to a call that uses a credential.
-const RESERVE_ROLE_REFUSAL: &str =
-    "the node has the reserve role: it holds delegations and uses no credential";
-
-/// The role rule of a call (enclave.md section 4), checked before the handler of the call
-/// reads anything of the request.
-///
-/// A call of a node that holds delegations, and a call that uses a credential, give a node
-/// without a role the delegation role. A node of the forward role refuses both with
-/// `not_allowed`: the calls that put a user key into a node (`messages`, `peer/import`) and
-/// the calls that open a record are among them, so no call can make a node of the forward
-/// role hold a user key. A node of the reserve role refuses a call that uses a credential
-/// with `not_allowed`: no call makes such a node open a record, call a provider or create
-/// the event of a use, whatever its caller sends.
-fn admit(node: &Node, of: Of) -> Result<(), ApiError> {
-    let refused =
-        |message: &'static str| Err(ApiError::with_message(ProtocolError::NotAllowed, message));
-    match of {
-        Of::EveryRole => Ok(()),
-        Of::Holding => match node.role.settle(Role::Delegation) {
-            Role::Delegation | Role::Reserve => Ok(()),
-            Role::Forward => refused(FORWARD_ROLE_REFUSAL),
-        },
-        Of::Use => match node.role.settle(Role::Delegation) {
-            Role::Delegation => Ok(()),
-            Role::Reserve => refused(RESERVE_ROLE_REFUSAL),
-            Role::Forward => refused(FORWARD_ROLE_REFUSAL),
-        },
-        Of::Forward => match node.role.get() {
-            Some(Role::Forward) => Ok(()),
-            _ => refused("the call is a call of the forward role, and the node has not that role"),
-        },
-    }
+/// The body of a request while it is read.
+pub struct Reading {
+    body: axum::body::Body,
+    deadline: Instant,
+    /// Bytes that arrived and were not handed out yet.
+    held: Bytes,
+    ended: bool,
+    /// The bytes of the body that were not handed out yet, when the head of the request
+    /// declared the length of the body.
+    declared_rest: Option<usize>,
 }
 
-/// The router of every call. Each call passes the role rule of its path ([`admit`]) before
-/// its handler runs. The rule is part of the route of a call: a path that is not defined and
-/// a method a path does not accept pass no rule and give a node no role. The handler of a
-/// call reads the body of its request under the time limit of the bytes of a body
-/// (`inbound_idle`, [`inbound::TimedBody`]).
-pub fn router(node: Arc<Node>) -> Router {
-    let mut router = Router::new();
-    for (_, path, handler) in routes() {
-        let of = role_of(path);
-        let rule = middleware::from_fn_with_state(
-            node.clone(),
-            move |State(node): State<Arc<Node>>, request: Request, next: Next| async move {
-                match admit(&node, of) {
-                    Ok(()) => {
-                        next.run(inbound::timed(request, node.limits.inbound_idle))
-                            .await
-                    }
-                    Err(refusal) => refusal.into_response(),
+impl Reading {
+    fn of(request: Request) -> Reading {
+        let deadline = deadline_of(&request);
+        let declared_rest =
+            declared_length(&request).and_then(|length| usize::try_from(length).ok());
+        Reading {
+            body: request.into_body(),
+            deadline,
+            held: Bytes::new(),
+            ended: false,
+            declared_rest,
+        }
+    }
+
+    /// The next bytes of the body, `None` at its end.
+    async fn next(&mut self) -> Result<Option<Bytes>, ApiError> {
+        if !self.held.is_empty() {
+            return Ok(Some(std::mem::take(&mut self.held)));
+        }
+        loop {
+            if self.ended {
+                return Ok(None);
+            }
+            let frame =
+                std::future::poll_fn(|context| Pin::new(&mut self.body).poll_frame(context));
+            match tokio::time::timeout_at(self.deadline, frame).await {
+                Err(_) => return Err(late()),
+                Ok(None) => self.ended = true,
+                Ok(Some(Err(_))) => {
+                    return Err(ApiError::invalid("the request body could not be read"))
                 }
-            },
-        );
-        router = router.route(path, handler.route_layer(rule));
-    }
-    router
-        .fallback(unknown_route)
-        .method_not_allowed_fallback(unknown_method)
-        .with_state(node)
-}
-
-async fn unknown_route() -> Response {
-    ApiError {
-        status: StatusCode::NOT_FOUND,
-        code: ProtocolError::InvalidRequest.code(),
-        message: "no such call",
-        provider: None,
-        index: None,
-    }
-    .into_response()
-}
-
-async fn unknown_method() -> Response {
-    ApiError {
-        status: StatusCode::METHOD_NOT_ALLOWED,
-        code: ProtocolError::InvalidRequest.code(),
-        message: "the call does not accept this method",
-        provider: None,
-        index: None,
-    }
-    .into_response()
-}
-
-/// Serves HTTP/1.1 on every connection of the listener. Two limits of section 8 of enclave.md
-/// bound the connections (`node.limits`): a connection accepted while `inbound_connections`
-/// are open is closed without a byte and counted in `inbound_refused` of `load` of health,
-/// and a connection on which the node waits for its peer for longer than `inbound_idle` is
-/// closed ([`serve_connection`]). The first keeps the memory of the node for its calls and
-/// the descriptors of the node (`crate::descriptors`) for the writes to the log store and the
-/// provider requests. The second frees what a connection holds whose peer went away or
-/// stopped.
-pub async fn serve(listener: Listener, router: Router, node: Arc<Node>) {
-    loop {
-        let stream = match listener.accept().await {
-            Ok(stream) => stream,
-            Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-        let Some(place) = node.inbound.admit(node.limits.inbound_connections) else {
-            drop(stream);
-            continue;
-        };
-        let router = router.clone();
-        let idle = node.limits.inbound_idle;
-        tokio::spawn(async move {
-            // The place of the connection is held until the connection ends.
-            let _place = place;
-            serve_connection(stream, router, idle).await;
-        });
-    }
-}
-
-/// Serves HTTP/1.1 on one connection until it ends. A call in progress runs to its end
-/// unless its connection ends first, and a connection ends when its peer closed it, when it
-/// failed, or when the node waited for its peer for `idle`:
-///
-/// - for the head of a request, before the first request and between two requests;
-/// - for the next bytes of a request body (the router reads a body under that limit:
-///   [`inbound::TimedBody`]. The call ends with `invalid_request`, and the connection after
-///   its response);
-/// - for the peer to take bytes of a response ([`inbound::TimedStream`]).
-///
-/// The connection reads at most [`inbound::READ_BUFFER_BYTES`] ahead of what it has parsed
-/// and buffers at most as much of a response before it writes, so what a connection holds
-/// outside the bodies of its call has a bound (`inbound::CONNECTION_BYTES`).
-pub async fn serve_connection<S>(stream: S, router: Router, idle: std::time::Duration)
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let service = TowerToHyperService::new(router);
-    // No `Date` header: it would be the only value a node takes from the system clock
-    // instead of its own clock.
-    let _ = hyper::server::conn::http1::Builder::new()
-        .auto_date_header(false)
-        .max_buf_size(inbound::READ_BUFFER_BYTES)
-        .timer(TokioTimer::new())
-        .header_read_timeout(idle)
-        .serve_connection(
-            TokioIo::new(inbound::TimedStream::new(stream, idle)),
-            service,
-        )
-        .await;
-}
-
-/// A failed call (rule E5 of the egress policy). The code is one of the closed list of
-/// protocol.md section 11, the message is a fixed string of this source, and what a provider
-/// said is reduced to its HTTP status and a word of a closed vocabulary. A failure never
-/// carries a credential, a key, a body or the query string of an address.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ApiError {
-    pub status: StatusCode,
-    pub code: &'static str,
-    pub message: &'static str,
-    /// `provider_status` and `provider_error` of `exchange_failed` and `refresh_failed`.
-    pub provider: Option<(u16, ProviderError)>,
-    /// `index` of a failure of `forward/batch`: the request of the batch that failed the
-    /// checks before any event was created.
-    pub index: Option<usize>,
-}
-
-/// The status of a failure code (enclave.md section 4).
-pub fn status_of(error: ProtocolError) -> StatusCode {
-    use ProtocolError::*;
-    match error {
-        InvalidRequest | UnsupportedVersion | BadChallenge | BadSignature | UserMismatch
-        | WrongNode | OpenFailed | BadExpiry | UnsupportedPolicy | CustodyMismatch => {
-            StatusCode::BAD_REQUEST
-        }
-        NotAllowed | PeerUnverified => StatusCode::FORBIDDEN,
-        ProviderUnknown | StateUnknown => StatusCode::NOT_FOUND,
-        GrantRequired | GrantRevoked | GrantExpired | KeyMismatch => StatusCode::CONFLICT,
-        TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        RecordInvalid => StatusCode::UNPROCESSABLE_ENTITY,
-        Internal => StatusCode::INTERNAL_SERVER_ERROR,
-        ExchangeFailed | RefreshFailed | ProviderUnreachable | ResponseWithheld => {
-            StatusCode::BAD_GATEWAY
-        }
-        NotConfigured | Closing | LogStoreUnavailable | CapacityUnavailable => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-        Timeout => StatusCode::GATEWAY_TIMEOUT,
-    }
-}
-
-fn message_of(error: ProtocolError) -> &'static str {
-    use ProtocolError::*;
-    match error {
-        InvalidRequest => "the request is malformed",
-        UnsupportedVersion => "the version is not 1",
-        WrongNode => "the command names another node",
-        OpenFailed => "the envelope cannot be opened",
-        BadSignature => "the signature does not verify",
-        UserMismatch => "the user does not match the call",
-        BadChallenge => "the challenge is unknown, expired or used",
-        BadExpiry => "the expiry is not after the node time",
-        UnsupportedPolicy => "the policy is not empty",
-        CustodyMismatch => "the custody of the grant is not the custody of this node",
-        PeerUnverified => "the attestation of the peer does not verify against this node",
-        Internal => "the platform failed, or the account is halted on this node",
-        NotConfigured => "the operator configuration is missing",
-        Closing => "the node is closing",
-        GrantRequired => "the account has no grant on this node",
-        GrantRevoked => "the account revoked its grant",
-        GrantExpired => "the grant expired",
-        KeyMismatch => "the key or the custody is not that of the grant",
-        RecordInvalid => "the record cannot be opened",
-        ProviderUnknown => "the provider has no definition",
-        NotAllowed => "the provider definition does not allow this",
-        StateUnknown => "no pending authorization for this state",
-        ExchangeFailed => "the provider refused the code exchange",
-        RefreshFailed => "the provider refused the refresh",
-        ProviderUnreachable => "the provider cannot be reached",
-        Timeout => "the provider call timed out",
-        ResponseWithheld => "the provider response was withheld by the egress policy",
-        TooLarge => "a body is above the limit",
-        LogStoreUnavailable => "the log store did not confirm the entry of this call",
-        CapacityUnavailable => "the call was not admitted; no provider request was sent",
-    }
-}
-
-impl From<ProtocolError> for ApiError {
-    fn from(error: ProtocolError) -> Self {
-        ApiError {
-            status: status_of(error),
-            code: error.code(),
-            message: message_of(error),
-            provider: None,
-            index: None,
-        }
-    }
-}
-
-impl From<PlatformError> for ApiError {
-    fn from(_: PlatformError) -> Self {
-        ApiError::internal()
-    }
-}
-
-impl From<Withheld> for ApiError {
-    fn from(withheld: Withheld) -> Self {
-        ApiError::from(ProtocolError::from(withheld))
-    }
-}
-
-impl From<Unusable> for ApiError {
-    fn from(unusable: Unusable) -> Self {
-        ApiError::from(ProtocolError::from(unusable))
-    }
-}
-
-impl ApiError {
-    /// A failure of the platform under the node (random source, attestation device), and a
-    /// call for an account the node halted (`crate::state::Account::halt`): the code
-    /// `internal`. The call that ends with it has performed no act.
-    pub fn internal() -> ApiError {
-        ApiError::from(ProtocolError::Internal)
-    }
-
-    /// `exchange_failed` or `refresh_failed` with the status of the provider (0 for a transport
-    /// failure) and the error word of its response.
-    pub fn provider(error: ProtocolError, status: u16, provider_error: ProviderError) -> ApiError {
-        ApiError {
-            provider: Some((status, provider_error)),
-            ..ApiError::from(error)
-        }
-    }
-
-    /// A failure with a message that says which part of the request is wrong.
-    pub fn with_message(error: ProtocolError, message: &'static str) -> ApiError {
-        ApiError {
-            message,
-            ..ApiError::from(error)
-        }
-    }
-
-    /// The same failure, naming the request of a `forward/batch` call it is about.
-    pub fn indexed(error: ApiError, index: usize) -> ApiError {
-        ApiError {
-            index: Some(index),
-            ..error
-        }
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        json_error(
-            self.status,
-            &ErrorBody {
-                code: self.code,
-                message: self.message,
-                provider_status: self.provider.map(|(status, _)| status),
-                provider_error: self.provider.map(|(_, error)| error.as_str()),
-                index: self.index,
-            },
-        )
-    }
-}
-
-/// Turns the outcome of a call into its response.
-pub fn respond(outcome: Result<Response, ApiError>) -> Response {
-    outcome.unwrap_or_else(IntoResponse::into_response)
-}
-
-/// Reads a request body up to `limit` bytes. A longer body is `too_large`. A body whose
-/// bytes stop arriving for the time limit of the bytes of a body (`inbound_idle`) is
-/// `invalid_request`, as a body that cannot be read is.
-pub async fn read_body(request: Request, limit: usize) -> Result<Vec<u8>, ApiError> {
-    let declared = declared_length(&request);
-    if declared.is_some_and(|length| length > limit as u64) {
-        return Err(ProtocolError::TooLarge.into());
-    }
-    let mut body = request.into_body();
-    let mut collected = Vec::with_capacity(declared.unwrap_or(0) as usize);
-    loop {
-        let frame = std::future::poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await;
-        match frame {
-            None => return Ok(collected),
-            Some(Err(error)) => {
-                let message = match inbound::is_body_idle(error) {
-                    true => "the request body did not arrive within the time limit",
-                    false => "the request body could not be read",
-                };
-                return Err(ApiError::with_message(
-                    ProtocolError::InvalidRequest,
-                    message,
-                ));
-            }
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
-                    if collected.len() + data.len() > limit {
-                        return Err(ProtocolError::TooLarge.into());
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        if !data.is_empty() {
+                            return Ok(Some(data));
+                        }
                     }
-                    collected.extend_from_slice(&data);
                 }
             }
         }
+    }
+
+    /// Exactly `length` bytes of the body. A body that ends before them is `invalid_request`.
+    async fn exactly(&mut self, length: usize) -> Result<Vec<u8>, ApiError> {
+        let mut collected = Vec::with_capacity(length);
+        while collected.len() < length {
+            let Some(mut data) = self.next().await? else {
+                return Err(ApiError::invalid("the body ends before its frame does"));
+            };
+            let wanted = length - collected.len();
+            if data.len() > wanted {
+                self.held = data.split_off(wanted);
+            }
+            collected.extend_from_slice(&data);
+        }
+        self.declared_rest = self.declared_rest.map(|rest| rest.saturating_sub(length));
+        Ok(collected)
+    }
+
+    /// The rest of the body, up to `limit` bytes, under `reservation`, which holds what the
+    /// call took of the body memory for these bytes: bytes above it are taken before they are
+    /// kept, 1 MiB at a time. A longer rest is `too_large`.
+    pub async fn rest(
+        &mut self,
+        limit: usize,
+        reservation: &mut Reservation,
+    ) -> Result<Bytes, ApiError> {
+        const STEP: usize = 1024 * 1024;
+        let mut collected: Vec<u8> = Vec::new();
+        while let Some(data) = self.next().await? {
+            if collected.len() + data.len() > limit {
+                return Err(ProtocolError::TooLarge.into());
+            }
+            while collected.len() + data.len() > reservation.bytes() {
+                reservation.grow(STEP)?;
+            }
+            collected.extend_from_slice(&data);
+        }
+        Ok(Bytes::from(collected))
+    }
+
+    /// The length of the rest of the body, when the head of the request declared the length
+    /// of the body: what a call takes of the body memory before it reads the rest.
+    pub fn declared_rest(&self) -> Option<usize> {
+        self.declared_rest
     }
 }
 
 /// A parsed JSON request: the JSON body of a call, or the meta of a frame. Its strings are
 /// overwritten with zeros when it is dropped: a body can carry an authorization code or a
-/// client secret.
-///
-/// The JSON body of a call holds, with its parsed form, the share the call took for it, of
-/// the body budget of the node ([`JsonBody::read`]) or, for a call of a command, of its
-/// command budget ([`JsonBody::read_command`]): the share is free when the body is dropped,
-/// at the end of its call.
+/// client secret. It holds the share of the body memory the call took for it.
 pub struct JsonBody {
-    value: serde_json::Value,
-    /// The share of the request. The call holds it as long as the body.
-    _share: Option<OwnedSemaphorePermit>,
+    value: Value,
+    reservation: Reservation,
 }
 
 impl Drop for JsonBody {
@@ -724,122 +878,77 @@ impl Drop for JsonBody {
 }
 
 impl JsonBody {
-    /// Reads and parses the JSON body of a call that begins now ([`JsonBody::read_within`]).
-    pub async fn read(node: &Node, request: Request) -> Result<JsonBody, ApiError> {
-        JsonBody::read_within(node, request, &Admission::of_request()).await
-    }
-
-    /// Reads and parses the JSON body of a call. The body is a JSON object of at most 1 MiB.
+    /// Reads and parses the JSON body of a call: a JSON object of at most 1 MiB.
     ///
-    /// The body enters memory under the body budget of the node, like the frame of a
-    /// `forward` call. The call takes the share of the length its request declares (of the
-    /// limit when it declares none) before it reads a byte. With the bytes read, it makes
-    /// that share the share of its request (`Marks::request_share`: a bound of the parsed
-    /// body and of what the call makes of it, computed from the bytes), and parses the body
-    /// under it. It waits for both within the time of its `admission` and ends with
-    /// `capacity_unavailable` without them: it has parsed nothing, created no entry and sent
-    /// nothing. The share is held as long as the returned body.
-    pub(super) async fn read_within(
-        node: &Node,
-        request: Request,
-        admission: &Admission,
-    ) -> Result<JsonBody, ApiError> {
-        let budget = &node.body_budget;
-        JsonBody::read_under(budget, REQUEST_SHARE_LIMIT_BYTES, request, admission).await
-    }
-
-    /// Reads and parses the JSON body of a call of a command, `attestation` or `messages`,
-    /// which begins now. The rule is that of [`JsonBody::read_within`], with the command
-    /// budget of the node in the place of its body budget
-    /// (`crate::state::COMMAND_BUDGET_BYTES`): a grant and a revoke do not wait for the
-    /// bodies of the calls that use a credential. The share of one such request is at most
-    /// [`COMMAND_SHARE_LIMIT_BYTES`].
-    pub(super) async fn read_command(node: &Node, request: Request) -> Result<JsonBody, ApiError> {
-        let (budget, admission) = (&node.command_budget, Admission::of_request());
-        JsonBody::read_under(budget, COMMAND_SHARE_LIMIT_BYTES, request, &admission).await
-    }
-
-    /// Reads and parses a JSON body under a share of `budget`, whose largest share of one
-    /// request is `share_limit`. A body of more bytes than that share is not read: its share
-    /// would be larger.
-    async fn read_under(
-        budget: &Arc<Semaphore>,
-        share_limit: usize,
-        request: Request,
-        admission: &Admission,
-    ) -> Result<JsonBody, ApiError> {
-        let body_limit = JSON_BODY_LIMIT_BYTES.min(share_limit);
+    /// The body enters memory under the body memory of the node. The call takes the length
+    /// its request declares (the limit when it declares none) before it reads a byte, and
+    /// then what the parsed body can take ([`parsed_bound`]) before it parses. A node without
+    /// that room answers `capacity_unavailable`.
+    pub async fn read(node: &Node, request: Request) -> Result<JsonBody, ApiError> {
         let declared = declared_length(&request);
-        if declared.is_some_and(|length| length > body_limit as u64) {
+        if declared.is_some_and(|length| length > JSON_BODY_LIMIT_BYTES as u64) {
             return Err(ProtocolError::TooLarge.into());
         }
-        let reading = declared.map_or(body_limit, |length| length as usize);
-        let reading = admission.share(budget, reading).await?;
-        let bytes = Zeroizing::new(read_body(request, body_limit).await?);
-        let share = request_share_within(&bytes, share_limit)?;
-        let share = admission.resized(budget, reading, share).await?;
-        JsonBody::parsed(&bytes, Some(share))
+        let reading = declared.map_or(JSON_BODY_LIMIT_BYTES, |length| length as usize);
+        let mut reservation = node.limits.reserve(reading)?;
+        let mut body = Reading::of(request);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(reading.min(64 * 1024)));
+        while let Some(data) = body.next().await? {
+            if bytes.len() + data.len() > JSON_BODY_LIMIT_BYTES {
+                return Err(ProtocolError::TooLarge.into());
+            }
+            bytes.extend_from_slice(&data);
+        }
+        JsonBody::bound(&bytes, &mut reservation)?;
+        JsonBody::parsed(&bytes, reservation)
     }
 
-    /// Parses a JSON object.
-    #[cfg(test)]
-    pub fn parse(bytes: &[u8]) -> Result<JsonBody, ApiError> {
-        JsonBody::parsed(bytes, None)
-    }
-
-    /// Parses a JSON object that the call holds under `share` of the body budget.
-    fn parsed(bytes: &[u8], share: Option<OwnedSemaphorePermit>) -> Result<JsonBody, ApiError> {
-        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| {
-            ApiError::with_message(ProtocolError::InvalidRequest, "the body is not JSON")
-        })?;
-        let body = JsonBody {
-            value,
-            _share: share,
-        };
-        if !body.value.is_object() {
+    /// Makes `reservation` the share of the parsed form of `bytes`.
+    fn bound(bytes: &[u8], reservation: &mut Reservation) -> Result<(), ApiError> {
+        let bound = parsed_bound(bytes);
+        if bound > REQUEST_BOUND_LIMIT_BYTES {
             return Err(ApiError::with_message(
-                ProtocolError::InvalidRequest,
-                "the body is not a JSON object",
+                ProtocolError::TooLarge,
+                "the request takes more room than a node gives one request",
             ));
         }
-        Ok(body)
+        Ok(reservation.resize(bound)?)
     }
 
-    /// Parses the meta of a frame (`crate::frame`): a JSON object. The call that read the
-    /// frame holds the share of the body budget of this request itself, beside the meta
-    /// ([`request_share_of`]): the meta is parsed under it.
-    pub(super) fn of_meta(meta: &[u8]) -> Result<JsonBody, ApiError> {
-        let value: serde_json::Value =
-            serde_json::from_slice(meta).map_err(|_| ProtocolError::InvalidRequest)?;
-        let body = JsonBody {
-            value,
-            _share: None,
-        };
+    fn parsed(bytes: &[u8], reservation: Reservation) -> Result<JsonBody, ApiError> {
+        let value: Value =
+            serde_json::from_slice(bytes).map_err(|_| ApiError::invalid("the body is not JSON"))?;
+        let body = JsonBody { value, reservation };
         if !body.value.is_object() {
-            return Err(ProtocolError::InvalidRequest.into());
+            return Err(ApiError::invalid("the body is not a JSON object"));
         }
         Ok(body)
     }
 
-    /// The value of a key, when present and not `null`.
-    pub fn get(&self, key: &str) -> Option<&serde_json::Value> {
-        self.value.get(key).filter(|value| !value.is_null())
+    /// Counts the share of this request among the bytes of the account `user_id`.
+    pub fn attribute(&mut self, user_id: &str) -> Result<(), ApiError> {
+        Ok(self.reservation.attribute(user_id)?)
     }
 
-    /// The whole object.
-    pub fn as_value(&self) -> &serde_json::Value {
+    /// The parsed object.
+    pub fn value(&self) -> &Value {
         &self.value
     }
 
+    /// The value of a key, when present and not `null`.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.value.get(key).filter(|value| !value.is_null())
+    }
+
     /// A required string.
-    pub fn text(&self, key: &str) -> Result<&str, ApiError> {
+    pub fn text(&self, key: &'static str) -> Result<&str, ApiError> {
         self.get(key)
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .ok_or_else(|| missing(key))
     }
 
     /// An optional string: an absent key is the empty string.
-    pub fn text_or_empty(&self, key: &str) -> Result<&str, ApiError> {
+    pub fn text_or_empty(&self, key: &'static str) -> Result<&str, ApiError> {
         match self.get(key) {
             None => Ok(""),
             Some(value) => value.as_str().ok_or_else(|| missing(key)),
@@ -847,14 +956,14 @@ impl JsonBody {
     }
 
     /// A required unsigned integer.
-    pub fn number(&self, key: &str) -> Result<u64, ApiError> {
+    pub fn number(&self, key: &'static str) -> Result<u64, ApiError> {
         self.get(key)
-            .and_then(serde_json::Value::as_u64)
+            .and_then(Value::as_u64)
             .ok_or_else(|| missing(key))
     }
 
     /// A required JSON object.
-    pub fn object(&self, key: &str) -> Result<&serde_json::Value, ApiError> {
+    pub fn object(&self, key: &'static str) -> Result<&Value, ApiError> {
         self.get(key)
             .filter(|value| value.is_object())
             .ok_or_else(|| missing(key))
@@ -869,249 +978,303 @@ impl JsonBody {
         Ok(user_id)
     }
 
-    /// The `context` of a call: a string of at most 256 characters that the node copies into
-    /// log entries without checking it. An absent key is the empty string.
+    /// The `context` of a call: a text of at most 256 characters without control characters
+    /// that says what the call came from. The node cannot check it and writes it into the
+    /// one key `context` of an event. An absent key is the empty string.
     pub fn context(&self) -> Result<&str, ApiError> {
         let context = self.text_or_empty("context")?;
-        if context.chars().count() > limits::CONTEXT_CHARS {
+        if !is_valid_context(context) {
             return Err(missing("context"));
         }
         Ok(context)
     }
 }
 
-fn missing(key: &str) -> ApiError {
-    let message = match key {
+/// `invalid_request` for a field of a request.
+pub fn missing(key: &'static str) -> ApiError {
+    ApiError::invalid(match key {
         "user_id" => "user_id is missing or invalid",
-        "envelope" => "envelope is missing or invalid",
-        "peer" => "peer is missing or invalid",
-        "after" => "after is missing or invalid",
-        "nonce" => "nonce is missing or invalid",
-        "record" => "record is missing or invalid",
-        "request" => "request is missing or invalid",
-        "previous" => "previous is missing or invalid",
         "context" => "context is missing or invalid",
-        "provider" => "provider is missing or invalid",
-        "providers" => "providers is missing or invalid",
-        "log_store" => "log_store is missing or invalid",
+        "envelope" => "envelope is missing or invalid",
+        "request" => "request is missing or invalid",
+        "record" => "record is missing or invalid",
+        "key_id" => "key_id is missing or invalid",
+        "key_ids" => "key_ids is missing or invalid",
+        "to" => "to is missing or invalid",
+        "from" => "from is missing or invalid",
+        "select" => "select is missing or invalid",
+        "env" => "env is missing or invalid",
+        "role" => "role is missing or invalid",
+        "log" => "log is missing or invalid",
+        "slots" => "slots is missing or invalid",
+        "log_endpoint" => "log_endpoint is missing or invalid",
         "access_key_id" => "access_key_id is missing or invalid",
         "secret_access_key" => "secret_access_key is missing or invalid",
         "session_token" => "session_token is missing or invalid",
         "expires_ms" => "expires_ms is missing or invalid",
-        "operator_state" => "operator_state is missing or invalid",
-        "params" => "params is missing or invalid",
-        "client_id" => "client_id is missing or invalid",
-        "state" => "state is missing or invalid",
-        "code" => "code is missing or invalid",
-        "field" => "field is missing or invalid",
-        "origin" => "origin is missing or invalid",
-        "seal_to" => "seal_to is invalid: base64url of an X25519 public key of 32 bytes",
-        "kind" => "kind is invalid: vault_secret or vault_password",
-        "name" => "name is missing or invalid",
-        "site" => "site is missing or invalid",
-        "sites" => "sites is missing or invalid",
-        "slots" => "slots is missing or invalid",
-        "value" => "value is missing or invalid",
-        "method" => "method is missing or invalid",
-        "url" => "url is missing or invalid",
-        "headers" => "headers is missing or invalid",
-        "timeout_ms" => "timeout_ms is missing or invalid",
-        "stream" => "stream is missing or invalid",
-        "requests" => "requests is missing or invalid: 1 to 100 request objects",
-        "body_bytes" => "body_bytes of the requests do not add up to the payload",
-        "endpoint" => "endpoint is missing or invalid",
-        "role" => "role is invalid: a configuration names the role reserve or the role forward",
-        "cursor" => "cursor is missing or invalid",
-        "limit" => "limit is missing or invalid",
-        "subset" => {
-            "subset is missing or invalid: pods 1 to 1024, pod below pods, copies at least 1, \
-             groups, when present, one name per ordinal with at least skip plus copies \
-             different names, and span, when present, two integers below 4294967296, the \
-             first not above the last"
-        }
         _ => "a field is missing or invalid",
-    };
-    ApiError::with_message(ProtocolError::InvalidRequest, message)
+    })
 }
 
-/// The record of a call.
-pub fn record_of(body: &JsonBody, key: &str) -> Result<Record, ApiError> {
+/// A request whose body is a frame, after its meta was read: the parsed meta and the body
+/// whose rest is the payload.
+pub struct FrameRequest {
+    pub meta: JsonBody,
+    pub body: Reading,
+}
+
+impl FrameRequest {
+    /// Reads the length prefix and the meta of a frame and parses the meta, under the body
+    /// memory of the node as [`JsonBody::read`] does. The payload is read later, by the call,
+    /// once it holds its slot.
+    pub async fn read(node: &Node, request: Request) -> Result<FrameRequest, ApiError> {
+        let mut body = Reading::of(request);
+        let prefix = body.exactly(4).await?;
+        let prefix: [u8; 4] = prefix
+            .as_slice()
+            .try_into()
+            .map_err(|_| ApiError::invalid("the frame has no length prefix"))?;
+        let length = u32::from_be_bytes(prefix) as usize;
+        if length > crate::frame::META_LIMIT_BYTES {
+            return Err(ApiError::invalid("the meta of the frame is above 1 MiB"));
+        }
+        let mut reservation = node.limits.reserve(length)?;
+        let meta = Zeroizing::new(body.exactly(length).await?);
+        JsonBody::bound(&meta, &mut reservation)?;
+        Ok(FrameRequest {
+            meta: JsonBody::parsed(&meta, reservation)?,
+            body,
+        })
+    }
+}
+
+/// Verifies another node by its verification material and returns its binding: the
+/// conditions a device verifies a node by, with the env, the log store and the format number
+/// of this node, for a node of one of `roles`. A development node reads the document of a
+/// development node and checks the placement and the role. A failure is `peer_unverified` with
+/// the name of the condition that failed.
+///
+/// The node remembers a document that passed, by the SHA-256 of its bytes, and does not
+/// verify the same bytes again: a node gives out one document while it runs.
+pub fn verified_peer(
+    node: &Node,
+    boot: &Boot,
+    material: &Value,
+    roles: &[Role],
+) -> Result<Binding, ApiError> {
+    let sha256: Option<[u8; 32]> = material
+        .get("document")
+        .and_then(Value::as_str)
+        .and_then(|document| b64u_decode(document).ok())
+        .map(|document| Sha256::digest(&document).into());
+    if let Some(binding) = sha256.and_then(|sha256| node.documents.get(&sha256)) {
+        return match roles.contains(&binding.role) {
+            true => Ok(binding),
+            false => Err(ApiError::unverified(Condition::Role.name())),
+        };
+    }
+    let verifier = Verifier {
+        trust: &node.trust,
+        env: boot.values.env,
+        log: &boot.values.log,
+        format: FORMAT,
+        local: node.platform.name() == "local",
+    };
+    let binding = verify_node(material, &verifier, roles)
+        .map_err(|unverified| ApiError::unverified(unverified.condition()))?;
+    if let Some(sha256) = sha256 {
+        node.documents.put(sha256, binding.clone());
+    }
+    Ok(binding)
+}
+
+/// The record of a call: the checks of its outside that need no key.
+pub fn record_of(body: &JsonBody, key: &'static str) -> Result<Record, ApiError> {
     Ok(Record::from_value(body.object(key)?)?)
 }
 
-/// The optional `subset` of a call (enclave.md 5.13 and 5.15, protocol.md 10.4): `None` when
-/// the key is absent or null, `invalid_request` when its value is not a subset object within
-/// its bounds.
-pub fn subset_of(body: &JsonBody) -> Result<Option<Subset>, ApiError> {
-    match body.get("subset") {
-        None => Ok(None),
-        Some(value) => Subset::from_value(value)
-            .map(Some)
-            .ok_or_else(|| invalid("subset")),
+/// The provider a call is counted under before its record is read: the `provider` of the
+/// object `key`, or the empty string for a request that has none there.
+pub fn provider_of<'a>(body: &'a JsonBody, key: &str) -> &'a str {
+    body.get(key)
+        .and_then(|record| record.get("provider"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+/// A call that uses a credential, from the moment it holds its slot.
+///
+/// Such a call is processed in this order, and each of its handlers fills in the steps:
+///
+/// 1. The node reads the head and the JSON (the meta of a frame) and takes a slot
+///    ([`Use::begin`]).
+/// 2. The form of the request.
+/// 3. The outside of the record ([`record_of`]), and `user_id` of the record is the account of
+///    the call ([`Use::open`]).
+/// 4. The delegation of the `key_id` is on this node and its deadline has not passed
+///    ([`Use::delegation`]).
+/// 5. The AEAD check of the record with the user key, and the kind of the record
+///    ([`Use::open`]).
+/// 6. The record volume of the account ([`Use::record`]).
+/// 7. The node writes the record of the events of the call to the log store and, at the same
+///    time, reads the names of the setting records of the key. It waits for both.
+/// 8. A write that was not confirmed, or a setting that could not be read, is
+///    `log_store_unavailable`. A setting that is not `on` erases the delegation:
+///    `delegation_absent`. A setting with a shorter period moves the deadline forward.
+/// 9. The delegation the call looked at in step 4 is still in place.
+/// 10. The plaintext of the record.
+/// 11. The act.
+/// 12. The response carries the name of the record of step 7 as `log_item`.
+///
+/// A call that ends in steps 1 to 10 sent no byte that carries a credential: `used` is false.
+/// A call that ends before step 7 creates no record, and what the node answers before step 7
+/// does not depend on the plaintext of a record: a caller cannot learn the plaintext from the
+/// answers to calls that leave no record. The record of a call that ends after step 7 stays in
+/// the log store, so the log holds no fewer uses than took place.
+pub struct Use<'a> {
+    pub node: &'a Node,
+    pub boot: &'a Boot,
+    pub user_id: String,
+    _slot: Slot,
+}
+
+impl<'a> Use<'a> {
+    /// Step 1: counts the call and takes its slot, for the account `user_id` and the provider
+    /// the call goes to.
+    pub fn begin(node: &'a Node, user_id: &str, provider: &str) -> Result<Use<'a>, ApiError> {
+        count(&node.counts.calls_received);
+        let boot = node.boot().ok_or(ProtocolError::NotBooted)?;
+        let slot = node.limits.take_slot(user_id, provider)?;
+        Ok(Use {
+            node,
+            boot,
+            user_id: user_id.to_string(),
+            _slot: slot,
+        })
     }
-}
 
-/// The `limit` of a paged call: an absent key is `page_limit`, a value is at least 1, and a
-/// value above `page_limit` is read as `page_limit`.
-pub fn limit_of(body: &JsonBody, page_limit: usize) -> Result<usize, ApiError> {
-    match body.get("limit") {
-        None => Ok(page_limit),
-        Some(value) => value
-            .as_u64()
-            .filter(|limit| *limit >= 1)
-            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX).min(page_limit))
-            .ok_or_else(|| invalid("limit")),
+    /// The slot of the call, for a call whose response goes on after its handler returned:
+    /// the body of a stream holds the slot until it has ended.
+    pub fn into_slot(self) -> Slot {
+        self._slot
     }
-}
 
-/// The client values of a provider from the operator configuration. A provider the
-/// configuration does not list, and a `static` provider with an empty `client_id`, are
-/// `not_configured` (enclave.md 5.1).
-pub fn provider_credentials<'a>(
-    definition: &Definition,
-    config: &'a OperatorConfig,
-    provider: &str,
-) -> Result<&'a ProviderCredentials, ProtocolError> {
-    let credentials = config
-        .providers
-        .get(provider)
-        .ok_or(ProtocolError::NotConfigured)?;
-    if definition.client == ClientKind::Static && credentials.client_id.is_empty() {
-        return Err(ProtocolError::NotConfigured);
-    }
-    Ok(credentials)
-}
-
-/// `invalid_request` for a named field.
-pub fn invalid(key: &str) -> ApiError {
-    missing(key)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_code_has_the_status_of_section_4() {
-        let table: [(u16, &[&str]); 10] = [
-            (
-                400,
-                &[
-                    "invalid_request",
-                    "unsupported_version",
-                    "bad_challenge",
-                    "bad_signature",
-                    "user_mismatch",
-                    "wrong_node",
-                    "open_failed",
-                    "bad_expiry",
-                    "unsupported_policy",
-                    "custody_mismatch",
-                ],
-            ),
-            (403, &["not_allowed", "peer_unverified"]),
-            (404, &["provider_unknown", "state_unknown"]),
-            (
-                409,
-                &[
-                    "grant_required",
-                    "grant_revoked",
-                    "grant_expired",
-                    "key_mismatch",
-                ],
-            ),
-            (413, &["too_large"]),
-            (422, &["record_invalid"]),
-            (500, &["internal"]),
-            (
-                502,
-                &[
-                    "exchange_failed",
-                    "refresh_failed",
-                    "provider_unreachable",
-                    "response_withheld",
-                ],
-            ),
-            (
-                503,
-                &[
-                    "not_configured",
-                    "closing",
-                    "log_store_unavailable",
-                    "capacity_unavailable",
-                ],
-            ),
-            (504, &["timeout"]),
-        ];
-        let mut seen = 0;
-        for (status, codes) in table {
-            for code in codes {
-                let error = ProtocolError::ALL
-                    .iter()
-                    .find(|error| error.code() == *code)
-                    .unwrap_or_else(|| panic!("{code}"));
-                assert_eq!(status_of(*error).as_u16(), status, "{code}");
-                seen += 1;
-            }
+    /// Step 4: the delegation of `key_id`. A node without one whose deadline has not passed
+    /// answers `delegation_absent`: this node holds none, which says nothing about the other
+    /// nodes of the account. A delegation of another account is `user_mismatch`.
+    pub fn delegation(&self, key_id: &str) -> Result<View, ApiError> {
+        let view = self
+            .node
+            .delegations
+            .view(key_id, self.node.now_ms())
+            .ok_or(ProtocolError::DelegationAbsent)?;
+        if view.user_id != self.user_id {
+            return Err(ProtocolError::UserMismatch.into());
         }
-        assert_eq!(seen, ProtocolError::ALL.len());
+        count(&self.node.counts.calls_started);
+        Ok(view)
     }
 
-    #[tokio::test]
-    async fn a_failure_body_has_code_and_message_and_provider_fields_only_when_set() {
-        let response = ApiError::from(ProtocolError::GrantRequired).into_response();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            response.headers()[axum::http::header::CONTENT_TYPE],
-            "application/json"
-        );
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        assert_eq!(
-            body.as_ref(),
-            b"{\"code\":\"grant_required\",\"message\":\"the account has no grant on this node\"}"
-        );
-
-        let response = ApiError::provider(ProtocolError::RefreshFailed, 400, ProviderError::OTHER)
-            .into_response();
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        assert_eq!(
-            body.as_ref(),
-            concat!(
-                "{\"code\":\"refresh_failed\",\"message\":\"the provider refused the refresh\",",
-                "\"provider_status\":400,\"provider_error\":\"other\"}"
-            )
-            .as_bytes()
-        );
+    /// Steps 3 and 5 for a record of the key of `view`: the record is one of the account of
+    /// the call, it opens with the user key of the delegation, and its kind is one of `kinds`.
+    pub fn open_with(
+        &self,
+        view: &View,
+        record: &Record,
+        kinds: &[Kind],
+    ) -> Result<Secret<Vec<u8>>, ApiError> {
+        if record.user_id != self.user_id {
+            return Err(ProtocolError::UserMismatch.into());
+        }
+        if record.key_id != view.key_id {
+            return Err(ProtocolError::NotAllowed.into());
+        }
+        let plaintext = record.open(&view.user_key)?;
+        if !record.kind().is_some_and(|kind| kinds.contains(&kind)) {
+            return Err(ApiError::with_message(
+                ProtocolError::NotAllowed,
+                "the call does not open a record of this kind",
+            ));
+        }
+        Ok(plaintext)
     }
 
-    #[test]
-    fn a_json_body_is_an_object_and_is_wiped_on_drop() {
-        assert!(JsonBody::parse(b"[]").is_err());
-        assert!(JsonBody::parse(b"not json").is_err());
-        let body = JsonBody::parse(br#"{"user_id":"u","n":5,"o":{},"z":null}"#).unwrap();
-        assert_eq!(body.user_id().unwrap(), "u");
-        assert_eq!(body.number("n").unwrap(), 5);
-        assert!(body.object("o").is_ok());
-        assert!(body.text("z").is_err());
-        assert_eq!(body.text_or_empty("z").unwrap(), "");
-        assert_eq!(body.text_or_empty("absent").unwrap(), "");
-        assert!(body.text("n").is_err());
-        assert!(JsonBody::parse(br#"{"user_id":""}"#)
-            .unwrap()
-            .user_id()
-            .is_err());
-        assert!(JsonBody::parse(br#"{"user_id":"a\nb"}"#)
-            .unwrap()
-            .user_id()
-            .is_err());
-        let long = format!("{{\"context\":\"{}\"}}", "c".repeat(257));
-        assert!(JsonBody::parse(long.as_bytes()).unwrap().context().is_err());
-        let fits = format!("{{\"context\":\"{}\"}}", "c".repeat(256));
-        assert!(JsonBody::parse(fits.as_bytes()).unwrap().context().is_ok());
+    /// Steps 3, 4 and 5 for the record of a call.
+    pub fn open(
+        &self,
+        record: &Record,
+        kinds: &[Kind],
+    ) -> Result<(View, Secret<Vec<u8>>), ApiError> {
+        if record.user_id != self.user_id {
+            return Err(ProtocolError::UserMismatch.into());
+        }
+        let view = self.delegation(&record.key_id)?;
+        let plaintext = self.open_with(&view, record, kinds)?;
+        Ok((view, plaintext))
     }
+
+    /// Steps 6 to 9: takes the record volume of `events`, writes their record and reads the
+    /// setting of the key at the same time, and judges the delegation by the setting. Returns
+    /// the name of the record: the call may use the delegation it looked at.
+    pub async fn record(&self, view: &View, events: Vec<Value>) -> Result<String, ApiError> {
+        let node = self.node;
+        let lengths: Vec<usize> = events
+            .iter()
+            .map(|event| serde_json::to_vec(event).map_or(0, |json| json.len()))
+            .collect();
+        node.limits
+            .take_volume(&self.user_id, lengths.into_iter(), node.now_ms())?;
+        let (written, read) = tokio::join!(
+            store::write_events(
+                node,
+                self.boot,
+                &view.key_id,
+                &view.name_key,
+                &view.log_pk,
+                &events
+            ),
+            store::read_setting(node, self.boot, &view.key_id, &view.name_key),
+        );
+        let (name, setting) = match (written, read) {
+            (Some(name), Some(setting)) => (name, setting),
+            _ => return Err(ProtocolError::LogStoreUnavailable.into()),
+        };
+        if let Err(erased) = node.delegations.judge(
+            &view.key_id,
+            view.instance,
+            setting.on_days(),
+            node.now_ms(),
+        ) {
+            if erased {
+                node.forget(&view.key_id);
+            }
+            return Err(ProtocolError::DelegationAbsent.into());
+        }
+        Ok(name)
+    }
+}
+
+/// An event: `t`, `time_ms`, then `record_id` when the call opens or creates a record, then
+/// `context` when the caller gave one, then the keys of its kind. Every value but `context` is
+/// one the node established itself.
+pub fn event(
+    kind: &str,
+    time_ms: u64,
+    record_id: Option<&str>,
+    context: &str,
+    rest: Value,
+) -> Value {
+    let mut event = serde_json::Map::new();
+    event.insert("t".to_string(), Value::from(kind));
+    event.insert("time_ms".to_string(), Value::from(time_ms));
+    if let Some(record_id) = record_id {
+        event.insert("record_id".to_string(), Value::from(record_id));
+    }
+    if !context.is_empty() {
+        event.insert("context".to_string(), Value::from(context));
+    }
+    if let Value::Object(rest) = rest {
+        event.extend(rest);
+    }
+    Value::Object(event)
 }

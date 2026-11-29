@@ -1,135 +1,234 @@
-//! `POST /v1/oauth/begin`, `POST /v1/oauth/complete` and `POST /v1/oauth/merge`
-//! (enclave.md 5.5 and 5.6).
+//! `POST /v4/oauth/begin`, `POST /v4/oauth/complete` and `POST /v4/oauth/merge`.
 //!
-//! The node creates the authorization address, the state and the PKCE verifier, and later
-//! exchanges the code itself. The token response becomes a record encrypted under the user
-//! key. With PKCE, a code that passes through the operator's callback is of no use outside the
-//! node: the verifier never leaves it.
+//! A provider issues an OAuth token to the node itself. The node makes the authorization
+//! address and signs it together with the key the authorization is bound to, and later
+//! exchanges the result of the authorization at the token address over a TLS connection that
+//! ends inside the node. The token leaves the node as a record encrypted under the user key
+//! of that key. With PKCE, an authorization code that passes through the operator domain is
+//! of no use outside the node that began the authorization: the verifier never leaves it.
+//!
+//! A node keeps no client value. The client id, the client secret, the redirect address and
+//! the publishable key are values of the operator domain, and each call that needs them
+//! carries them.
 
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::response::Response;
+use credential_enclave_protocol::definitions::{ClientKind, Definition, Pkce};
 use credential_enclave_protocol::encoding::b64u;
-use credential_enclave_protocol::log::EntryKind;
-use credential_enclave_protocol::{limits, statement, ProtocolError};
+use credential_enclave_protocol::keys::is_key_id;
+use credential_enclave_protocol::record::Kind;
+use credential_enclave_protocol::secret::Secret;
+use credential_enclave_protocol::statement;
+use credential_enclave_protocol::ProtocolError;
+use serde_json::{json, Value};
 
-use super::responses::{Begin, Complete, Merged};
+use super::definitions::{definition_of, release_of};
+use super::responses::{Begun, Tokens};
 use super::{
-    invalid, json_ok, provider_credentials, record_of, respond, Admission, ApiError, JsonBody,
+    event, json_ok, missing, provider_of, record_of, respond, respond_use, ApiError, JsonBody, Use,
 };
-use crate::log_store;
 use crate::oauth::{
-    self, authorization_url, call_token_address, check_params, token_request, ClientId,
-    ClientValues, PkceVerifier, ProviderError, TokenGrant,
+    authorization_url, call_token_address, check_params, token_request, ClientId, ClientValues,
+    OauthRecord, PkceVerifier, ProviderError, TokenGrant, TOKEN_RECORD_SHARE_BYTES,
+    TOKEN_RESPONSE_SHARE_BYTES, TOKEN_TIMEOUT,
 };
-use crate::providers::{ClientKind, Pkce};
-use crate::state::{events, lock, Node, PendingAuth};
+use crate::state::{Authorization, Node, AUTHORIZATION_MS};
 
 /// Longest `operator_state`, in characters.
 const OPERATOR_STATE_CHARS: usize = 1024;
-/// Longest `client_id` of a dynamic client, in characters.
+/// Longest `client_id` and longest `publishable_key`, in characters.
 const CLIENT_ID_CHARS: usize = 256;
+/// Longest `client_secret`, in characters.
+const CLIENT_SECRET_CHARS: usize = 1024;
+/// Longest `redirect_uri`, in characters.
+const REDIRECT_URI_CHARS: usize = 2048;
 /// Longest authorization code, in bytes.
-const CODE_LIMIT_BYTES: usize = 4096;
+const CODE_BYTES: usize = 4096;
 
-pub async fn begin(State(node): State<Arc<Node>>, request: Request) -> Response {
-    respond(run_begin(&node, request).await)
+/// The client values of a call.
+pub struct Client {
+    pub client_id: String,
+    pub client_secret: Secret<String>,
+    pub redirect_uri: String,
+    pub publishable_key: String,
 }
 
-async fn run_begin(node: &Node, request: Request) -> Result<Response, ApiError> {
+/// Which client values a call has to carry.
+///
+/// The id of a dynamically registered client is no value the operator domain keeps: the
+/// caller registers a client for one authorization and gives its id to `oauth/begin`. The
+/// node keeps that id with the authorization in progress and writes it into the plaintext of
+/// the record, so the calls after `oauth/begin` carry no client id for such a provider.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClientUse {
+    /// `oauth/begin`: the client id and the redirect address.
+    Begin,
+    /// `oauth/complete`: the redirect address, and the client id of a client the operator
+    /// registered.
+    Complete,
+    /// `refresh` and `revoke`: the client id of a client the operator registered.
+    Token,
+}
+
+fn without_control(text: &str, most: usize) -> bool {
+    text.chars().count() <= most && !text.chars().any(char::is_control)
+}
+
+impl Client {
+    /// Reads the object `client` of a call for a provider with the definition `definition`.
+    /// A value of another form is `invalid_request`.
+    pub fn read(
+        body: &JsonBody,
+        definition: &Definition,
+        needed: ClientUse,
+    ) -> Result<Client, ApiError> {
+        let invalid = || ApiError::invalid("client is missing or invalid");
+        let client = body.object("client").map_err(|_| invalid())?;
+        let text = |key: &str| match client.get(key) {
+            None | Some(Value::Null) => Ok(""),
+            Some(value) => value.as_str().ok_or_else(invalid),
+        };
+        let client_id = text("client_id")?;
+        let kept = needed != ClientUse::Begin && definition.client == ClientKind::Dynamic;
+        if !without_control(client_id, CLIENT_ID_CHARS) || (client_id.is_empty() && !kept) {
+            return Err(invalid());
+        }
+        let client_secret = text("client_secret")?;
+        if !without_control(client_secret, CLIENT_SECRET_CHARS) {
+            return Err(invalid());
+        }
+        let redirect_uri = text("redirect_uri")?;
+        if !without_control(redirect_uri, REDIRECT_URI_CHARS)
+            || redirect_uri.contains(' ')
+            || (redirect_uri.is_empty() && needed != ClientUse::Token)
+        {
+            return Err(invalid());
+        }
+        // A provider whose authorization address or token address carries the publishable
+        // key cannot be used without one.
+        let publishable_key = text("publishable_key")?;
+        let keyed = !definition.authorize.key_param.is_empty()
+            || definition.token.bearer == "publishable_key";
+        if !without_control(publishable_key, CLIENT_ID_CHARS)
+            || (publishable_key.is_empty() && keyed)
+        {
+            return Err(invalid());
+        }
+        Ok(Client {
+            client_id: client_id.to_string(),
+            client_secret: Secret::new(client_secret.to_string()),
+            redirect_uri: redirect_uri.to_string(),
+            publishable_key: publishable_key.to_string(),
+        })
+    }
+}
+
+pub async fn begin(State(node): State<Arc<Node>>, request: Request) -> Response {
+    respond(begun(&node, request).await)
+}
+
+/// Begins an authorization. The node begins one only for a key whose delegation it holds:
+/// the delegation has the account signing public key the authorization is bound to and the
+/// user key the token is encrypted under when the authorization is completed.
+///
+/// The statement the node signs names that public key. The secure program lets the app open
+/// the authorization address only when the statement is one of a node it verified and the
+/// key is its own: without that check the operator domain could begin the authorization
+/// under a key it knows, and open the record of the token.
+///
+/// The call uses no credential: it creates no record and takes no slot.
+async fn begun(node: &Node, request: Request) -> Result<Response, ApiError> {
     let body = JsonBody::read(node, request).await?;
     let user_id = body.user_id()?;
+    let key_id = body.text("key_id")?;
+    if !is_key_id(key_id) {
+        return Err(missing("key_id"));
+    }
     let provider = body.text("provider")?;
+    let now_ms = node.now_ms();
+    // 1. The delegation of the key, of the account of the call.
+    let view = node
+        .delegations
+        .view(key_id, now_ms)
+        .ok_or(ProtocolError::DelegationAbsent)?;
+    if view.user_id != user_id {
+        return Err(ProtocolError::UserMismatch.into());
+    }
+    // 2. The definition of the provider in the release the call names.
+    let release = release_of(node, &body)?;
+    let definition = definition_of(&release, provider)?;
+    // 3. The parameters the caller chose.
+    let empty = serde_json::Map::new();
+    let params = match body.get("params") {
+        None => &empty,
+        Some(value) => value.as_object().ok_or_else(|| missing("params"))?,
+    };
+    let params = check_params(definition, params)?;
+    // 4. The client values and the state of the caller.
+    let client = Client::read(&body, definition, ClientUse::Begin)?;
     let operator_state = body.text("operator_state")?;
     let valid_state = (1..=OPERATOR_STATE_CHARS).contains(&operator_state.len())
         && operator_state
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
     if !valid_state {
-        return Err(invalid("operator_state"));
+        return Err(missing("operator_state"));
     }
-    let empty = serde_json::Map::new();
-    let params = match body.get("params") {
-        None => &empty,
-        Some(value) => value.as_object().ok_or_else(|| invalid("params"))?,
-    };
-    let requested_client_id = body.text_or_empty("client_id")?;
-
-    // 1
-    node.ensure_open()?;
-    let config = node.operator_config()?;
-    let now_ms = node.now_ms();
-    let (key_id, sign_pk) = {
-        let account = node.account(user_id).ok_or(ProtocolError::GrantRequired)?;
-        let mut account = lock(&account);
-        let grant = account.active(now_ms)?;
-        (grant.key_id.clone(), grant.sign_pk)
-    };
-    let definition = node
-        .definitions
-        .get(provider)
-        .ok_or(ProtocolError::ProviderUnknown)?;
-    let credentials = provider_credentials(definition, &config, provider)?;
-    // 2
-    let params = check_params(definition, params)?;
-    // 3
-    let client_id = match definition.client {
-        ClientKind::Static => {
-            if !requested_client_id.is_empty() {
-                return Err(invalid("client_id"));
-            }
-            credentials.client_id.as_str()
+    // 5. The state and the PKCE verifier. The node does not read the state of the caller:
+    // the caller finds the node and the account of an authorization by it.
+    let node_state = b64u(&node.random::<16>()?);
+    let pkce = match definition.pkce {
+        Pkce::S256 => {
+            let random = Secret::<[u8; 32]>::try_from_fn(|bytes| node.platform.fill_random(bytes))?;
+            Some(PkceVerifier::new(&random))
         }
-        ClientKind::Dynamic => {
-            let length = requested_client_id.chars().count();
-            if !(1..=CLIENT_ID_CHARS).contains(&length)
-                || requested_client_id.chars().any(char::is_control)
-            {
-                return Err(invalid("client_id"));
-            }
-            requested_client_id
-        }
-    };
-    // 4: the verifier stays in the node. Its S256 challenge goes into the authorization
-    // address.
-    let node_state = b64u(&node.random_public::<16>()?);
-    let code_verifier = match definition.pkce {
-        Pkce::S256 => Some(PkceVerifier::new(&node.random_secret::<32>()?)),
         Pkce::None => None,
     };
-    let code_challenge = code_verifier.as_ref().map(PkceVerifier::challenge);
-    // 5
     let state = format!("{node_state}.{operator_state}");
+    // 6. The authorization address carries the SHA-256 of the verifier, not the verifier.
+    let challenge = pkce.as_ref().map(PkceVerifier::challenge);
     let url = authorization_url(
         definition,
-        client_id,
-        &credentials.redirect_uri,
+        &client.client_id,
+        &client.redirect_uri,
         &state,
-        code_challenge.as_deref(),
-        &credentials.publishable_key,
+        challenge.as_deref(),
+        &client.publishable_key,
         &params,
     );
-    // 6
-    let expires_ms = now_ms + limits::PENDING_AUTH_MS;
-    node.insert_pending(
+    // 7. The authorization in progress, for 600 seconds.
+    let expires_ms = now_ms.saturating_add(AUTHORIZATION_MS);
+    let kept = node.authorizations.begin(
         node_state,
-        PendingAuth {
-            user_id: user_id.to_string(),
-            key_id: key_id.clone(),
-            sign_pk,
-            provider: provider.to_string(),
-            code_verifier,
-            client_id: client_id.to_string(),
-            redirect_uri: credentials.redirect_uri.clone(),
+        Authorization {
             state: state.clone(),
-            expires_ms,
+            user_id: user_id.to_string(),
+            key_id: key_id.to_string(),
+            sign_pk: view.sign_pk,
+            provider: provider.to_string(),
+            dynamic_client_id: (definition.client == ClientKind::Dynamic)
+                .then(|| client.client_id.clone()),
+            release: release.clone(),
+            pkce,
+            until_ms: expires_ms,
         },
+        now_ms,
     );
+    if !kept {
+        return Err(ProtocolError::AccountLimit.into());
+    }
     let statement = statement::oauth_begin(
-        &node.keys, user_id, &key_id, &sign_pk, provider, &state, &url, now_ms,
+        &node.keys,
+        user_id,
+        &view.sign_pk,
+        provider,
+        &url,
+        expires_ms,
+        now_ms,
     );
-    Ok(json_ok(&Begin {
+    Ok(json_ok(&Begun {
         authorization_url: url,
         state,
         statement,
@@ -138,209 +237,234 @@ async fn run_begin(node: &Node, request: Request) -> Result<Response, ApiError> 
 }
 
 pub async fn complete(State(node): State<Arc<Node>>, request: Request) -> Response {
-    respond(run_complete(&node, request).await)
+    let outcome = completed(&node, request).await;
+    respond_use(&node, outcome)
 }
 
-async fn run_complete(node: &Node, request: Request) -> Result<Response, ApiError> {
-    let admission = Admission::of_request();
-    let body = JsonBody::read_within(node, request, &admission).await?;
-    let user_id = body.user_id()?;
-    let state = body.text("state")?;
-    let code = body.text("code")?;
-    if code.is_empty() || code.len() > CODE_LIMIT_BYTES {
-        return Err(invalid("code"));
+/// Completes an authorization: the node exchanges the code at the token address and makes
+/// the record of the token under the user key of the key the authorization began under.
+///
+/// The authorization leaves the memory of the node right before the request to the token
+/// address, so one authorization is used at the token address once. A call that ends before
+/// that leaves it in place, and the caller can send the same call again within its time: a
+/// node whose slots were full for a moment, or a log store that did not answer for a moment,
+/// does not throw away the consent a user gave on the pages of a provider.
+async fn completed(node: &Node, request: Request) -> Result<Response, ApiError> {
+    let mut body = JsonBody::read(node, request).await?;
+    let user_id = body.user_id()?.to_string();
+    let context = body.context()?.to_string();
+    let state = body.text("state")?.to_string();
+    let node_state = state.split('.').next().unwrap_or_default().to_string();
+    let found = node.authorizations.find(&node_state, node.now_ms());
+    // 1. The slot, counted for the provider of the authorization.
+    let provider = found
+        .as_ref()
+        .map_or("", |authorization| authorization.provider.as_str());
+    let call = Use::begin(node, &user_id, provider)?;
+    body.attribute(&user_id)?;
+    // 2. The form of the request, and the authorization in progress.
+    let code = body.text("code")?.to_string();
+    if code.is_empty() || code.len() > CODE_BYTES || code.chars().any(char::is_control) {
+        return Err(missing("code"));
     }
-
-    // A node that cannot write to its log store ends the call before it uses the pending
-    // authorization up: the same call passes once the node can write.
-    node.log_store.ensure_ready(node.now_ms())?;
-
-    // What the call holds while it waits is under the body budget of the node: the response
-    // of the token address while it arrives, and then the record and the public fields it
-    // answers with, while the log store confirms its entry. The call takes that share
-    // within the time of its admission, before it uses the pending authorization up: a call
-    // that ends with `capacity_unavailable` here spent no code and called no provider.
-    let _token_share = admission
-        .budget(node, oauth::TOKEN_RESPONSE_SHARE_BYTES)
-        .await?;
-
-    // 1: the pending authorization is found by its node_state and used once.
-    let node_state = state.split('.').next().unwrap_or_default();
-    let pending = node
-        .take_pending(node_state)
-        .filter(|pending| pending.state == state)
+    let authorization = found
+        .filter(|authorization| authorization.state == state)
         .ok_or(ProtocolError::StateUnknown)?;
-    if pending.user_id != user_id {
+    if authorization.user_id != user_id {
         return Err(ProtocolError::UserMismatch.into());
     }
-
-    // 2
-    node.ensure_open()?;
-    let config = node.operator_config()?;
-    let definition = node
-        .definitions
-        .get(&pending.provider)
-        .ok_or(ProtocolError::ProviderUnknown)?;
-    let credentials = provider_credentials(definition, &config, &pending.provider)?;
-    let account = node.account(user_id).ok_or(ProtocolError::GrantRequired)?;
-    // An account at its limit of pending entries does not spend the authorization code.
-    log_store::admit(node, &account).await?;
-    {
-        let mut account = lock(&account);
-        let grant = account.active(node.now_ms())?;
-        // The grant in force is the grant the authorization started under: all 32 bytes of
-        // the account signing public key, not the 8-byte key_id (protocol.md 8.2).
-        if grant.sign_pk != pending.sign_pk {
-            return Err(ProtocolError::KeyMismatch.into());
-        }
+    let release = authorization.release.clone();
+    let definition = definition_of(&release, &authorization.provider)?;
+    let client = Client::read(&body, definition, ClientUse::Complete)?;
+    drop(body);
+    // 4. The delegation is the one of the key the authorization began under: all 32 bytes
+    // of the account signing public key, not the `key_id` alone.
+    let view = call.delegation(&authorization.key_id)?;
+    if view.sign_pk != authorization.sign_pk {
+        return Err(ProtocolError::KeyMismatch.into());
     }
-
-    // The random values of the record are drawn before the code is spent: a failure of the
-    // random source ends the call with `internal` and nothing changed.
-    let id = node.random_public::<16>()?;
-    let nonce = node.random_public::<12>()?;
-
-    // 3: the exchange runs outside the account lock.
+    // The response of the token address, and then the record and the public fields the call
+    // answers with, are under the body memory of the node.
+    let _share = node
+        .limits
+        .reserve_for(&user_id, TOKEN_RESPONSE_SHARE_BYTES)?;
+    // 6 to 9. The record of the exchange names the record the node is about to make.
+    let id = node.random::<16>()?;
+    let nonce = node.random::<12>()?;
+    let destination = definition.token_destination()?;
+    let record_id = b64u(&id);
+    let exchange = event(
+        "token_exchange",
+        node.now_ms(),
+        Some(&record_id),
+        &context,
+        json!({
+            "provider": authorization.provider,
+            "definitions": release.release,
+            "definitions_sha256": release.sha256,
+            "host": destination.host(),
+            "path": destination.request_target(),
+        }),
+    );
+    let log_item = call.record(&view, vec![exchange]).await?;
+    // 11. The authorization is used once: it is gone before the request leaves.
+    let authorization = node
+        .authorizations
+        .take(&node_state, node.now_ms())
+        .ok_or(ProtocolError::StateUnknown)?;
+    // A dynamically registered client: the id the authorization began with.
+    let client_id = authorization
+        .dynamic_client_id
+        .as_deref()
+        .unwrap_or(&client.client_id);
     let request = token_request(
         definition,
         &ClientValues {
-            client_id: ClientId::Configured(&pending.client_id),
-            client_secret: &credentials.client_secret,
-            publishable_key: &credentials.publishable_key,
+            client_id: ClientId::Configured(client_id),
+            client_secret: &client.client_secret,
+            publishable_key: &client.publishable_key,
         },
         &TokenGrant::Exchange {
-            code,
-            redirect_uri: &pending.redirect_uri,
-            code_verifier: pending.code_verifier.as_ref(),
+            code: &code,
+            redirect_uri: &client.redirect_uri,
+            code_verifier: authorization.pkce.as_ref(),
         },
     )?;
-    // An authorization code is used once, so a call that passed its time limit is not
-    // continued: the exchange ends with the call, with `provider_status` 0.
-    let response = tokio::time::timeout(
-        node.limits.token_timeout,
-        call_token_address(node, definition, request),
-    )
-    .await
-    .map_err(|_| ApiError::provider(ProtocolError::ExchangeFailed, 0, ProviderError::NONE))?
-    .map_err(|failure| {
-        ApiError::provider(ProtocolError::ExchangeFailed, failure.status, failure.error)
-    })?;
-
-    // 4, 5: the token response becomes the plaintext of the record. The public fields pass
-    // rule E4 before anything is created: a response that fails it leaves no record, no
-    // public field and no entry.
-    let now_ms = node.now_ms();
-    let dynamic_client =
-        (definition.client == ClientKind::Dynamic).then_some(pending.client_id.as_str());
-    let plaintext = response.into_plaintext(now_ms, dynamic_client);
-    let public = plaintext.public_fields(definition, None)?;
-    // The record and its event are created under the account lock.
-    let (record, place) = {
-        let mut account = lock(&account);
-        node.ensure_open()?;
-        let grant = account.active(now_ms)?;
-        if grant.sign_pk != pending.sign_pk {
-            return Err(ProtocolError::KeyMismatch.into());
+    let answered =
+        tokio::time::timeout(TOKEN_TIMEOUT, call_token_address(node, definition, request)).await;
+    let response = match answered {
+        Err(_) => {
+            return Err(ApiError::provider(ProtocolError::Timeout, 0, ProviderError::NONE).used())
         }
-        // The token address answered, and its response is a token object a node would not
-        // read again from a record: no record is made of it, and no entry.
-        let record = plaintext
-            .seal(&grant, &id, &nonce, user_id, &pending.provider)
-            .ok_or_else(|| {
-                ApiError::provider(ProtocolError::ExchangeFailed, 200, ProviderError::NONE)
-            })?;
-        let place = node.create_event(
-            &mut account,
-            user_id,
-            &grant.key_id,
-            &grant.log_pk,
-            now_ms,
-            EntryKind::Control,
-            events::connection_created(&record.id, &pending.provider, public.scope(definition)),
-        )?;
-        (record, place)
+        Ok(Err(failure)) if !failure.sent => {
+            // No byte of the request left the node: the authorization was not used.
+            node.authorizations.restore(node_state, authorization);
+            return Err(ApiError::provider(
+                ProtocolError::ProviderUnreachable,
+                0,
+                ProviderError::NONE,
+            ));
+        }
+        Ok(Err(failure)) => {
+            return Err(ApiError::provider(
+                ProtocolError::ExchangeFailed,
+                failure.status,
+                failure.error,
+            )
+            .used())
+        }
+        Ok(Ok(response)) => response,
     };
-    // The parsed token is not held while the call waits for the log store: what it answers
-    // with is the record and the public fields.
-    drop(plaintext);
-    // The record leaves only after the log store confirmed the entry. When it does not, the
-    // record is dropped here and the tokens with it: the connection is started again.
-    let log = log_store::commit(node, user_id, &account, &[(place, true)])
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(ApiError::internal)?;
-    let statement = statement::oauth_complete(
-        &node.keys,
-        user_id,
-        &pending.key_id,
-        &pending.sign_pk,
-        &pending.provider,
-        &pending.state,
-        &record.id,
-        now_ms,
-    );
-    Ok(json_ok(&Complete {
+    let obtained_ms = node.now_ms();
+    let plaintext =
+        response.into_plaintext(obtained_ms, authorization.dynamic_client_id.as_deref());
+    let public = plaintext
+        .public_fields(definition, None)
+        .map_err(|withheld| ApiError::from(ProtocolError::from(withheld)).used())?;
+    // A token object a node would not read again from a record: no record is made of it.
+    let record = plaintext
+        .seal(&view, &id, &nonce, &authorization.provider)
+        .ok_or_else(|| {
+            ApiError::provider(ProtocolError::ExchangeFailed, 200, ProviderError::NONE).used()
+        })?;
+    Ok(json_ok(&Tokens {
         record,
         public,
-        statement,
-        log,
+        log_item,
     }))
 }
 
 pub async fn merge(State(node): State<Arc<Node>>, request: Request) -> Response {
-    respond(run_merge(&node, request).await)
+    let outcome = merged(&node, request).await;
+    respond_use(&node, outcome)
 }
 
-/// Moves the refresh token of the previous record into a new record that has none
-/// (protocol.md 8.3) and returns the new record encrypted again under its own `id`. No entry
-/// is created and no provider is called.
+/// Makes a record with the refresh token of an earlier record of the same key and provider,
+/// when the record of the call has none. A provider can leave the refresh token out when an
+/// account is connected a second time, and which earlier connection is of the same account
+/// is known only after the authorization is completed: so this is a call of its own.
 ///
-/// A record whose plaintext, or a token of it, is above what a node reads is
-/// `record_invalid`, and so is a merged token a node would not read again from a record: the
-/// call creates no entry, so it has none to make that judgement behind. It handles records
-/// of kind `oauth` alone, whose plaintext a node made of a token response.
-async fn run_merge(node: &Node, request: Request) -> Result<Response, ApiError> {
-    let body = JsonBody::read(node, request).await?;
-    let user_id = body.user_id()?;
+/// The call opens and makes records, so it is processed like every call that uses a
+/// credential: the setting of the key is read before the user key opens a record. It sends
+/// nothing to a provider, and what the caller receives is a record under the user key: it
+/// gives the operator domain no plaintext.
+async fn merged(node: &Node, request: Request) -> Result<Response, ApiError> {
+    let mut body = JsonBody::read(node, request).await?;
+    let user_id = body.user_id()?.to_string();
+    let context = body.context()?.to_string();
+    // 1
+    let call = Use::begin(node, &user_id, provider_of(&body, "record"))?;
+    body.attribute(&user_id)?;
+    let _share = node
+        .limits
+        .reserve_for(&user_id, 2 * TOKEN_RECORD_SHARE_BYTES)?;
+    // 2
+    let release = release_of(node, &body)?;
+    // 3
     let record = record_of(&body, "record")?;
     let previous = record_of(&body, "previous")?;
-
-    node.ensure_open()?;
-    let grant = {
-        let account = node.account(user_id).ok_or(ProtocolError::GrantRequired)?;
-        let mut account = lock(&account);
-        account.active(node.now_ms())?
-    };
-    let (new, old) = oauth::open_records(&grant, user_id, &record, &previous)?;
-    if record.provider != previous.provider {
+    drop(body);
+    let definition = definition_of(&release, &record.provider)?;
+    if record.key_id != previous.key_id || record.provider != previous.provider {
         return Err(ApiError::with_message(
-            ProtocolError::InvalidRequest,
-            "the two records are of different providers",
+            ProtocolError::NotAllowed,
+            "the two records are of different keys or providers",
         ));
     }
-    let definition = node
-        .definitions
-        .get(&record.provider)
-        .ok_or(ProtocolError::ProviderUnknown)?;
-    let new = new.parse()?;
-    let old = old.parse()?;
-    new.within_bounds(definition)?;
-    old.within_bounds(definition)?;
-    let merged = new.with_refresh_token_of(&old, &definition.token_container);
-    let public = merged.public_fields(definition, None)?;
-    let nonce = node.random_public::<12>()?;
-    let merged = merged
-        .seal(
-            &grant,
-            &record.id_bytes()?,
-            &nonce,
-            user_id,
-            &record.provider,
-        )
-        .ok_or(ProtocolError::RecordInvalid)?;
-    Ok(json_ok(&Merged {
-        record: merged,
+    // 4 and 5. Both records are of kind `oauth`: the refresh token of an imported record is
+    // not moved into a record a node made of a token response.
+    let (view, new) = call.open(&record, &[Kind::Oauth])?;
+    let old = call.open_with(&view, &previous, &[Kind::Oauth])?;
+    // 6 to 9
+    let merge = event(
+        "token_merge",
+        node.now_ms(),
+        Some(&record.id),
+        &context,
+        json!({
+            "provider": record.provider,
+            "definitions": release.release,
+            "definitions_sha256": release.sha256,
+            "previous_record_id": previous.id,
+        }),
+    );
+    let log_item = call.record(&view, vec![merge]).await?;
+    // 10
+    let invalid = || ApiError::from(ProtocolError::RecordInvalid);
+    let new = OauthRecord::of(Kind::Oauth, new)
+        .ok_or_else(invalid)?
+        .parse()
+        .map_err(ProtocolError::from)?;
+    let old = OauthRecord::of(Kind::Oauth, old)
+        .ok_or_else(invalid)?
+        .parse()
+        .map_err(ProtocolError::from)?;
+    new.within_bounds(definition).map_err(ProtocolError::from)?;
+    old.within_bounds(definition).map_err(ProtocolError::from)?;
+    // 11. A record that has a refresh token, or whose earlier record has none, is returned
+    // as it is.
+    let container = definition.token_container.as_str();
+    if new.has_refresh_token(container) || !old.has_refresh_token(container) {
+        let public = new
+            .public_fields(definition, None)
+            .map_err(ProtocolError::from)?;
+        return Ok(json_ok(&Tokens {
+            record,
+            public,
+            log_item,
+        }));
+    }
+    let merged = new.with_refresh_token_of(&old, container);
+    let public = merged
+        .public_fields(definition, None)
+        .map_err(ProtocolError::from)?;
+    let nonce = node.random::<12>()?;
+    let record = merged
+        .seal(&view, &record.id_bytes()?, &nonce, &record.provider)
+        .ok_or_else(invalid)?;
+    Ok(json_ok(&Tokens {
+        record,
         public,
+        log_item,
     }))
 }

@@ -1,129 +1,132 @@
-//! `POST /v1/revoke-token` (enclave.md 5.7): revokes the token of an OAuth record at its
-//! provider.
+//! `POST /v4/revoke`: the node asks the provider of a record to revoke its token.
+//!
+//! The token the request names is the refresh token of the record, or its access token when
+//! it has none. A provider without a revocation address, and a revocation address that
+//! refuses or does not answer, are no failure of the call: the response says `revoked` false.
+//! What leaves the node of the answer of the provider is that one bit.
+//!
+//! Deleting the record the caller stored is no act of the node: the operator domain can keep
+//! copies of a record.
 
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::response::Response;
-use credential_enclave_protocol::log::EntryKind;
+use credential_enclave_protocol::definitions::ClientKind;
+use credential_enclave_protocol::record::Kind;
 use credential_enclave_protocol::ProtocolError;
+use serde_json::json;
 
+use super::definitions::{definition_of, release_of};
+use super::oauth::{Client, ClientUse};
 use super::responses::Revoked;
-use super::{json_ok, provider_credentials, record_of, respond, ApiError, JsonBody};
-use crate::log_store;
+use super::{event, json_ok, provider_of, record_of, respond_use, ApiError, JsonBody, Use};
 use crate::oauth::{
-    self, revoke_request, ClientId, ClientValues, OauthPlaintext, Unusable, REVOKE_TIMEOUT,
+    revoke_request, ClientId, ClientValues, OauthRecord, REVOKE_TIMEOUT, TOKEN_RECORD_SHARE_BYTES,
 };
-use crate::state::{events, lock, Node};
+use crate::state::Node;
 
-pub async fn revoke_token(State(node): State<Arc<Node>>, request: Request) -> Response {
-    respond(run(&node, request).await)
+pub async fn revoke(State(node): State<Arc<Node>>, request: Request) -> Response {
+    let outcome = revoked(&node, request).await;
+    respond_use(&node, outcome)
 }
 
-/// Creates the entry `connection_removed` and writes it to the log store, then calls the
-/// revocation address when the definition has one. The token sent is the refresh token when
-/// the record has one, else the access token, with its `token_type_hint`. A provider without a
-/// revocation address and a revocation call that fails are not errors: the response says
-/// `revoked: false`.
-///
-/// The entry is created before the call, so it cannot hold the outcome of the call. Its
-/// `provider_revoke` field records whether the node calls the revocation address after this
-/// entry. The outcome of the call is the `revoked` of the response: one bit, whether the
-/// revocation address answered with a 2xx status. Nothing else of that answer leaves the node.
-async fn run(node: &Node, request: Request) -> Result<Response, ApiError> {
-    let body = JsonBody::read(node, request).await?;
-    let user_id = body.user_id()?;
+async fn revoked(node: &Node, request: Request) -> Result<Response, ApiError> {
+    let mut body = JsonBody::read(node, request).await?;
+    let user_id = body.user_id()?.to_string();
+    let context = body.context()?.to_string();
+    // 1
+    let call = Use::begin(node, &user_id, provider_of(&body, "record"))?;
+    body.attribute(&user_id)?;
+    let _share = node
+        .limits
+        .reserve_for(&user_id, TOKEN_RECORD_SHARE_BYTES)?;
+    // 2
+    let release = release_of(node, &body)?;
+    // 3
     let record = record_of(&body, "record")?;
-    body.context()?;
-
-    node.ensure_open()?;
-    let config = node.operator_config()?;
-    let account = node.account(user_id).ok_or(ProtocolError::GrantRequired)?;
-    log_store::admit(node, &account).await?;
-    let (place, call) = {
-        let mut account = lock(&account);
-        node.ensure_open()?;
-        let now_ms = node.now_ms();
-        let grant = account.active(now_ms)?;
-        let opened = oauth::open_record(&grant, user_id, &record)?;
-        let definition = node
-            .definitions
-            .get(&record.provider)
-            .ok_or(ProtocolError::ProviderUnknown)?;
-        let credentials = provider_credentials(definition, &config, &record.provider)?;
-        // A plaintext, or a token of it, above what a node reads: the node sends no token of
-        // such a record, as of a record without a token, and the entry says so
-        // (`provider_revoke` false).
-        let bounded = opened
-            .parse()
-            .and_then(|parsed| parsed.within_bounds(definition).map(|()| parsed));
-        let parsed = match bounded {
-            Ok(parsed) => Some(parsed),
-            Err(Unusable::Invalid) => return Err(ProtocolError::RecordInvalid.into()),
-            Err(Unusable::AboveBounds) => None,
-        };
-        let recorded_client_id = parsed.as_ref().and_then(OauthPlaintext::client_id);
-        let call = match (
-            &definition.revoke,
-            definition.revoke_destination(),
-            parsed
-                .as_ref()
-                .and_then(|parsed| parsed.revocation_token(&definition.token_container)),
-        ) {
-            (Some(revoke), Some(destination), Some((token, hint))) => Some(revoke_request(
-                revoke,
-                destination,
-                &ClientValues {
-                    client_id: match &recorded_client_id {
-                        Some(client_id) => ClientId::Recorded(client_id),
-                        None => ClientId::Configured(&credentials.client_id),
-                    },
-                    client_secret: &credentials.client_secret,
-                    publishable_key: &credentials.publishable_key,
-                },
-                &token,
-                hint,
-            )),
-            _ => None,
-        };
-        let place = node.create_event(
-            &mut account,
-            user_id,
-            &grant.key_id,
-            &grant.log_pk,
-            now_ms,
-            EntryKind::Control,
-            events::connection_removed(&record.id, &record.provider, call.is_some()),
-        )?;
-        (place, call)
+    let definition = definition_of(&release, &record.provider)?;
+    let client = Client::read(&body, definition, ClientUse::Token)?;
+    drop(body);
+    // 4 and 5
+    let (view, plaintext) = call.open(&record, &[Kind::Oauth, Kind::OauthImported])?;
+    let kind = record.kind().ok_or(ProtocolError::RecordInvalid)?;
+    let opened = OauthRecord::of(kind, plaintext).ok_or(ProtocolError::NotAllowed)?;
+    // 6 to 9. The record is stored before the request, so it cannot hold the outcome: it
+    // says whether the node sends a request to a revocation address.
+    let destination = match &definition.revoke {
+        Some(revoke) => definition
+            .revoke_destination()
+            .map(|destination| (revoke, destination)),
+        None => None,
     };
-
-    // The revocation address is called only after the log store confirmed the entry.
-    let log = log_store::commit(node, user_id, &account, &[(place, true)])
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(ApiError::internal)?;
-    let revoked = match call {
-        None => false,
-        Some(request) => {
-            let outcome = tokio::time::timeout(REVOKE_TIMEOUT, async {
-                let exchange = node
-                    .egress
-                    .send_to_provider(
-                        node.platform.as_ref(),
-                        None,
-                        request,
-                        node.now_ms(),
-                        REVOKE_TIMEOUT,
-                    )
-                    .await
-                    .ok()?;
-                Some(exchange.status)
-            })
-            .await;
-            matches!(outcome, Ok(Some(status)) if (200..300).contains(&status))
-        }
+    let (host, path) = match &destination {
+        Some((_, destination)) => (destination.host(), destination.request_target()),
+        None => ("", ""),
     };
-    Ok(json_ok(&Revoked { revoked, log }))
+    let revocation = event(
+        "token_revoke",
+        node.now_ms(),
+        Some(&record.id),
+        &context,
+        json!({
+            "provider": record.provider,
+            "definitions": release.release,
+            "definitions_sha256": release.sha256,
+            "host": host,
+            "path": path,
+            "sent": destination.is_some(),
+        }),
+    );
+    let log_item = call.record(&view, vec![revocation]).await?;
+    let Some((revoke, destination)) = destination else {
+        return Ok(json_ok(&Revoked {
+            revoked: false,
+            log_item,
+        }));
+    };
+    // 10
+    let plaintext = opened.parse().map_err(ProtocolError::from)?;
+    plaintext
+        .within_bounds(definition)
+        .map_err(ProtocolError::from)?;
+    let (token, hint) = plaintext
+        .revocation_token(&definition.token_container)
+        .ok_or(ProtocolError::RecordInvalid)?;
+    let recorded = match definition.client {
+        ClientKind::Dynamic => plaintext.client_id(),
+        ClientKind::Static => None,
+    };
+    // 11
+    let request = revoke_request(
+        revoke,
+        destination,
+        &ClientValues {
+            client_id: match &recorded {
+                Some(client_id) => ClientId::Recorded(client_id),
+                None => ClientId::Configured(&client.client_id),
+            },
+            client_secret: &client.client_secret,
+            publishable_key: &client.publishable_key,
+        },
+        &token,
+        hint,
+    );
+    let answered = tokio::time::timeout(REVOKE_TIMEOUT, async {
+        let exchange = node
+            .egress
+            .send_to_provider(
+                node.platform.as_ref(),
+                None,
+                request,
+                node.now_ms(),
+                REVOKE_TIMEOUT,
+            )
+            .await
+            .ok()?;
+        Some(exchange.status)
+    })
+    .await;
+    let revoked = matches!(answered, Ok(Some(status)) if (200..300).contains(&status));
+    Ok(json_ok(&Revoked { revoked, log_item }))
 }

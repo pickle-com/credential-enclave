@@ -1,281 +1,321 @@
-//! `POST /v1/refresh` (enclave.md 5.7): renews the token of an OAuth record.
+//! `POST /v4/refresh`: the node refreshes a token at the token address of its provider and
+//! makes a new record of the same `id`.
+//!
+//! Some providers replace the refresh token at every refresh and end the one before. When the
+//! response of such a refresh does not reach the caller, the record with the new refresh token
+//! is lost, and the user has to connect the account again. So:
+//!
+//! - the node keeps the response of a refresh that succeeded for 3,600 seconds, under the
+//!   `key_id` and the SHA-256 of the `ct` of the record the refresh was asked for, sixteen
+//!   for one `key_id`. What it keeps is a record under the user key and public fields: no
+//!   secret. A refresh of the same record gets that response as it is, without a new record
+//!   and without a request to the token address;
+//! - a request to the token address that passes the time limit of 15 seconds ends the call
+//!   with `timeout` and `used` true, and the node goes on waiting for its response until 120
+//!   seconds after the call began. A response that succeeds then is made into the record and
+//!   kept, and a later refresh of the same record receives it;
+//! - a refresh that arrives while another one of the same record waits for the token address
+//!   sends nothing itself and waits for the outcome of that one. Two requests that carry the
+//!   same refresh token would leave one of them with a token the provider has ended.
+//!
+//! A caller sends a refresh that ended with `used` true to the same node again: another node
+//! holds no kept response. The node keeps nothing of a key whose delegation is gone.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Request, State};
+use axum::http::header::{HeaderValue, CONTENT_TYPE};
 use axum::response::Response;
-use credential_enclave_protocol::log::EntryKind;
+use credential_enclave_protocol::definitions::ClientKind;
+use credential_enclave_protocol::encoding::to_json;
+use credential_enclave_protocol::record::{Kind, Record};
 use credential_enclave_protocol::ProtocolError;
-use tokio::task::JoinHandle;
+use hyper::body::Bytes;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
-use super::responses::{json_refreshed, Refreshed, RefreshedBody};
-use super::{
-    above_bounds, narrowed, provider_credentials, record_of, respond, Admission, ApiError, JsonBody,
-};
-use crate::faults::joined;
-use crate::log_store;
+use super::definitions::{definition_of, release_of};
+use super::oauth::{Client, ClientUse};
+use super::responses::Tokens;
+use super::{event, provider_of, record_of, respond_use, ApiError, JsonBody, Use};
+use crate::limits::Reservation;
 use crate::oauth::{
-    self, call_token_address, token_request, ClientId, ClientValues, OauthPlaintext, ProviderError,
-    TokenGrant, Unusable,
+    call_token_address, token_request, ClientId, ClientValues, OauthPlaintext, OauthRecord,
+    ProviderError, TokenGrant, TOKEN_RECORD_SHARE_BYTES, TOKEN_RESPONSE_SHARE_BYTES, TOKEN_TIMEOUT,
 };
-use crate::state::{events, lock, refresh_key, Node};
+use crate::state::{DefinitionRelease, Joined, Node, Refreshed, View};
+
+/// How long after the start of a call the node waits for the response of the token address:
+/// 120 seconds.
+const LATE_LIMIT: Duration = Duration::from_secs(120);
 
 pub async fn refresh(State(node): State<Arc<Node>>, request: Request) -> Response {
-    respond(run(&node, request).await)
+    let outcome = refreshed(&node, request).await;
+    respond_use(&node, outcome)
 }
 
-/// Creates the entry `credential_refreshed` and writes it to the log store, then calls the
-/// token address with `grant_type=refresh_token` and returns the same `id` encrypted again
-/// with the merged token (protocol.md 8.3). The entry is created before the call, so a refresh
-/// the provider refuses is on the log as well.
-///
-/// A successful response is kept for 3,600 seconds under the hash of the `ct` of the record
-/// that was sent. When the same account sends the same record again within that time, the
-/// node answers with the kept response: it calls no provider and creates no entry. A provider
-/// that rotates refresh tokens invalidates the old token at the first call, so without this a
-/// response that never reached the caller would end the connection. The node keeps those
-/// responses up to a sum over every account and drops the ones it kept first above it
-/// (`Node::bound_kept_refreshes`): a repeated call with the record of a response that was
-/// dropped calls the token address once more.
-///
-/// The token address call runs on a task of its own. The call waits for it for the time limit
-/// of a token address call and then fails with `refresh_failed` and `provider_status` 0; the
-/// task goes on until the late limit, when a place among the late tasks is free, and a success
-/// that arrives late is kept the same way: the next call with the same record gets it. Without
-/// a free place the task is ended at the time limit, as the call is.
-///
-/// The call holds two shares of the body budget of the node. The share of its request, from
-/// the reading of its body to its end (`JsonBody::read_within`). And the share of what it
-/// holds while it waits for the token address (`oauth::refresh_share`): the parsed plaintext
-/// of its record, which it merges the response into, and the response while it arrives. It
-/// takes the second for the largest plaintext a node parses before its entry is created,
-/// within the time of its admission, and ends with `capacity_unavailable` without it: no
-/// entry, no provider call. It gives back what its plaintext does not need once the record
-/// is open, and the exchange holds the rest until it has ended, also after the call gave up
-/// waiting for it.
-async fn run(node: &Arc<Node>, request: Request) -> Result<Response, ApiError> {
-    let admission = Admission::of_request();
-    let body = JsonBody::read_within(node, request, &admission).await?;
-    let user_id = body.user_id()?;
-    let record = record_of(&body, "record")?;
-    body.context()?;
-
-    node.ensure_open()?;
-    let config = node.operator_config()?;
-    let account = node.account(user_id).ok_or(ProtocolError::GrantRequired)?;
-    log_store::admit(node, &account).await?;
-    let token_share = admission.budget(node, oauth::REFRESH_SHARE_BYTES).await?;
-    let replay_key = refresh_key(&record);
-    let (grant, old, place, definition, credentials) = {
-        let mut account = lock(&account);
-        node.ensure_open()?;
-        let now_ms = node.now_ms();
-        let grant = account.active(now_ms)?;
-        let opened = oauth::open_record(&grant, user_id, &record)?;
-        // The record opened under the grant of this account: a kept response of this record
-        // is the answer.
-        if let Some(kept) = account.kept_refresh(&replay_key, now_ms) {
-            return Ok(json_refreshed(kept));
+/// The response of a refresh that ended with `outcome`.
+fn answer(outcome: Refreshed) -> Result<Response, ApiError> {
+    match outcome {
+        Refreshed::Done(body) => {
+            let mut response = Response::new(Body::from(body));
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Ok(response)
         }
-        let definition = node
-            .definitions
-            .get(&record.provider)
-            .ok_or(ProtocolError::ProviderUnknown)?;
-        let credentials = provider_credentials(definition, &config, &record.provider)?;
-        // A plaintext, or a token of it, above what a node reads is not judged here: that
-        // judgement depends on the content of the plaintext, so the call goes on to its
-        // entry and ends after it, without a provider call.
-        let bounded = opened
-            .parse()
-            .and_then(|old| old.within_bounds(definition).map(|()| old));
-        let old = match bounded {
-            Ok(old) => Some(old),
-            Err(Unusable::Invalid) => return Err(ProtocolError::RecordInvalid.into()),
-            Err(Unusable::AboveBounds) => None,
-        };
-        // A record without a refresh token cannot be renewed: the plaintext lacks what this
-        // call needs. No entry is created and no provider is called.
-        let lacks_refresh_token = old
-            .as_ref()
-            .is_some_and(|old| old.refresh_token(&definition.token_container).is_none());
-        if lacks_refresh_token {
-            return Err(ApiError::with_message(
-                ProtocolError::RecordInvalid,
-                "the record holds no refresh token",
-            ));
-        }
-        let place = node.create_event(
-            &mut account,
-            user_id,
-            &grant.key_id,
-            &grant.log_pk,
-            now_ms,
-            EntryKind::Use,
-            events::credential_refreshed(&record.id, &record.provider),
-        )?;
-        (grant, old, place, definition, credentials)
-    };
-    // The call holds no more than the share of this plaintext and of the response.
-    let plaintext_room = old.as_ref().map_or(0, OauthPlaintext::room);
-    let token_share = narrowed(token_share, oauth::refresh_share(plaintext_room));
-
-    // The token address is called only after the log store confirmed the entry that holds the
-    // event. The provider call runs outside the account lock.
-    let log = log_store::commit(node, user_id, &account, &[(place, true)])
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(ApiError::internal)?;
-    // A record above what a node reads: the entry of the call is confirmed, and the call ends
-    // here. No provider is called.
-    let Some(old) = old else {
-        return Err(above_bounds());
-    };
-    let refresh_token = old
-        .refresh_token(&definition.token_container)
-        .ok_or(ProtocolError::RecordInvalid)?;
-    // A dynamically registered client refreshes with the client id stored in the record.
-    let recorded_client_id = old.client_id();
-    let client_id = match &recorded_client_id {
-        Some(client_id) => ClientId::Recorded(client_id),
-        None => ClientId::Configured(&credentials.client_id),
-    };
-    let request = token_request(
-        definition,
-        &ClientValues {
-            client_id,
-            client_secret: &credentials.client_secret,
-            publishable_key: &credentials.publishable_key,
-        },
-        &TokenGrant::Refresh {
-            refresh_token: &refresh_token,
-        },
-    )?;
-
-    // The exchange: the call of the token address, the merge, the public fields, the record,
-    // and the kept response. It holds the grant (a copy of the user key), the opened plaintext
-    // and the request, all secret types that are overwritten with zeros when the task ends or
-    // is ended. Its one output is the response of the call. The response is kept only when the
-    // grant it ran under is still in force (`keep_refresh`) and the node is not closing: a
-    // late success after a revoke, an expiry, a grant of another key or `close` is dropped
-    // here.
-    let exchange = {
-        let node = node.clone();
-        let account = account.clone();
-        let user_id = user_id.to_string();
-        let provider = record.provider.clone();
-        let id = record.id_bytes()?;
-        // The random value of the new record is drawn before the token address is called: a
-        // failure of the random source ends the call with `internal` and nothing changed.
-        let nonce = node.random_public::<12>()?;
-        async move {
-            // The share of the plaintext and of the response is held until this exchange has
-            // ended: the call may have given up waiting for it by then.
-            let _token_share = token_share;
-            let definition = node
-                .definitions
-                .get(&provider)
-                .ok_or(ProtocolError::ProviderUnknown)?;
-            let response = tokio::time::timeout(
-                node.limits.token_late_limit,
-                call_token_address(&node, definition, request),
-            )
-            .await
-            .map_err(|_| ApiError::provider(ProtocolError::RefreshFailed, 0, ProviderError::NONE))?
-            .map_err(|failure| {
-                ApiError::provider(ProtocolError::RefreshFailed, failure.status, failure.error)
-            })?;
-            let now_ms = node.now_ms();
-            let renewed = old.refreshed(&response, &definition.token_container, now_ms);
-            let public = renewed.public_fields(definition, Some(&response))?;
-            // The token address answered, and the merged token is one a node would not read
-            // again: no record is made of it.
-            let record = renewed
-                .seal(&grant, &id, &nonce, &user_id, &provider)
-                .ok_or_else(|| {
-                    ApiError::provider(ProtocolError::RefreshFailed, 200, ProviderError::NONE)
-                })?;
-            // The body of the response is made once: the call answers with it, and the node
-            // keeps the same bytes for a repeated call.
-            let refreshed = Refreshed {
-                record,
-                public,
-                log,
-            }
-            .body();
-            let kept = node.ensure_open().is_ok()
-                && lock(&account).keep_refresh(
-                    &grant,
-                    &user_id,
-                    replay_key,
-                    now_ms,
-                    refreshed.clone(),
-                );
-            if kept {
-                // The lock of the account is given back: the node drops the responses it
-                // kept first while their sum is above its bound, whichever account holds
-                // them.
-                node.bound_kept_refreshes();
-            }
-            Ok::<(RefreshedBody, bool), ApiError>((refreshed, kept))
-        }
-    };
-    // The failure of a call whose exchange gave no answer: the token address was called, and
-    // what it did is not known.
-    let no_answer = || ApiError::provider(ProtocolError::RefreshFailed, 0, ProviderError::NONE);
-    let mut guard = ExchangeGuard {
-        task: Some(tokio::spawn(exchange)),
-    };
-    let task = guard.task.as_mut().ok_or_else(no_answer)?;
-    // A panic of the exchange is a panic of this call (`joined`): the token address may have
-    // answered, and a failure response would say that the call can be made again.
-    match tokio::time::timeout(node.limits.token_timeout, joined(task)).await {
-        Ok(Some(outcome)) => outcome.map(|(refreshed, _)| json_refreshed(&refreshed)),
-        Ok(None) => Err(no_answer()),
-        Err(_) => {
-            // The time limit passed. The task goes on in a place among the late tasks, and the
-            // watcher of that place counts how the exchange ended. Without a free place the
-            // exchange is ended here, as the call is.
-            let task = guard.task.take().ok_or_else(no_answer)?;
-            match node.late_refreshes.clone().try_acquire_owned() {
-                Ok(place) => {
-                    let counters = node.clone();
-                    tokio::spawn(async move {
-                        let _place = place;
-                        let counters = &counters.refresh_counters;
-                        let counter = match task.await {
-                            Ok(Ok((_, true))) => &counters.late_kept,
-                            Ok(Ok((_, false))) => &counters.late_dropped,
-                            Ok(Err(_)) | Err(_) => &counters.late_failed,
-                        };
-                        counter.fetch_add(1, Ordering::Relaxed);
-                    });
-                }
-                Err(_) => {
-                    task.abort();
-                    node.refresh_counters
-                        .late_abandoned
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Err(no_answer())
-        }
+        Refreshed::Failed {
+            error,
+            used,
+            provider,
+        } => Err(ApiError {
+            used,
+            provider,
+            ..ApiError::from(error)
+        }),
     }
 }
 
-/// The exchange of a call while the call waits for it. When the call ends before its time
-/// limit decided what becomes of the exchange (the caller closed the connection), the exchange
-/// ends with it: no task outlives a call outside the places for late calls. The task of a call
-/// that reached its time limit is taken out of the guard first.
-struct ExchangeGuard {
-    task: Option<JoinHandle<Result<(RefreshedBody, bool), ApiError>>>,
+fn failed(failure: &ApiError) -> Refreshed {
+    Refreshed::Failed {
+        error: failure.error,
+        used: failure.used,
+        provider: failure.provider,
+    }
 }
 
-impl Drop for ExchangeGuard {
-    fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
+/// `timeout` of a refresh whose request to the token address may be under way.
+fn late() -> ApiError {
+    ApiError::provider(ProtocolError::Timeout, 0, ProviderError::NONE).used()
+}
+
+async fn refreshed(node: &Arc<Node>, request: Request) -> Result<Response, ApiError> {
+    let started = Instant::now();
+    let mut body = JsonBody::read(node, request).await?;
+    let user_id = body.user_id()?.to_string();
+    let context = body.context()?.to_string();
+    // 1
+    let call = Use::begin(node, &user_id, provider_of(&body, "record"))?;
+    body.attribute(&user_id)?;
+    let share = node.limits.reserve_for(
+        &user_id,
+        TOKEN_RECORD_SHARE_BYTES + TOKEN_RESPONSE_SHARE_BYTES,
+    )?;
+    // 2
+    let release = release_of(node, &body)?;
+    // 3
+    let record = record_of(&body, "record")?;
+    let definition = definition_of(&release, &record.provider)?;
+    let client = Client::read(&body, definition, ClientUse::Token)?;
+    drop(body);
+    // 4 and 5
+    let (view, plaintext) = call.open(&record, &[Kind::Oauth, Kind::OauthImported])?;
+    let kind = record.kind().ok_or(ProtocolError::RecordInvalid)?;
+    let opened = OauthRecord::of(kind, plaintext).ok_or(ProtocolError::NotAllowed)?;
+
+    // A refresh of this record that ended, or one that is under way.
+    let ct: [u8; 32] = Sha256::digest(record.ct.as_bytes()).into();
+    let lead = loop {
+        match node.refreshes.join(&view.key_id, ct, node.now_ms()) {
+            Joined::Kept(kept) => return answer(Refreshed::Done(kept)),
+            Joined::Lead(lead) => break lead,
+            Joined::Running(mut outcome) => {
+                let waited = tokio::time::timeout_at(started + TOKEN_TIMEOUT, async {
+                    loop {
+                        if let Some(outcome) = outcome.borrow_and_update().clone() {
+                            return Some(outcome);
+                        }
+                        if outcome.changed().await.is_err() {
+                            return None;
+                        }
+                    }
+                })
+                .await;
+                match waited {
+                    Err(_) => return Err(late()),
+                    Ok(Some(outcome)) => return answer(outcome),
+                    // The run ended without an outcome: this call runs the refresh.
+                    Ok(None) => continue,
+                }
+            }
         }
+    };
+
+    let run = Run {
+        node: node.clone(),
+        release,
+        record,
+        client,
+        view,
+        context,
+        started,
+    };
+    // 6 to 10: every failure up to here is one of a call that sent nothing.
+    let prepared = match run.prepare(&call, opened).await {
+        Ok(prepared) => prepared,
+        Err(failure) => {
+            lead.finish(failed(&failure), node.now_ms());
+            return Err(failure);
+        }
+    };
+    // 11. The request goes on beside the call, which waits for it up to its time limit.
+    let (done, outcome) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let outcome = run.exchange(prepared, share).await;
+        let refreshed = match &outcome {
+            Ok(body) => Refreshed::Done(body.clone()),
+            Err(failure) => failed(failure),
+        };
+        lead.finish(refreshed.clone(), run.node.now_ms());
+        let _ = done.send(refreshed);
+    });
+    match tokio::time::timeout_at(started + TOKEN_TIMEOUT, outcome).await {
+        Ok(Ok(refreshed)) => answer(refreshed),
+        // The task of the request ended without an outcome.
+        Ok(Err(_)) => Err(ApiError::from(ProtocolError::Internal).used()),
+        Err(_) => Err(late()),
+    }
+}
+
+/// One refresh that sends a request to the token address.
+struct Run {
+    node: Arc<Node>,
+    release: Arc<DefinitionRelease>,
+    record: Record,
+    client: Client,
+    view: View,
+    context: String,
+    started: Instant,
+}
+
+/// What a refresh holds once its record is stored and its plaintext is read.
+struct Prepared {
+    plaintext: OauthPlaintext,
+    log_item: String,
+}
+
+impl Run {
+    /// Steps 6 to 10: the record of the refresh, the setting of the key, and the plaintext.
+    async fn prepare(&self, call: &Use<'_>, opened: OauthRecord) -> Result<Prepared, ApiError> {
+        let definition = definition_of(&self.release, &self.record.provider)?;
+        let destination = definition.token_destination()?;
+        let refresh = event(
+            "token_refresh",
+            self.node.now_ms(),
+            Some(&self.record.id),
+            &self.context,
+            json!({
+                "provider": self.record.provider,
+                "definitions": self.release.release,
+                "definitions_sha256": self.release.sha256,
+                "host": destination.host(),
+                "path": destination.request_target(),
+            }),
+        );
+        let log_item = call.record(&self.view, vec![refresh]).await?;
+        let plaintext = opened.parse().map_err(ProtocolError::from)?;
+        plaintext
+            .within_bounds(definition)
+            .map_err(ProtocolError::from)?;
+        // A refresh needs the refresh token of the record, and for a dynamically registered
+        // client the client id the record holds.
+        let unusable = !plaintext.has_refresh_token(&definition.token_container)
+            || (definition.client == ClientKind::Dynamic && plaintext.client_id().is_none());
+        if unusable {
+            return Err(ProtocolError::RecordInvalid.into());
+        }
+        Ok(Prepared {
+            plaintext,
+            log_item,
+        })
+    }
+
+    /// Step 11: the request to the token address, and the new record of the same `id`, kind
+    /// and provider. Returns the body of the response of the call.
+    async fn exchange(&self, prepared: Prepared, _share: Reservation) -> Result<Bytes, ApiError> {
+        let node = self.node.as_ref();
+        let definition = definition_of(&self.release, &self.record.provider)?;
+        let container = definition.token_container.as_str();
+        let refresh_token = prepared
+            .plaintext
+            .refresh_token(container)
+            .ok_or(ProtocolError::RecordInvalid)?;
+        // A dynamically registered client refreshes with the client id its record holds.
+        let recorded = match definition.client {
+            ClientKind::Dynamic => prepared.plaintext.client_id(),
+            ClientKind::Static => None,
+        };
+        let request = token_request(
+            definition,
+            &ClientValues {
+                client_id: match &recorded {
+                    Some(client_id) => ClientId::Recorded(client_id),
+                    None => ClientId::Configured(&self.client.client_id),
+                },
+                client_secret: &self.client.client_secret,
+                publishable_key: &self.client.publishable_key,
+            },
+            &TokenGrant::Refresh {
+                refresh_token: &refresh_token,
+            },
+        )?;
+        let answered = tokio::time::timeout_at(
+            self.started + LATE_LIMIT,
+            call_token_address(node, definition, request),
+        )
+        .await;
+        let response = match answered {
+            Err(_) => return Err(late()),
+            Ok(Err(failure)) if !failure.sent => {
+                return Err(ApiError::provider(
+                    ProtocolError::ProviderUnreachable,
+                    0,
+                    ProviderError::NONE,
+                ))
+            }
+            Ok(Err(failure)) => {
+                return Err(ApiError::provider(
+                    ProtocolError::RefreshFailed,
+                    failure.status,
+                    failure.error,
+                )
+                .used())
+            }
+            Ok(Ok(response)) => response,
+        };
+        // The delegation the call looked at is gone: the node makes no record with a user
+        // key it was told to erase.
+        let now_ms = node.now_ms();
+        if !node
+            .delegations
+            .holds(&self.view.key_id, self.view.instance, now_ms)
+        {
+            return Err(ApiError::from(ProtocolError::DelegationAbsent).used());
+        }
+        let refreshed = prepared.plaintext.refreshed(&response, container, now_ms);
+        let public = refreshed
+            .public_fields(definition, Some(&response))
+            .map_err(|withheld| ApiError::from(ProtocolError::from(withheld)).used())?;
+        let nonce = node
+            .random::<12>()
+            .map_err(|failure| ApiError::from(failure).used())?;
+        let id = self
+            .record
+            .id_bytes()
+            .map_err(|failure| ApiError::from(failure).used())?;
+        // A token object a node would not read again from a record: no record is made.
+        let record = refreshed
+            .seal(&self.view, &id, &nonce, &self.record.provider)
+            .ok_or_else(|| {
+                ApiError::provider(ProtocolError::RefreshFailed, 200, ProviderError::NONE).used()
+            })?;
+        Ok(Bytes::from(to_json(&Tokens {
+            record,
+            public,
+            log_item: prepared.log_item,
+        })))
     }
 }

@@ -1,4 +1,4 @@
-//! Node time (enclave.md section 8).
+//! Node time.
 //!
 //! Every time the node uses (`time_ms` values, expiry checks, TOTP, TLS certificate
 //! verification) is the monotonic clock plus a correction taken from the platform's trusted
@@ -6,8 +6,8 @@
 //!
 //! Node time never decreases. A new correction can be smaller than the one before it (the
 //! samples differ by their round trips), and the clock then holds the largest time it already
-//! returned until the corrected time passes it. So the `time_ms` values of one chain do not
-//! decrease with `seq`, and an expiry that passed does not come back into force.
+//! returned until the corrected time passes it. So a deadline that passed does not come
+//! back into force.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -103,7 +103,7 @@ impl TimeProvider for TlsTime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::{ConnectError, Listener, Measurement, Platform, Stream};
+    use crate::platform::{ConnectError, Listener, Platform, Stream};
     use std::sync::atomic::AtomicUsize;
 
     /// A platform whose trusted time is a script: each read takes a given delay and returns a
@@ -118,15 +118,7 @@ mod tests {
             "local"
         }
 
-        fn custody(&self) -> &'static str {
-            "operator"
-        }
-
-        fn measurement(&self) -> Option<Measurement> {
-            None
-        }
-
-        fn attestation(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>, PlatformError> {
+        fn attestation(&self, _: &[u8]) -> Result<Vec<u8>, PlatformError> {
             Err(PlatformError("unused"))
         }
 

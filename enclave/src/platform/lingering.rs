@@ -1,5 +1,5 @@
 //! The connections a node closes only after their peer reported the end of its bytes: the vsock
-//! connections of the nitro platform (enclave.md section 8).
+//! connections of the nitro platform.
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -12,9 +12,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use super::ByteStream;
 
 /// Longest time a connection the node is done with waits for the end of its peer
-/// ([`Lingering`]). A relay that learns the node is done ends its side at once (enclave.md
-/// 9.1), so the wait is a round trip to the parent instance; the limit is for a peer that
-/// does not answer.
+/// ([`Lingering`]). A relay that learns the node is done ends its side at once, so the wait
+/// is a round trip to the parent instance; the limit is for a peer that does not answer.
 pub const LINGER_LIMIT: Duration = Duration::from_secs(10);
 /// The most connections the node is done with that wait for the end of their peer at once
 /// ([`Lingering`]). Each holds a descriptor and nothing else: what its peer sends is read and
@@ -96,8 +95,9 @@ impl Drop for LingerPlace {
 /// The vsock connections of a node are connections of this kind. The kernel of an enclave
 /// keeps what reaches a vsock socket after the node closed it: the buffers of those bytes
 /// stay taken for as long as the enclave runs, and reading the socket empty before the close
-/// does not help while the peer goes on sending (enclave.md section 8 has the
-/// measurements). A node is done with a connection while its peer is still sending in
+/// does not help while the peer goes on sending. In an enclave of 4,096 MiB, 1,000 calls with
+/// a body of 256 KiB that the node answered without reading the body left 137 MiB the kernel
+/// did not take back. A node is done with a connection while its peer is still sending in
 /// several places: a connection above its bound, a call it answered before the end of the
 /// request body, a response of a provider it gave up on. Each such close would cost the node
 /// the memory of those bytes for good.
@@ -107,7 +107,7 @@ impl Drop for LingerPlace {
 /// and drops what the peer still sends until the peer reports the end of its bytes
 /// ([`end_after_peer`]). The connection is closed then: its receive queue is empty and its
 /// peer sends nothing more. The two relays of the host program end their side at once when
-/// the node closes its write side (enclave.md 9.1), so the wait is short.
+/// the node closes its write side, so the wait is short.
 ///
 /// A connection whose peer reported the end of its bytes before the node was done with it
 /// has nothing to wait for: a read of the connection gave the end (a caller that closed
