@@ -92,6 +92,8 @@ pub struct TestPlatform {
     connections: Mutex<Vec<(String, u16)>>,
     /// Hosts the platform opens no connection to.
     refused_hosts: Mutex<Vec<String>>,
+    /// Hosts whose connections are never established.
+    stalled_hosts: Mutex<Vec<String>>,
 }
 
 impl TestPlatform {
@@ -111,6 +113,12 @@ impl TestPlatform {
     /// program or the network refuses it.
     pub fn refuse_host(&self, host: &str) {
         held(&self.refused_hosts).push(host.to_string());
+    }
+
+    /// Makes every connection to `host` wait without an end from now on, as when the packets
+    /// to the host are lost.
+    pub fn stall_host(&self, host: &str) {
+        held(&self.stalled_hosts).push(host.to_string());
     }
 }
 
@@ -147,6 +155,12 @@ impl Platform for TestPlatform {
             return Err(ConnectError::Transport(
                 "the test platform refused the host",
             ));
+        }
+        let stalled = held(&self.stalled_hosts)
+            .iter()
+            .any(|stalled| stalled == host);
+        if stalled {
+            return std::future::pending().await;
         }
         let address = held(&self.routes)
             .get(host)
