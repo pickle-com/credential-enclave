@@ -108,6 +108,10 @@ const LITERAL_INPUT_BYTES: usize = 96;
 pub enum Refused {
     /// The service refused the sign-in with the mail application password of the record.
     Login,
+    /// The service did not take the sign-in and did not say that the password is wrong: it
+    /// does not let this account sign in now (too many connections, a limit, a service that
+    /// is not available). The same password signs in later.
+    SignIn,
     /// The service did not open the mailbox of that name.
     MailboxNotFound,
     /// The `UIDVALIDITY` of the mailbox is another one than the request names: this one.
@@ -126,6 +130,7 @@ impl Refused {
     pub fn word(self) -> &'static str {
         match self {
             Refused::Login => "login_refused",
+            Refused::SignIn => "sign_in_unavailable",
             Refused::MailboxNotFound => "mailbox_not_found",
             Refused::MailboxChanged(_) => "mailbox_changed",
             Refused::MessageNotFound => "message_not_found",
@@ -219,7 +224,7 @@ impl InputShare {
 /// count: the response code `AUTHENTICATIONFAILED`, and the text `Authentication failed`
 /// that imap.naver.com sends with a response code of its own. A caller treats a connection
 /// with this answer as one that needs a new mail application password, so every other `NO`
-/// is told apart from it.
+/// is told apart from it: it is [`Refused::SignIn`].
 fn credentials_refused(status: &Status) -> bool {
     status.mentions(b"authenticationfailed") || status.mentions(b"authentication failed")
 }
@@ -382,11 +387,11 @@ impl AppPassword {
         let lost = |_| MailError::Unreachable { used: false };
         // 1. The greeting, and what the server states of itself.
         if smtp.reply().await.map_err(lost)?.0 != 220 {
-            return Err(MailError::Refused(Refused::Command));
+            return Err(MailError::Refused(Refused::SignIn));
         }
         let (code, lines) = smtp.command(b"EHLO pickle.com\r\n").await.map_err(lost)?;
         if code != 250 {
-            return Err(MailError::Refused(Refused::Command));
+            return Err(MailError::Refused(Refused::SignIn));
         }
         for line in lines {
             if let Some(value) = line.get(4..).and_then(|text| text.strip_prefix("SIZE ")) {
@@ -395,21 +400,21 @@ impl AppPassword {
         }
         // 2. The sign-in.
         if smtp.command(b"AUTH LOGIN\r\n").await.map_err(lost)?.0 != 334 {
-            return Err(MailError::Refused(Refused::Command));
+            return Err(MailError::Refused(Refused::SignIn));
         }
         *wrote = true;
         let name = format!("{}\r\n", STANDARD.encode(&self.name));
         match smtp.command(name.as_bytes()).await.map_err(lost)?.0 {
             334 => {}
             535 => return Err(MailError::Refused(Refused::Login)),
-            _ => return Err(MailError::Refused(Refused::Command)),
+            _ => return Err(MailError::Refused(Refused::SignIn)),
         }
         let mut password = Zeroizing::new(STANDARD.encode(self.password.expose_secret()));
         password.push_str("\r\n");
         match smtp.command(password.as_bytes()).await.map_err(lost)?.0 {
             235 => Ok(smtp),
             535 => Err(MailError::Refused(Refused::Login)),
-            _ => Err(MailError::Refused(Refused::Command)),
+            _ => Err(MailError::Refused(Refused::SignIn)),
         }
     }
 
@@ -1474,7 +1479,7 @@ impl ImapConnection {
                         {
                             Err(MailError::Refused(Refused::Login))
                         }
-                        _ => Err(MailError::Refused(Refused::Command)),
+                        _ => Err(MailError::Refused(Refused::SignIn)),
                     };
                 }
                 Turn::Ended => return Err(MailError::Unreachable { used: true }),

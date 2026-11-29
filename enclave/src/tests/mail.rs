@@ -239,14 +239,19 @@ async fn what_the_mail_service_refuses_is_a_result_and_not_a_failure_of_the_call
         .frame("/v4/mail/verify", meta(&device, &record, json!({})), b"")
         .await;
     assert_eq!(answer.frame().0["result"], "login_refused");
-    // Another refusal of the sign-in is no refusal of the password.
+    // Another refusal of the sign-in is no refusal of the password, and no refusal of a
+    // command either: the service does not let the account sign in now.
     let (harness, device, record, _server) = node(MailScript {
         login_reply: Some("NO [UNAVAILABLE] try later"),
         ..MailScript::default()
     })
     .await;
     let (response, _) = read(&harness, &device, &record, json!({"action": "folders"})).await;
-    assert_eq!(response["result"], "command_refused");
+    assert_eq!(response["result"], "sign_in_unavailable");
+    let answer = harness
+        .frame("/v4/mail/verify", meta(&device, &record, json!({})), b"")
+        .await;
+    assert_eq!(answer.frame().0["result"], "sign_in_unavailable");
 }
 
 #[tokio::test]
