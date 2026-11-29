@@ -1,4 +1,5 @@
 /target/
 /out/
+/operator-sign/.build/
 .DS_Store
 __pycache__/
