@@ -47,7 +47,7 @@ The host program makes these calls, and every role takes them:
 | Call | Module | What the node does |
 | --- | --- | --- |
 | `GET /v4/health` | `api/health.rs` | states its identifier, its release, its env and role, whether it booted, is ready and is closing, and its counts. Nothing of an account is in the answer |
-| `POST /v4/boot` | `api/boot.rs` | takes its boot values once: the env, the role, the log store and the number of calls it handles at once. It makes its two key pairs and has its Nitro Secure Module make the attestation document with its binding |
+| `POST /v4/boot` | `api/boot.rs` | takes its boot values once: the env, the role, the log store and the number of calls it handles at once. It writes its binding (the two public keys of the key pairs it made when its process started, and those values) and has its Nitro Secure Module make the attestation document with that binding |
 | `GET /v4/attestation` | `api/attestation.rs` | returns that attestation document |
 | `POST /v4/close` | `api/close.rs` | begins its planned end: it takes no new call that uses a credential and no new authorization, and finishes the ones in progress |
 

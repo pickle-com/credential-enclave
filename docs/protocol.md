@@ -39,8 +39,8 @@ HKDF is HKDF-SHA256 (RFC 5869), and "salt = none" is the salt of length zero. A 
 receives the master key. It receives the user key and the two public keys (`sign_pk`, `log_pk`)
 from the device.
 
-A node makes two key pairs when it boots, inside the enclave: an Ed25519 signing key and an
-X25519 sealing key. Both live as long as the node process.
+A node makes two key pairs when its process starts, inside the enclave: an Ed25519 signing key
+and an X25519 sealing key. Both live as long as the node process.
 
 Encryption that only its recipient opens is HPKE (RFC 9180) in base mode, one message per seal,
 with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305 (`seal.rs`). A seal is `enc`
