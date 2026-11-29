@@ -45,14 +45,6 @@
             ]
           }
         ]
-      },
-      {
-        "type": "stack",
-        "props": {"axis": "z", "align": "top"},
-        "style": {"max_width": "fill", "padding_top": "device.safe_area_top", "hit_disabled": true},
-        "children": [
-          {"type": "device_marker"}
-        ]
       }
     ]
   }

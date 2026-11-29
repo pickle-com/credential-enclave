@@ -3,6 +3,8 @@
     "color": {
       "surfaceScreen": "#FFFFFF/#101114",
       "surfaceCard": "#FFFFFF/#1B1D22",
+      "surfaceCardSoft": "#FAFAFA/#FFFFFF@0.05",
+      "surfaceControl": "#EBEBEB/#FFFFFF@0.14",
       "surfaceFillFaint": "#000000@0.03/#FFFFFF@0.05",
       "surfaceFillSoft": "#000000@0.05/#FFFFFF@0.08",
       "textPrimary": "#000000/#F4F5F7",
@@ -12,6 +14,7 @@
       "textInverse": "#FFFFFF/#101114",
       "actionPrimary": "#000000/#F4F5F7",
       "accentBlue": "#4797EF/#78AAFF",
+      "borderHairline": "#000000@0.1/#FFFFFF@0.14",
       "accentDanger": "#F96E6E",
       "textOnGlass": "adaptive",
       "textOnGlassSecondary": "adaptive@0.7",

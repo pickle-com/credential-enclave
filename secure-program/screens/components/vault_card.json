@@ -1,207 +1,625 @@
 {
   "props": {},
+  "derived": {
+    "busy": "local.save_busy ?? false",
+    "deleting": "local.delete_busy ?? false"
+  },
   "tree": {
     "type": "screen",
-    "style": {
-      "background": "@surfaceScreen"
+    "style": {"background": "@surfaceScreen", "edge_to_edge": ["top"]},
+    "props": {
+      "header": {
+        "type": "presentation_header_bar",
+        "props": {
+          "title": {
+            "type": "stack",
+            "props": {"axis": "z"},
+            "children": [
+              {
+                "type": "text",
+                "visible": "!params.existing",
+                "props": {"content": {"$m": "common.add_card"}, "line_limit": 1},
+                "style": {"font_size": 18, "font_weight": 510, "tracking": 0.08, "color": "#000000@0.7/#FFFFFF@0.9"}
+              },
+              {
+                "type": "text",
+                "visible": "params.existing",
+                "props": {"content": {"$m": "vault_card.title_saved"}, "line_limit": 1},
+                "style": {"font_size": 18, "font_weight": 510, "tracking": 0.08, "color": "#000000@0.7/#FFFFFF@0.9"}
+              }
+            ]
+          },
+          "trailing": [
+            {
+              "type": "image",
+              "props": {"asset": "vault-shield", "tint": "@textPrimary", "accessibility_label": {"$m": "common.encrypted"}},
+              "style": {"width": 22, "height": 22}
+            }
+          ]
+        }
+      },
+      "footer_scrim": {
+        "type": "stack",
+        "props": {"axis": "z"},
+        "style": {"max_width": "fill", "max_height": "fill"},
+        "children": [
+          {
+            "type": "settings_dialog",
+            "visible": "(local.view ?? '') == 'delete'",
+            "props": {
+              "content": [
+                {
+                  "type": "text",
+                  "props": {"content": {"$m": "vaultCardEdit.delete_this_card"}},
+                  "style": {"font_size": 18, "font_weight": "medium", "tracking": -0.4, "color": "@textOnGlass"}
+                },
+                {
+                  "type": "text",
+                  "props": {"content": {"$m": "vault_card.delete_body"}},
+                  "style": {"font_size": 16, "tracking": -0.4, "color": "@textOnGlassMedium"}
+                },
+                {
+                  "type": "stack",
+                  "props": {"axis": "h", "spacing": 18},
+                  "children": [
+                    {"type": "spacer"},
+                    {
+                      "type": "button",
+                      "on": {"tap": {"action": "set_local", "name": "view", "value": "''"}},
+                      "children": [
+                        {
+                          "type": "text",
+                          "props": {"content": {"$m": "common.cancel"}},
+                          "style": {"font_size": "device.platform == 'android' ? 15 : 16", "color": "@textOnGlassMedium"}
+                        }
+                      ]
+                    },
+                    {
+                      "type": "button",
+                      "props": {"disabled": "derived.deleting"},
+                      "style": {"opacity": "derived.deleting ? 0.4 : 1"},
+                      "on": {
+                        "tap": {
+                          "action": "secure_run",
+                          "procedure": "delete",
+                          "busy_local": "delete_busy",
+                          "error_local": "delete_error",
+                          "on_failure": [
+                            {"action": "set_local", "name": "view", "value": "''", "when": "local.delete_error != 'too_early'"},
+                            {
+                              "action": "set_local",
+                              "name": "notice_text",
+                              "value": {"$m": "vaultCardEdit.couldn_t_delete_the_card_try_again"},
+                              "when": "local.delete_error != 'too_early' && local.delete_error != 'screen_closed'"
+                            },
+                            {
+                              "action": "set_local",
+                              "name": "notice_visible",
+                              "value": "true",
+                              "when": "local.delete_error != 'too_early' && local.delete_error != 'screen_closed'"
+                            }
+                          ]
+                        }
+                      },
+                      "children": [
+                        {
+                          "type": "text",
+                          "props": {"content": {"$m": "common.delete"}},
+                          "style": {"font_size": "device.platform == 'android' ? 15 : 16", "font_weight": "medium", "tracking": -0.4, "color": "@accentDanger"}
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {"type": "marker_layer"}
+        ]
+      }
     },
     "children": [
       {
         "type": "stack",
-        "props": {
-          "axis": "v",
-          "spacing": 8,
-          "align": "leading"
-        },
-        "style": {
-          "max_width": "fill",
-          "max_height": "fill",
-          "frame_align": "top_leading",
-          "padding_top": 24,
-          "padding_horizontal": 20
-        },
+        "props": {"axis": "z", "align": "bottom"},
+        "style": {"max_width": "fill", "max_height": "fill"},
         "children": [
           {
-            "type": "text",
-            "props": {
-              "content": "vault_card"
-            },
-            "style": {
-              "font_size": 18,
-              "font_weight": "medium",
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "existing ${params.existing != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "brand ${params.brand != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "last4 ${params.last4 != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "cardholder ${params.cardholder != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "postal ${params.postal != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "expiry ${params.expiry != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "has_value ${params.has_value != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "character_name ${params.character_name != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "character_name_subject ${params.character_name_subject != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "save"
-              }
-            },
+            "type": "scroll",
+            "props": {"axis": "v", "indicators": true},
             "children": [
               {
-                "type": "text",
-                "props": {
-                  "content": "save"
-                },
+                "type": "stack",
+                "props": {"axis": "v", "spacing": 16, "align": "leading"},
                 "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
+                  "max_width": "fill",
+                  "padding_horizontal": "device.platform == 'android' ? 16 : 20",
+                  "padding_top": "device.platform == 'android' ? 8 : 16",
+                  "padding_bottom": "device.platform == 'android' ? 48 : 16"
+                },
+                "children": [
+                  {
+                    "type": "stack",
+                    "visible": "!params.existing",
+                    "props": {"axis": "v", "spacing": 16, "align": "leading"},
+                    "style": {"max_width": "fill"},
+                    "children": [
+                      {
+                        "type": "stack",
+                        "props": {"axis": "v", "spacing": 12, "align": "leading"},
+                        "style": {"max_width": "fill", "padding_bottom": 26},
+                        "children": [
+                          {
+                            "type": "vault_card_field",
+                            "props": {
+                              "label": {"$m": "vaultCardEdit.name_on_card"},
+                              "focus_local": "card_cardholder_focus",
+                              "input": {
+                                "type": "text_input",
+                                "props": {
+                                  "autocorrect": false,
+                                  "focus_local": "card_cardholder_focus",
+                                  "value_local": "card_cardholder",
+                                  "content_type": "credit_card_name",
+                                  "placeholder": {"$m": "vaultCardEdit.full_name"},
+                                  "placeholder_color": "@textDisabled"
+                                },
+                                "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                              }
+                            }
+                          },
+                          {
+                            "type": "vault_card_field",
+                            "props": {
+                              "label": {"$m": "vaultCardEdit.card_number"},
+                              "focus_local": "card_number_focus",
+                              "input": {
+                                "type": "text_input",
+                                "props": {
+                                  "autocorrect": false,
+                                  "focus_local": "card_number_focus",
+                                  "value_local": "card_number",
+                                  "capitalize": false,
+                                  "keyboard": "number_pad",
+                                  "digit_group_size": 4,
+                                  "max_digits": 19,
+                                  "filled_digits": 16,
+                                  "content_type": "credit_card_number",
+                                  "placeholder": "4242 4242 4242 4242",
+                                  "placeholder_color": "@textDisabled"
+                                },
+                                "style": {"font_size": 16, "tracking": 0.08, "color": "@textPrimary", "max_width": "fill", "height": 19},
+                                "on": {"filled": [{"action": "set_local", "name": "card_expiry_focus", "value": "true"}]}
+                              }
+                            }
+                          },
+                          {
+                            "type": "stack",
+                            "props": {"axis": "h", "spacing": 12, "align": "top"},
+                            "style": {"max_width": "fill"},
+                            "children": [
+                              {
+                                "type": "vault_card_field",
+                                "props": {
+                                  "label": {"$m": "vaultCardEdit.expiration"},
+                                  "focus_local": "card_expiry_focus",
+                                  "input": {
+                                    "type": "text_input",
+                                    "props": {
+                                      "autocorrect": false,
+                                      "focus_local": "card_expiry_focus",
+                                      "value_local": "card_expiry",
+                                      "capitalize": false,
+                                      "keyboard": "number_pad",
+                                      "max_digits": 6,
+                                      "filled_digits": 4,
+                                      "digit_mask": "##/##",
+                                      "content_type": "credit_card_expiration",
+                                      "placeholder": {"$m": "vaultCardEdit.mm_yy"},
+                                      "placeholder_color": "@textDisabled"
+                                    },
+                                    "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19},
+                                    "on": {
+                                      "filled": [
+                                        {"action": "set_local", "name": "card_expiry_focus", "value": "false"},
+                                        {"action": "set_local", "name": "card_cvc_focus", "value": "true"}
+                                      ]
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "type": "vault_card_field",
+                                "props": {
+                                  "label": {"$m": "vaultCardEdit.cvc"},
+                                  "focus_local": "card_cvc_focus",
+                                  "input": {
+                                    "type": "text_input",
+                                    "props": {
+                                      "autocorrect": false,
+                                      "focus_local": "card_cvc_focus",
+                                      "value_local": "card_cvc",
+                                      "secure": true,
+                                      "capitalize": false,
+                                      "keyboard": "number_pad",
+                                      "max_digits": 4,
+                                      "content_type": "credit_card_security_code",
+                                      "placeholder": "123",
+                                      "placeholder_color": "@textDisabled"
+                                    },
+                                    "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                                  }
+                                }
+                              }
+                            ]
+                          },
+                          {
+                            "type": "vault_card_field",
+                            "props": {
+                              "label": {"$m": "vaultCardEdit.postal_code"},
+                              "focus_local": "card_postal_focus",
+                              "input": {
+                                "type": "text_input",
+                                "props": {
+                                  "autocorrect": false,
+                                  "focus_local": "card_postal_focus",
+                                  "value_local": "card_postal",
+                                  "capitalize": false,
+                                  "content_type": "postal_code",
+                                  "placeholder": "12345",
+                                  "placeholder_color": "@textDisabled"
+                                },
+                                "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                              }
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "type": "button",
+                        "props": {"accessibility_label": {"$m": "common.save"}, "haptic": "light_impact", "disabled": "derived.busy"},
+                        "style": {"max_width": "fill"},
+                        "on": {
+                          "tap": [
+                            {
+                              "action": "secure_run",
+                              "procedure": "save",
+                              "args": {
+                                "cardholder": "${local.card_cardholder.trim}",
+                                "number": "${local.card_number.trim}",
+                                "expiry": "${local.card_expiry.trim}",
+                                "cvc": "${local.card_cvc.trim}",
+                                "postal": "${local.card_postal.trim}"
+                              },
+                              "busy_local": "save_busy",
+                              "error_local": "save_error",
+                              "on_failure": [
+                                {
+                                  "action": "set_local",
+                                  "name": "notice_text",
+                                  "value": {"$m": "vault_card.save_failed"},
+                                  "when": "local.save_error != 'too_early' && local.save_error != 'screen_closed'"
+                                },
+                                {
+                                  "action": "set_local",
+                                  "name": "notice_visible",
+                                  "value": "true",
+                                  "when": "local.save_error != 'too_early' && local.save_error != 'screen_closed'"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        "children": [
+                          {"type": "vault_card_save_button", "props": {"busy": "derived.busy"}}
+                        ]
+                      },
+                      {"type": "encryption_footnote"}
+                    ]
+                  },
+                  {
+                    "type": "stack",
+                    "visible": "params.existing",
+                    "props": {"axis": "v", "spacing": 16, "align": "leading"},
+                    "style": {"max_width": "fill"},
+                    "children": [
+                      {
+                        "type": "stack",
+                        "props": {"axis": "v", "spacing": 12, "align": "leading"},
+                        "style": {"max_width": "fill", "padding_bottom": 26},
+                        "children": [
+                          {
+                            "type": "vault_card_field",
+                            "props": {
+                              "label": {"$m": "vaultCardEdit.name_on_card"},
+                              "focus_local": "card_cardholder_focus",
+                              "input": {
+                                "type": "text_input",
+                                "props": {
+                                  "autocorrect": false,
+                                  "focus_local": "card_cardholder_focus",
+                                  "value_local": "card_cardholder",
+                                  "content_type": "credit_card_name",
+                                  "placeholder": {"$m": "vault_card.cardholder_saved"},
+                                  "placeholder_color": "@textSecondary"
+                                },
+                                "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                              }
+                            }
+                          },
+                          {
+                            "type": "vault_card_field",
+                            "visible": "params.has_value",
+                            "props": {
+                              "label": {"$m": "vaultCardEdit.card_number"},
+                              "focus_local": "card_number_focus",
+                              "input": {
+                                "type": "text_input",
+                                "props": {
+                                  "autocorrect": false,
+                                  "focus_local": "card_number_focus",
+                                  "value_local": "card_number",
+                                  "capitalize": false,
+                                  "keyboard": "number_pad",
+                                  "digit_group_size": 4,
+                                  "max_digits": 19,
+                                  "filled_digits": 16,
+                                  "content_type": "credit_card_number",
+                                  "placeholder": "•••• ${params.last4}",
+                                  "placeholder_color": "@textSecondary"
+                                },
+                                "style": {"font_size": 16, "tracking": 0.08, "color": "@textPrimary", "max_width": "fill", "height": 19},
+                                "on": {"filled": [{"action": "set_local", "name": "card_expiry_focus", "value": "true"}]}
+                              }
+                            }
+                          },
+                          {
+                            "type": "vault_card_field",
+                            "visible": "!params.has_value",
+                            "props": {
+                              "label": {"$m": "vaultCardEdit.card_number"},
+                              "focus_local": "card_number_focus",
+                              "input": {
+                                "type": "text_input",
+                                "props": {
+                                  "autocorrect": false,
+                                  "focus_local": "card_number_focus",
+                                  "value_local": "card_number",
+                                  "capitalize": false,
+                                  "keyboard": "number_pad",
+                                  "digit_group_size": 4,
+                                  "max_digits": 19,
+                                  "filled_digits": 16,
+                                  "content_type": "credit_card_number",
+                                  "placeholder": "4242 4242 4242 4242",
+                                  "placeholder_color": "@textDisabled"
+                                },
+                                "style": {"font_size": 16, "tracking": 0.08, "color": "@textPrimary", "max_width": "fill", "height": 19},
+                                "on": {"filled": [{"action": "set_local", "name": "card_expiry_focus", "value": "true"}]}
+                              }
+                            }
+                          },
+                          {
+                            "type": "stack",
+                            "props": {"axis": "h", "spacing": 12, "align": "top"},
+                            "style": {"max_width": "fill"},
+                            "children": [
+                              {
+                                "type": "vault_card_field",
+                                "visible": "params.expiry != ''",
+                                "props": {
+                                  "label": {"$m": "vaultCardEdit.expiration"},
+                                  "focus_local": "card_expiry_focus",
+                                  "input": {
+                                    "type": "text_input",
+                                    "props": {
+                                      "autocorrect": false,
+                                      "focus_local": "card_expiry_focus",
+                                      "value_local": "card_expiry",
+                                      "capitalize": false,
+                                      "keyboard": "number_pad",
+                                      "max_digits": 6,
+                                      "filled_digits": 4,
+                                      "digit_mask": "##/##",
+                                      "content_type": "credit_card_expiration",
+                                      "placeholder": "${params.expiry[0]}${params.expiry[1]}/${params.expiry[2]}${params.expiry[3]}",
+                                      "placeholder_color": "@textSecondary"
+                                    },
+                                    "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19},
+                                    "on": {
+                                      "filled": [
+                                        {"action": "set_local", "name": "card_expiry_focus", "value": "false"},
+                                        {"action": "set_local", "name": "card_cvc_focus", "value": "true"}
+                                      ]
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "type": "vault_card_field",
+                                "visible": "params.expiry == ''",
+                                "props": {
+                                  "label": {"$m": "vaultCardEdit.expiration"},
+                                  "focus_local": "card_expiry_focus",
+                                  "input": {
+                                    "type": "text_input",
+                                    "props": {
+                                      "autocorrect": false,
+                                      "focus_local": "card_expiry_focus",
+                                      "value_local": "card_expiry",
+                                      "capitalize": false,
+                                      "keyboard": "number_pad",
+                                      "max_digits": 6,
+                                      "filled_digits": 4,
+                                      "digit_mask": "##/##",
+                                      "content_type": "credit_card_expiration",
+                                      "placeholder": {"$m": "vaultCardEdit.mm_yy"},
+                                      "placeholder_color": "@textDisabled"
+                                    },
+                                    "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19},
+                                    "on": {
+                                      "filled": [
+                                        {"action": "set_local", "name": "card_expiry_focus", "value": "false"},
+                                        {"action": "set_local", "name": "card_cvc_focus", "value": "true"}
+                                      ]
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "type": "vault_card_field",
+                                "visible": "params.has_value",
+                                "props": {
+                                  "label": {"$m": "vaultCardEdit.cvc"},
+                                  "focus_local": "card_cvc_focus",
+                                  "input": {
+                                    "type": "text_input",
+                                    "props": {
+                                      "autocorrect": false,
+                                      "focus_local": "card_cvc_focus",
+                                      "value_local": "card_cvc",
+                                      "secure": true,
+                                      "capitalize": false,
+                                      "keyboard": "number_pad",
+                                      "max_digits": 4,
+                                      "content_type": "credit_card_security_code",
+                                      "placeholder": "•••",
+                                      "placeholder_color": "@textSecondary"
+                                    },
+                                    "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                                  }
+                                }
+                              },
+                              {
+                                "type": "vault_card_field",
+                                "visible": "!params.has_value",
+                                "props": {
+                                  "label": {"$m": "vaultCardEdit.cvc"},
+                                  "focus_local": "card_cvc_focus",
+                                  "input": {
+                                    "type": "text_input",
+                                    "props": {
+                                      "autocorrect": false,
+                                      "focus_local": "card_cvc_focus",
+                                      "value_local": "card_cvc",
+                                      "secure": true,
+                                      "capitalize": false,
+                                      "keyboard": "number_pad",
+                                      "max_digits": 4,
+                                      "content_type": "credit_card_security_code",
+                                      "placeholder": "123",
+                                      "placeholder_color": "@textDisabled"
+                                    },
+                                    "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                                  }
+                                }
+                              }
+                            ]
+                          },
+                          {
+                            "type": "vault_card_field",
+                            "props": {
+                              "label": {"$m": "vaultCardEdit.postal_code"},
+                              "focus_local": "card_postal_focus",
+                              "input": {
+                                "type": "text_input",
+                                "props": {
+                                  "autocorrect": false,
+                                  "focus_local": "card_postal_focus",
+                                  "value_local": "card_postal",
+                                  "capitalize": false,
+                                  "content_type": "postal_code",
+                                  "placeholder": "${params.postal != '' ? params.postal : '12345'}",
+                                  "placeholder_color": "@textSecondary"
+                                },
+                                "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                              }
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "type": "button",
+                        "props": {"accessibility_label": {"$m": "common.save"}, "haptic": "light_impact", "disabled": "derived.busy"},
+                        "style": {"max_width": "fill"},
+                        "on": {
+                          "tap": [
+                            {
+                              "action": "secure_run",
+                              "procedure": "save",
+                              "args": {
+                                "cardholder": "${local.card_cardholder != null && local.card_cardholder.trim != '' ? local.card_cardholder.trim : params.cardholder}",
+                                "number": "${local.card_number.trim}",
+                                "expiry": "${local.card_expiry != null && local.card_expiry.trim != '' ? local.card_expiry.trim : params.expiry}",
+                                "cvc": "${local.card_cvc.trim}",
+                                "postal": "${local.card_postal != null && local.card_postal.trim != '' ? local.card_postal.trim : params.postal}"
+                              },
+                              "busy_local": "save_busy",
+                              "error_local": "save_error",
+                              "on_failure": [
+                                {
+                                  "action": "set_local",
+                                  "name": "notice_text",
+                                  "value": {"$m": "vault_card.save_failed"},
+                                  "when": "local.save_error != 'too_early' && local.save_error != 'screen_closed'"
+                                },
+                                {
+                                  "action": "set_local",
+                                  "name": "notice_visible",
+                                  "value": "true",
+                                  "when": "local.save_error != 'too_early' && local.save_error != 'screen_closed'"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        "children": [
+                          {"type": "vault_card_save_button", "props": {"busy": "derived.busy"}}
+                        ]
+                      },
+                      {"type": "encryption_footnote"}
+                    ]
+                  },
+                  {
+                    "type": "button",
+                    "visible": "params.existing",
+                    "props": {"accessibility_label": {"$m": "vaultCardEdit.delete_card"}, "haptic": "light_impact"},
+                    "style": {"max_width": "fill", "padding_top": 24},
+                    "on": {"tap": {"action": "set_local", "name": "view", "value": "'delete'"}},
+                    "children": [
+                      {
+                        "type": "stack",
+                        "props": {"axis": "h", "align": "center"},
+                        "style": {
+                          "max_width": "fill",
+                          "height": 24,
+                          "padding_horizontal": "device.platform == 'android' ? 16 : 20",
+                          "padding_vertical": 14,
+                          "background": "@surfaceCardSoft",
+                          "corner_radius": "device.platform == 'android' ? 20 : 24"
+                        },
+                        "children": [
+                          {
+                            "type": "text",
+                            "props": {"content": {"$m": "vaultCardEdit.delete_card"}, "line_limit": 1},
+                            "style": {"font_size": 16, "tracking": -0.01, "line_height": 20, "color": "#F56363"}
+                          },
+                          {"type": "spacer"}
+                        ]
+                      }
+                    ]
+                  }
+                ]
               }
             ]
           },
           {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "delete"
-              }
-            },
+            "type": "stack",
+            "props": {"axis": "v", "align": "center"},
+            "style": {"max_width": "fill", "padding_bottom": "keyboard.inset > 0 ? 12 : 18", "hit_disabled": true},
             "children": [
-              {
-                "type": "text",
-                "props": {
-                  "content": "delete"
-                },
-                "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
-              }
+              {"type": "notice_pill", "visible": "local.notice_visible", "props": {"text": "${local.notice_text}"}}
             ]
-          },
-          {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "close"
-              }
-            },
-            "children": [
-              {
-                "type": "text",
-                "props": {
-                  "content": "close"
-                },
-                "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      {
-        "type": "stack",
-        "props": {
-          "axis": "z",
-          "align": "top"
-        },
-        "style": {
-          "max_width": "fill",
-          "max_height": "fill",
-          "frame_align": "top",
-          "hit_disabled": true
-        },
-        "children": [
-          {
-            "type": "device_marker"
           }
         ]
       }

@@ -1,218 +1,283 @@
 {
   "props": {},
+  "derived": {
+    "busy": "local.save_busy ?? false",
+    "revealing": "local.reveal_busy ?? false"
+  },
   "tree": {
     "type": "screen",
-    "style": {
-      "background": "@surfaceScreen"
+    "style": {"background": "@surfaceScreen", "edge_to_edge": ["top"]},
+    "props": {
+      "header": {
+        "type": "presentation_header_bar",
+        "props": {
+          "title": {
+            "type": "text",
+            "props": {"content": {"$m": "common.login"}, "line_limit": 1},
+            "style": {"font_size": 18, "font_weight": 510, "tracking": 0.08, "color": "#000000@0.7/#FFFFFF@0.9"}
+          },
+          "trailing": [
+            {
+              "type": "image",
+              "props": {"asset": "vault-shield", "tint": "@textPrimary", "accessibility_label": {"$m": "common.encrypted"}},
+              "style": {"width": 22, "height": 22}
+            }
+          ]
+        }
+      },
+      "footer_scrim": {"type": "marker_layer"}
+    },
+    "on": {
+      "mounted": [
+        {"action": "set_local", "name": "login_username", "value": "params.username ?? ''", "when": "!(local.login_seeded ?? false)"},
+        {"action": "set_local", "name": "login_seeded", "value": "true"}
+      ]
     },
     "children": [
       {
         "type": "stack",
-        "props": {
-          "axis": "v",
-          "spacing": 8,
-          "align": "leading"
-        },
-        "style": {
-          "max_width": "fill",
-          "max_height": "fill",
-          "frame_align": "top_leading",
-          "padding_top": 24,
-          "padding_horizontal": 20
-        },
+        "props": {"axis": "z", "align": "bottom"},
+        "style": {"max_width": "fill", "max_height": "fill"},
         "children": [
           {
-            "type": "text",
-            "props": {
-              "content": "vault_login"
-            },
-            "style": {
-              "font_size": 18,
-              "font_weight": "medium",
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "site ${params.site != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "username ${params.username != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "has_password ${params.has_password != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "has_totp ${params.has_totp != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "made_by_vault ${params.made_by_vault != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "revealed ${params.revealed != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "character_name ${params.character_name != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "text",
-            "props": {
-              "content": "character_name_subject ${params.character_name_subject != null}"
-            },
-            "style": {
-              "font_size": 15,
-              "color": "@textPrimary"
-            }
-          },
-          {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "save"
-              }
-            },
+            "type": "scroll",
+            "props": {"axis": "v", "indicators": true},
             "children": [
               {
-                "type": "text",
-                "props": {
-                  "content": "save"
-                },
+                "type": "stack",
+                "props": {"axis": "v", "spacing": 16, "align": "leading"},
                 "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
+                  "max_width": "fill",
+                  "padding_horizontal": "device.platform == 'android' ? 16 : 20",
+                  "padding_top": "device.platform == 'android' ? 8 : 16",
+                  "padding_bottom": "device.platform == 'android' ? 48 : 16"
+                },
+                "children": [
+                  {
+                    "type": "stack",
+                    "props": {"axis": "v", "spacing": 12, "align": "leading"},
+                    "style": {"max_width": "fill", "padding_bottom": 26},
+                    "children": [
+                      {
+                        "type": "text",
+                        "props": {"content": "${params.site}", "line_limit": 1},
+                        "style": {"font_size": 15, "tracking": -0.05, "color": "@textSecondary", "max_width": "fill", "frame_align": "leading", "padding_horizontal": 4}
+                      },
+                      {
+                        "type": "vault_card_field",
+                        "props": {
+                          "label": {"$m": "common.email_or_username"},
+                          "focus_local": "login_username_focus",
+                          "input": {
+                            "type": "text_input",
+                            "props": {
+                              "autocorrect": false,
+                              "capitalize": false,
+                              "focus_local": "login_username_focus",
+                              "value_local": "login_username",
+                              "content_type": "username",
+                              "placeholder": {"$m": "connectionLoginEdit.name_example_com"},
+                              "placeholder_color": "@textDisabled"
+                            },
+                            "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                          }
+                        }
+                      },
+                      {
+                        "type": "vault_card_field",
+                        "visible": "params.has_password",
+                        "props": {
+                          "label": {"$m": "common.password"},
+                          "focus_local": "login_password_focus",
+                          "input": {
+                            "type": "text_input",
+                            "props": {
+                              "autocorrect": false,
+                              "capitalize": false,
+                              "focus_local": "login_password_focus",
+                              "value_local": "login_password",
+                              "secure": true,
+                              "content_type": "password",
+                              "placeholder": "••••••••••",
+                              "placeholder_color": "@textSecondary"
+                            },
+                            "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                          }
+                        }
+                      },
+                      {
+                        "type": "vault_card_field",
+                        "visible": "!params.has_password",
+                        "props": {
+                          "label": {"$m": "common.password"},
+                          "focus_local": "login_password_focus",
+                          "input": {
+                            "type": "text_input",
+                            "props": {
+                              "autocorrect": false,
+                              "capitalize": false,
+                              "focus_local": "login_password_focus",
+                              "value_local": "login_password",
+                              "secure": true,
+                              "content_type": "password",
+                              "placeholder": {"$m": "common.password"},
+                              "placeholder_color": "@textDisabled"
+                            },
+                            "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                          }
+                        }
+                      },
+                      {
+                        "type": "stack",
+                        "visible": "params.made_by_vault",
+                        "props": {"axis": "v", "spacing": 10, "align": "leading"},
+                        "style": {"max_width": "fill", "padding_horizontal": 12, "padding_vertical": 10, "background": "@surfaceFillFaint", "corner_radius": 12},
+                        "children": [
+                          {
+                            "type": "text",
+                            "props": {"content": {"$m": "vault_login.made_by_vault"}},
+                            "style": {"font_size": 13, "tracking": -0.05, "line_height": 16, "color": "@textSecondary", "fixed_size": "vertical", "max_width": "fill", "frame_align": "leading"}
+                          },
+                          {
+                            "type": "button",
+                            "visible": "params.revealed == null",
+                            "props": {"haptic": "light_impact", "disabled": "derived.revealing"},
+                            "style": {"opacity": "derived.revealing ? 0.4 : 1"},
+                            "on": {
+                              "tap": [
+                                {"action": "set_local", "name": "copied_text", "value": "''"},
+                                {
+                                  "action": "secure_run",
+                                  "procedure": "show_password",
+                                  "busy_local": "reveal_busy",
+                                  "error_local": "reveal_error",
+                                  "on_failure": [
+                                    {
+                                      "action": "set_local",
+                                      "name": "notice_text",
+                                      "value": {"$m": "vault_login.show_failed"},
+                                      "when": "local.reveal_error != 'auth_failed' && local.reveal_error != 'cancelled' && local.reveal_error != 'too_early' && local.reveal_error != 'screen_closed'"
+                                    },
+                                    {
+                                      "action": "set_local",
+                                      "name": "notice_visible",
+                                      "value": "true",
+                                      "when": "local.reveal_error != 'auth_failed' && local.reveal_error != 'cancelled' && local.reveal_error != 'too_early' && local.reveal_error != 'screen_closed'"
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            "children": [
+                              {
+                                "type": "text",
+                                "props": {"content": {"$m": "connectionLoginEdit.show_password"}},
+                                "style": {"font_size": 15, "font_weight": "medium", "color": "@accentBlue"}
+                              }
+                            ]
+                          },
+                          {
+                            "type": "stack",
+                            "visible": "params.revealed != null",
+                            "props": {"axis": "v", "align": "leading"},
+                            "style": {"max_width": "fill"},
+                            "children": [
+                              {"type": "vault_revealed_value"}
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "type": "vault_card_field",
+                        "visible": "params.has_totp",
+                        "props": {
+                          "label": {"$m": "connectionLoginEdit.2fa_secret_key_optional"},
+                          "focus_local": "login_totp_focus",
+                          "input": {
+                            "type": "text_input",
+                            "props": {
+                              "autocorrect": false,
+                              "capitalize": false,
+                              "focus_local": "login_totp_focus",
+                              "value_local": "login_totp",
+                              "placeholder": {"$m": "connectionLoginEdit.saved"},
+                              "placeholder_color": "@textSecondary"
+                            },
+                            "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                          }
+                        }
+                      },
+                      {
+                        "type": "vault_card_field",
+                        "visible": "!params.has_totp",
+                        "props": {
+                          "label": {"$m": "connectionLoginEdit.2fa_secret_key_optional"},
+                          "focus_local": "login_totp_focus",
+                          "input": {
+                            "type": "text_input",
+                            "props": {
+                              "autocorrect": false,
+                              "capitalize": false,
+                              "focus_local": "login_totp_focus",
+                              "value_local": "login_totp",
+                              "placeholder": {"$m": "connectionLoginEdit.from_your_authenticator_app_setup"},
+                              "placeholder_color": "@textDisabled"
+                            },
+                            "style": {"font_size": 16, "tracking": -0.01, "color": "@textPrimary", "max_width": "fill", "height": 19}
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "type": "button",
+                    "props": {"accessibility_label": {"$m": "common.save"}, "haptic": "light_impact", "disabled": "derived.busy"},
+                    "style": {"max_width": "fill"},
+                    "on": {
+                      "tap": [
+                        {
+                          "action": "secure_run",
+                          "procedure": "save",
+                          "args": {
+                            "username": "${local.login_username.trim}",
+                            "password": "${local.login_password}",
+                            "totp": "${local.login_totp.trim}"
+                          },
+                          "busy_local": "save_busy",
+                          "error_local": "save_error",
+                          "on_failure": [
+                            {
+                              "action": "set_local",
+                              "name": "notice_text",
+                              "value": {"$m": "vault_login.save_failed"},
+                              "when": "local.save_error != 'too_early' && local.save_error != 'screen_closed'"
+                            },
+                            {
+                              "action": "set_local",
+                              "name": "notice_visible",
+                              "value": "true",
+                              "when": "local.save_error != 'too_early' && local.save_error != 'screen_closed'"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "children": [
+                      {"type": "vault_card_save_button", "props": {"busy": "derived.busy"}}
+                    ]
+                  },
+                  {"type": "connection_login_footnote"}
+                ]
               }
             ]
           },
           {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "show_password"
-              }
-            },
+            "type": "stack",
+            "props": {"axis": "v", "align": "center"},
+            "style": {"max_width": "fill", "padding_bottom": "keyboard.inset > 0 ? 12 : 18", "hit_disabled": true},
             "children": [
-              {
-                "type": "text",
-                "props": {
-                  "content": "show_password"
-                },
-                "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
-              }
+              {"type": "notice_pill", "visible": "local.notice_visible", "props": {"text": "${local.notice_text}"}}
             ]
-          },
-          {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "hide"
-              }
-            },
-            "children": [
-              {
-                "type": "text",
-                "props": {
-                  "content": "hide"
-                },
-                "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
-              }
-            ]
-          },
-          {
-            "type": "button",
-            "on": {
-              "tap": {
-                "action": "secure_run",
-                "procedure": "close"
-              }
-            },
-            "children": [
-              {
-                "type": "text",
-                "props": {
-                  "content": "close"
-                },
-                "style": {
-                  "font_size": 15,
-                  "color": "@accentBlue"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      {
-        "type": "stack",
-        "props": {
-          "axis": "z",
-          "align": "top"
-        },
-        "style": {
-          "max_width": "fill",
-          "max_height": "fill",
-          "frame_align": "top",
-          "hit_disabled": true
-        },
-        "children": [
-          {
-            "type": "device_marker"
           }
         ]
       }

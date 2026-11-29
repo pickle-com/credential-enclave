@@ -1,0 +1,24 @@
+{
+  "props": {
+    "busy": {"type": "bool", "default": false}
+  },
+  "tree": {
+    "type": "stack",
+    "props": {"axis": "h", "align": "center", "spacing": 6},
+    "style": {"max_width": "fill", "height": 58, "background": "@actionPrimary", "shape": "capsule", "opacity": "props.busy ? 0.4 : 1"},
+    "children": [
+      {"type": "spacer"},
+      {
+        "type": "image",
+        "props": {"runtime_path": "definition_image/vault-icon-save-lock", "fit": "fit", "tint": "@textInverse"},
+        "style": {"width": 22, "height": 22}
+      },
+      {
+        "type": "text",
+        "props": {"content": {"$m": "common.save"}, "line_limit": 1},
+        "style": {"font_size": "device.platform == 'android' ? 16 : 17", "font_weight": 510, "tracking": 0.09, "width": 39, "frame_align": "leading", "color": "@textInverse"}
+      },
+      {"type": "spacer"}
+    ]
+  }
+}

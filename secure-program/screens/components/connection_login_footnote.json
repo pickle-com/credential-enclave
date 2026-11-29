@@ -1,0 +1,27 @@
+{
+  "props": {},
+  "tree": {
+    "type": "stack",
+    "props": {"axis": "h", "align": "top", "spacing": 4},
+    "style": {"max_width": "fill", "padding_leading": 4, "padding_vertical": 4},
+    "children": [
+      {
+        "type": "stack",
+        "props": {"axis": "z", "align": "center"},
+        "style": {"width": 16, "height": 16, "opacity": 0.5},
+        "children": [
+          {
+            "type": "image",
+            "props": {"runtime_path": "definition_image/encryption-icon-lock-small", "fit": "fit", "tint": "@textPrimary"},
+            "style": {"width": 12, "height": 12}
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "props": {"content": {"$m": "connection_login_footnote.your_password_is_encrypted_with_your_key"}},
+        "style": {"font_size": 13, "tracking": 0.08, "line_height": 16, "color": "@textSecondary", "text_align": "leading", "max_width": "fill", "frame_align": "leading", "fixed_size": "vertical"}
+      }
+    ]
+  }
+}

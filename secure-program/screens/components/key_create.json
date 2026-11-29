@@ -2,7 +2,7 @@
   "props": {},
   "derived": {
     "busy": "local.busy ?? false",
-    "failed": "(local.error ?? '') != '' && local.error != 'too_early'"
+    "failed": "(local.error ?? '') != '' && local.error != 'too_early' && local.error != 'screen_closed'"
   },
   "tree": {
     "type": "screen",
@@ -182,14 +182,7 @@
           }
         ]
       },
-      {
-        "type": "stack",
-        "props": {"axis": "z", "align": "top"},
-        "style": {"max_width": "fill", "max_height": "fill", "frame_align": "top", "hit_disabled": true},
-        "children": [
-          {"type": "device_marker"}
-        ]
-      }
+      {"type": "marker_layer"}
     ]
   }
 }

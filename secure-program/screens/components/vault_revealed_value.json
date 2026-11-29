@@ -1,0 +1,66 @@
+{
+  "props": {},
+  "tree": {
+    "type": "stack",
+    "props": {"axis": "v", "spacing": 10, "align": "leading"},
+    "style": {"max_width": "fill"},
+    "children": [
+      {
+        "type": "text",
+        "props": {"content": "${screen.visible ? (params.revealed ?? '') : '••••••••'}"},
+        "style": {"font_size": 16, "tracking": -0.01, "line_height": 21, "color": "@textPrimary", "fixed_size": "vertical", "max_width": "fill", "frame_align": "leading"}
+      },
+      {
+        "type": "stack",
+        "props": {"axis": "h", "spacing": 18, "align": "center"},
+        "style": {"max_width": "fill"},
+        "children": [
+          {
+            "type": "copy_button",
+            "props": {"text": "${params.revealed ?? ''}"},
+            "on": {
+              "copied": [
+                {"action": "haptic", "name": "light_impact"},
+                {"action": "set_local", "name": "copied_text", "value": {"$m": "vault_revealed_value.copied"}},
+                {"action": "delay", "ms": 3000},
+                {"action": "set_local", "name": "copied_text", "value": "''"}
+              ]
+            },
+            "children": [
+              {
+                "type": "text",
+                "visible": "(local.copied_text ?? '') == ''",
+                "props": {"content": {"$m": "archive_media_page.copy"}},
+                "style": {"font_size": 15, "font_weight": "medium", "color": "@accentBlue"}
+              },
+              {
+                "type": "text",
+                "visible": "(local.copied_text ?? '') != ''",
+                "props": {"content": "${local.copied_text}", "accessibility_announce": true},
+                "style": {"font_size": 15, "font_weight": "medium", "color": "@accentBlue"}
+              }
+            ]
+          },
+          {
+            "type": "button",
+            "props": {"haptic": "light_impact"},
+            "on": {"tap": [{"action": "set_local", "name": "copied_text", "value": "''"}, {"action": "secure_run", "procedure": "hide"}]},
+            "children": [
+              {
+                "type": "text",
+                "props": {"content": {"$m": "vault_revealed_value.hide"}},
+                "style": {"font_size": 15, "font_weight": "medium", "color": "@accentBlue"}
+              }
+            ]
+          },
+          {"type": "spacer"}
+        ]
+      },
+      {
+        "type": "text",
+        "props": {"content": {"$m": "vault_revealed_value.hidden_again_after_one_minute"}},
+        "style": {"font_size": 13, "tracking": -0.05, "line_height": 16, "color": "@textSecondary", "fixed_size": "vertical", "max_width": "fill", "frame_align": "leading"}
+      }
+    ]
+  }
+}

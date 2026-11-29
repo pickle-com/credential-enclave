@@ -1,0 +1,36 @@
+{
+  "props": {
+    "spacing": {"type": "int", "default": 16},
+    "content": {"type": "node_list"}
+  },
+  "tree": {
+    "type": "stack",
+    "props": {"axis": "z"},
+    "style": {"max_width": "fill", "max_height": "fill"},
+    "motion": {"atom": "dim-fade", "transition": "fade"},
+    "children": [
+      {
+        "type": "shape",
+        "props": {"kind": "rect", "fill": "#000000@0.2/#000000@0.4"},
+        "style": {"max_width": "fill", "max_height": "fill", "edge_to_edge": true},
+        "on": {"tap": {"action": "set_local", "name": "view", "value": "''"}}
+      },
+      {
+        "type": "stack",
+        "props": {"axis": "z"},
+        "style": {"width": 290, "frame_align": "leading", "glass": "surfaceSystem", "corner_radius": "@radiusCard"},
+        "motion": {"atom": "popover-in"},
+        "children": [
+          {
+            "type": "stack",
+            "props": {"axis": "v", "spacing": "props.spacing", "align": "leading"},
+            "style": {"padding": 20},
+            "children": [
+              {"type": "props.content"}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
