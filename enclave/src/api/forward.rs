@@ -362,9 +362,12 @@ pub fn hand_on_body<Held: Send + 'static>(
     check: StreamCheck,
     deadline: Instant,
     held: Held,
+    ended: impl FnOnce(bool) + Send + 'static,
 ) -> tokio::sync::mpsc::Receiver<StreamElement> {
     let (elements, body) = tokio::sync::mpsc::channel(STREAM_ELEMENTS);
-    tokio::spawn(hand_on_until(exchange, check, elements, deadline, held));
+    tokio::spawn(hand_on_until(
+        exchange, check, elements, deadline, held, ended,
+    ));
     body
 }
 
@@ -372,12 +375,14 @@ pub fn hand_on_body<Held: Send + 'static>(
 /// passes or the caller is gone, and then frees what the call held before the end record
 /// waits for the caller. The task does not depend on the caller reading the response: a
 /// caller that reads slowly, or not at all, holds the call for its time limit at the longest.
+/// `ended` is told whether the body was handed on whole.
 async fn hand_on_until<Held>(
     mut exchange: Exchange,
     mut check: StreamCheck,
     elements: tokio::sync::mpsc::Sender<StreamElement>,
     deadline: Instant,
     held: Held,
+    ended: impl FnOnce(bool),
 ) {
     let end = tokio::select! {
         end = tokio::time::timeout_at(deadline, hand_on(&mut exchange, &mut check, &elements)) => end,
@@ -389,9 +394,13 @@ async fn hand_on_until<Held>(
     drop(held);
     let record = match end {
         Ok(Some(record)) => record,
-        Ok(None) => return,
+        Ok(None) => {
+            ended(false);
+            return;
+        }
         Err(_) => cut(ProtocolError::Timeout),
     };
+    ended(record.complete);
     let end = Bytes::from(frame::encode_stream_end(&record));
     let _ = elements.send(StreamElement::End(end)).await;
 }
@@ -535,7 +544,8 @@ async fn forwarded(node: &Arc<Node>, request: Request) -> Result<Response, ApiEr
         share
             .grow(frame::STREAM_PART_LIMIT_BYTES)
             .map_err(|refusal| ApiError::from(refusal).used())?;
-        let body = hand_on_body(exchange, check, deadline, (call.into_slot(), share));
+        let held = (call.into_slot(), share);
+        let body = hand_on_body(exchange, check, deadline, held, |_| {});
         return Ok(stream_response(
             &ForwardMeta {
                 status,

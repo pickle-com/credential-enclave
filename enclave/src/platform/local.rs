@@ -10,9 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use credential_enclave_protocol::attestation::local_document;
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{
-    ConnectError, Listener, Measurement, Platform, PlatformError, Stream, LOCAL_LISTEN_ADDRESS,
-};
+use super::{ConnectError, Listener, Platform, PlatformError, Stream, LOCAL_LISTEN_ADDRESS};
 
 /// The local platform.
 pub struct LocalPlatform;
@@ -34,10 +32,6 @@ pub fn kernel_random(out: &mut [u8]) -> Result<(), PlatformError> {
 impl Platform for LocalPlatform {
     fn name(&self) -> &'static str {
         "local"
-    }
-
-    fn measurement(&self) -> Option<Measurement> {
-        None
     }
 
     fn attestation(&self, binding: &[u8]) -> Result<Vec<u8>, PlatformError> {

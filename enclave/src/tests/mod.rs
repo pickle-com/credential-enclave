@@ -8,3 +8,4 @@ mod log_list;
 mod mail;
 mod oauth;
 mod transfer;
+mod vault;

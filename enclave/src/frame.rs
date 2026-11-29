@@ -67,7 +67,7 @@ pub fn encode_head<T: Serialize>(meta: &T) -> Vec<u8> {
 
 /// Splits a frame into the bytes of its meta and its payload. A frame shorter than its length
 /// prefix says and a meta above [`META_LIMIT_BYTES`] are `invalid_request`. The meta is not
-/// parsed here: a call parses it under the share of the body budget it takes for it
+/// parsed here: a call parses it under the share of the body memory it takes for it
 /// (`crate::api`), which it computes from these bytes.
 #[cfg(test)]
 pub fn split(frame: &Bytes) -> Result<(Bytes, Bytes), ProtocolError> {
@@ -115,11 +115,11 @@ mod tests {
     #[test]
     fn a_frame_round_trips() {
         let mut bytes =
-            encode_head(&json!({"status": 200, "headers": [["a", "b"]], "entry": null}));
+            encode_head(&json!({"status": 200, "headers": [["a", "b"]], "log_item": ""}));
         assert_eq!(bytes[..4], ((bytes.len() - 4) as u32).to_be_bytes());
         assert_eq!(
             &bytes[4..],
-            b"{\"status\":200,\"headers\":[[\"a\",\"b\"]],\"entry\":null}"
+            b"{\"status\":200,\"headers\":[[\"a\",\"b\"]],\"log_item\":\"\"}"
         );
         bytes.extend_from_slice(b"\x00\x01payload");
         let (meta, payload) = decode(&Bytes::from(bytes)).unwrap();

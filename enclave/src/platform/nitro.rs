@@ -99,8 +99,7 @@ mod enclave {
     use std::sync::Arc;
 
     use crate::platform::{
-        ConnectError, Lingerers, Lingering, Listener, Measurement, Platform, PlatformError, Stream,
-        LISTEN_PORT,
+        ConnectError, Lingerers, Lingering, Listener, Platform, PlatformError, Stream, LISTEN_PORT,
     };
 
     /// The vsock CID of the parent instance.
@@ -144,16 +143,15 @@ mod enclave {
         }
     }
 
-    /// The nitro platform. Holds the descriptor of `/dev/nsm` for the life of the process,
-    /// the measurement of the enclave it runs in, and the vsock connections the node is done
-    /// with that wait for the end of their peer (`crate::platform::Lingering`): the
-    /// connections it accepted and the connections it opened to the egress relay.
+    /// The nitro platform. Holds the descriptor of `/dev/nsm` for the life of the process
+    /// and the vsock connections the node is done with that wait for the end of their peer
+    /// (`crate::platform::Lingering`): the connections it accepted and the connections it
+    /// opened to the egress relay.
     ///
     /// The lock around the descriptor makes the requests to the device take turns. It guards
     /// no state a request changes: the descriptor is the same before and after a request.
     pub struct NitroPlatform {
         nsm: Mutex<Nsm>,
-        measurement: Measurement,
         lingerers: Arc<Lingerers>,
     }
 
@@ -175,10 +173,10 @@ mod enclave {
                 return Err(PlatformError("cannot open /dev/nsm"));
             }
             let nsm = Nsm(descriptor);
-            let measurement = attestation_measurement(&nsm.document(None, None)?)?;
+            // A node does not start in an enclave in debug mode.
+            attestation_measurement(&nsm.document(None, None)?)?;
             Ok(NitroPlatform {
                 nsm: Mutex::new(nsm),
-                measurement,
                 lingerers: Lingerers::new(),
             })
         }
@@ -202,10 +200,6 @@ mod enclave {
     impl Platform for NitroPlatform {
         fn name(&self) -> &'static str {
             "nitro"
-        }
-
-        fn measurement(&self) -> Option<Measurement> {
-            Some(self.measurement)
         }
 
         fn attestation(&self, binding: &[u8]) -> Result<Vec<u8>, PlatformError> {

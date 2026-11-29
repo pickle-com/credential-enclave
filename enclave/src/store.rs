@@ -509,10 +509,12 @@ impl Store {
         drop(ended);
     }
 
-    /// Sends one request to the store and returns the status and the body of its response.
-    /// The first attempt goes over an idle connection when there is one. `build` writes the
-    /// request anew for every attempt: the date and the signature are those of the attempt.
-    async fn exchange(
+    /// Sends one request to the store and returns the body of its response when the store
+    /// answered with the status 200: the one function of the node that sends a request to the
+    /// log store. The first attempt goes over an idle connection when there is one. `build`
+    /// writes the request anew for every attempt: the date and the signature are those of the
+    /// attempt.
+    async fn send_to_log_store(
         &self,
         link: &Link<'_>,
         target: &Target,
@@ -605,11 +607,14 @@ impl Store {
         body_limit: usize,
     ) -> Option<Vec<u8>> {
         let attempts = async {
-            match self.exchange(link, target, true, build, body_limit).await {
+            match self
+                .send_to_log_store(link, target, true, build, body_limit)
+                .await
+            {
                 Ok(body) => Some(body),
                 Err(Failed::End) => None,
                 Err(Failed::Repeat) => self
-                    .exchange(link, target, false, build, body_limit)
+                    .send_to_log_store(link, target, false, build, body_limit)
                     .await
                     .ok(),
             }

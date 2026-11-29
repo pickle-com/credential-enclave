@@ -33,6 +33,7 @@ pub mod nitro;
 pub use lingering::{Lingerers, Lingering};
 
 /// The vsock port a node on the platform `nitro` listens on.
+#[cfg(target_os = "linux")]
 pub const LISTEN_PORT: u16 = 8080;
 
 /// The TCP address a node on the platform `local` listens on.
@@ -68,6 +69,7 @@ pub enum ConnectError {
 
 /// The measurement of an enclave image: PCR0, PCR1 and PCR2 of its attestation documents. Two
 /// enclaves with the same measurement run the same program.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Measurement {
     pub pcrs: [[u8; 48]; 3],
@@ -96,10 +98,10 @@ pub type Stream = Box<dyn ByteStream>;
 /// The stream writes several buffers in one write (`is_write_vectored`): the HTTP connection
 /// of a caller then keeps the body of a response as it is until the stream took it, and does
 /// not copy it into a buffer of its own first.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub struct Attempted<S>(pub S);
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 impl<S: AsyncRead + Unpin> AsyncRead for Attempted<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -110,7 +112,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Attempted<S> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 impl<S: AsyncWrite + std::io::Write + Unpin> AsyncWrite for Attempted<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -257,24 +259,12 @@ impl Listener {
             }
         }
     }
-
-    /// The local TCP address, when the listener is a TCP listener.
-    #[cfg(test)]
-    pub fn tcp_addr(&self) -> Option<std::net::SocketAddr> {
-        match self {
-            Listener::Tcp(listener) => listener.local_addr().ok(),
-            #[cfg(target_os = "linux")]
-            Listener::Vsock(..) => None,
-        }
-    }
 }
 
 /// The operations a platform provides.
 pub trait Platform: Send + Sync + 'static {
     /// `"nitro"` or `"local"`.
     fn name(&self) -> &'static str;
-    /// The measurement of this node: its own PCR0, PCR1 and PCR2 on nitro, `None` on local.
-    fn measurement(&self) -> Option<Measurement>;
     /// The attestation document of the node over `binding`. On nitro the Nitro Secure Module
     /// signs it with the binding as `user_data` and without a nonce and a public key, and a
     /// document that states a measurement of all zeros (an enclave in debug mode) is a
@@ -315,7 +305,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// implementation below.
 pub trait DynPlatform: Send + Sync + 'static {
     fn name(&self) -> &'static str;
-    fn measurement(&self) -> Option<Measurement>;
     fn attestation(&self, binding: &[u8]) -> Result<Vec<u8>, PlatformError>;
     fn fill_random(&self, out: &mut [u8]) -> Result<(), PlatformError>;
     fn trusted_time_ms(&self) -> Result<u64, PlatformError>;
@@ -331,10 +320,6 @@ pub trait DynPlatform: Send + Sync + 'static {
 impl<P: Platform> DynPlatform for P {
     fn name(&self) -> &'static str {
         Platform::name(self)
-    }
-
-    fn measurement(&self) -> Option<Measurement> {
-        Platform::measurement(self)
     }
 
     fn attestation(&self, binding: &[u8]) -> Result<Vec<u8>, PlatformError> {

@@ -30,6 +30,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use credential_enclave_protocol::encoding::{to_json, Signed};
 use credential_enclave_protocol::record::Record;
+use credential_enclave_protocol::vault::SealedValue;
 use hyper::body::{Body as HttpBody, Bytes, Frame, SizeHint};
 use serde::Serialize;
 
@@ -72,6 +73,11 @@ operator_response!(
     BatchMeta,
     MailMeta,
     Closed,
+    Released,
+    Stored,
+    HandedOff,
+    Discarded,
+    SendMeta,
     StreamEnd,
     ErrorBody<'_>,
 );
@@ -310,6 +316,45 @@ pub struct Closed {
     pub closing: bool,
     pub slots_in_use: usize,
     pub pending_authorizations: usize,
+}
+
+/// `POST /v4/vault/release`: a value under the seal to the key its caller named. This type has
+/// no field for a value that is not sealed.
+#[derive(Serialize)]
+pub struct Released {
+    pub sealed: SealedValue,
+    pub log_item: String,
+}
+
+/// `POST /v4/store`: the record the node made of a value the operator domain handed over.
+#[derive(Serialize)]
+pub struct Stored {
+    pub record: Record,
+    pub log_item: String,
+}
+
+/// `POST /v4/vault/handoff`: the envelope only the node of the send role it names can open.
+#[derive(Serialize)]
+pub struct HandedOff {
+    pub envelope: serde_json::Value,
+    pub log_item: String,
+}
+
+/// `POST /v4/vault/discard`.
+#[derive(Serialize)]
+pub struct Discarded {
+    /// The one-time values the node erased.
+    pub discarded: usize,
+    /// The name of the record of the erasures, the empty string when nothing was erased.
+    pub log_item: String,
+}
+
+/// The meta of the response of `POST /v4/vault/send`: the head of the response of the host,
+/// after the check of the response.
+#[derive(Serialize)]
+pub struct SendMeta {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
 }
 
 /// The end record of a stream.

@@ -53,7 +53,7 @@ use crate::api;
 use crate::clock::Clock;
 use crate::egress::{Egress, OnceBody};
 use crate::platform::local::{kernel_random, system_time_ms};
-use crate::platform::{ConnectError, Listener, Measurement, Platform, PlatformError, Stream};
+use crate::platform::{ConnectError, Listener, Platform, PlatformError, Stream};
 use crate::state::Node;
 
 /// The region of the log store of a node of these tests.
@@ -90,12 +90,8 @@ pub struct TestPlatform {
     routes: Mutex<HashMap<String, SocketAddr>>,
     /// The host and the port of every connection the node asked for.
     connections: Mutex<Vec<(String, u16)>>,
-    /// Connections the platform still refuses.
-    refusals: Mutex<usize>,
     /// Hosts the platform opens no connection to.
     refused_hosts: Mutex<Vec<String>>,
-    /// A pause before every connection is opened or refused.
-    connect_pause: Mutex<Duration>,
 }
 
 impl TestPlatform {
@@ -111,30 +107,16 @@ impl TestPlatform {
         held(&self.connections).clone()
     }
 
-    /// Makes the next `count` calls of `connect` fail, as when the relay of the host program
-    /// or the network refuses the connection.
-    pub fn refuse_connections(&self, count: usize) {
-        *held(&self.refusals) = count;
-    }
-
-    /// Makes every connection to `host` fail from now on.
+    /// Makes every connection to `host` fail from now on, as when the relay of the host
+    /// program or the network refuses it.
     pub fn refuse_host(&self, host: &str) {
         held(&self.refused_hosts).push(host.to_string());
-    }
-
-    /// Makes every connection take `pause` to open, or to be refused.
-    pub fn pause_connections(&self, pause: Duration) {
-        *held(&self.connect_pause) = pause;
     }
 }
 
 impl Platform for TestPlatform {
     fn name(&self) -> &'static str {
         "local"
-    }
-
-    fn measurement(&self) -> Option<Measurement> {
-        None
     }
 
     fn attestation(&self, binding: &[u8]) -> Result<Vec<u8>, PlatformError> {
@@ -158,19 +140,6 @@ impl Platform for TestPlatform {
 
     async fn connect(&self, host: &str, port: u16) -> Result<Stream, ConnectError> {
         held(&self.connections).push((host.to_string(), port));
-        let pause = *held(&self.connect_pause);
-        if !pause.is_zero() {
-            tokio::time::sleep(pause).await;
-        }
-        {
-            let mut refusals = held(&self.refusals);
-            if *refusals > 0 {
-                *refusals -= 1;
-                return Err(ConnectError::Transport(
-                    "the test platform refused the connection",
-                ));
-            }
-        }
         if held(&self.refused_hosts)
             .iter()
             .any(|refused| refused == host)
@@ -209,11 +178,6 @@ impl Seen {
             .iter()
             .find(|(header, _)| header == name)
             .map(|(_, value)| value.as_str())
-    }
-
-    /// The header names in the order received.
-    pub fn header_names(&self) -> Vec<&str> {
-        self.headers.iter().map(|(name, _)| name.as_str()).collect()
     }
 
     /// The path of the request target.
@@ -258,9 +222,6 @@ pub enum Reply {
     /// pause. With `close`, the connection ends after the last piece; without it, the
     /// connection stays open and silent.
     Pieces(Vec<(Duration, Vec<u8>)>, bool),
-    /// The raw bytes of an HTTP/1.1 response, after which the connection ends without the
-    /// closing alert of TLS: what whoever carries the bytes of a connection can do to it.
-    Abrupt(Vec<u8>),
     /// No answer: the connection stays open and silent.
     Hang,
 }
@@ -281,7 +242,6 @@ impl Reply {
             Reply::Raw(bytes) | Reply::Late(_, bytes) => Reply::Late(pause, bytes),
             Reply::KeepAlive(_, bytes) => Reply::KeepAlive(pause, bytes),
             Reply::Pieces(pieces, close) => Reply::Pieces(pieces, close),
-            Reply::Abrupt(bytes) => Reply::Abrupt(bytes),
             Reply::Hang => Reply::Hang,
         }
     }
@@ -329,7 +289,6 @@ impl Reply {
                 Reply::KeepAlive(pause, bytes)
             }
             Reply::Pieces(pieces, _) => Reply::Pieces(pieces, false),
-            Reply::Abrupt(bytes) => Reply::Abrupt(bytes),
             Reply::Hang => Reply::Hang,
         }
     }
@@ -355,11 +314,11 @@ struct InFlight {
     most: AtomicUsize,
 }
 
-/// The connections a stand-in holds open, and the signal that ends those that wait for a
-/// request.
+/// The connections a stand-in accepted, by the TLS server name of each, and the signal that
+/// ends those that wait for a request.
 #[derive(Default)]
 struct Connections {
-    open: AtomicUsize,
+    accepted: Mutex<Vec<String>>,
     closing: tokio::sync::Notify,
 }
 
@@ -433,9 +392,7 @@ impl StandIn {
                 let counted = counted.clone();
                 let open = open.clone();
                 tokio::spawn(async move {
-                    open.open.fetch_add(1, Ordering::SeqCst);
                     let _ = serve_one(acceptor, stream, handler, recorded, counted, &open).await;
-                    open.open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -449,9 +406,12 @@ impl StandIn {
         }
     }
 
-    /// The connections the stand-in holds open at this moment.
-    pub fn open_connections(&self) -> usize {
-        self.connections.open.load(Ordering::SeqCst)
+    /// The connections the stand-in accepted so far for the TLS server name `host`.
+    pub fn accepted(&self, host: &str) -> usize {
+        held(&self.connections.accepted)
+            .iter()
+            .filter(|name| name.as_str() == host)
+            .count()
     }
 
     /// Ends every connection of the stand-in that waits for a request, from the side of the
@@ -509,6 +469,7 @@ async fn serve_one(
         .server_name()
         .unwrap_or_default()
         .to_string();
+    held(&connections.accepted).push(server_name.clone());
     /// Counts one request from its reading to its reply, also when the connection ends.
     struct Counted(Arc<InFlight>);
     impl Counted {
@@ -606,12 +567,6 @@ async fn serve_one(
                 }
                 return Ok(());
             }
-            Reply::Abrupt(bytes) => {
-                tls.write_all(&bytes).await?;
-                tls.flush().await?;
-                // The stream is dropped without its shutdown: no closing alert is written.
-                return Ok(());
-            }
             Reply::Hang => {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 return Ok(());
@@ -630,8 +585,6 @@ pub enum Mode {
     Late(Duration),
     /// This status, and nothing is stored.
     Status(u16),
-    /// No answer.
-    Hang,
 }
 
 /// One record a node wrote to the log store stand-in.
@@ -742,7 +695,6 @@ impl LogStore {
             "PUT" => {
                 let mode = *held(&self.writes);
                 match mode {
-                    Mode::Hang => return Reply::Hang,
                     Mode::Status(status) => return Reply::with_body(status, &[], b""),
                     Mode::Confirm | Mode::Late(_) => {}
                 }
@@ -772,7 +724,6 @@ impl LogStore {
             "GET" => {
                 let mode = *held(&self.reads);
                 match mode {
-                    Mode::Hang => return Reply::Hang,
                     Mode::Status(status) => return Reply::with_body(status, &[], b""),
                     Mode::Confirm | Mode::Late(_) => {}
                 }
@@ -916,6 +867,9 @@ pub struct Setup {
     pub hosts: Vec<&'static str>,
     /// The stand-in of the mail service, when the test has one.
     pub mail: Option<Arc<MailServer>>,
+    /// The log store of another node of the test: the nodes of one env write to one log
+    /// store. `None` for a log store of its own.
+    pub log: Option<Arc<LogStore>>,
 }
 
 impl Default for Setup {
@@ -925,6 +879,7 @@ impl Default for Setup {
             slots: 64,
             hosts: Vec::new(),
             mail: None,
+            log: None,
         }
     }
 }
@@ -951,7 +906,9 @@ impl Harness {
         setup: Setup,
         handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
     ) -> Harness {
-        let harness = Harness::unbooted_with(&setup.hosts, handler, setup.mail.clone()).await;
+        let harness =
+            Harness::unbooted_with(&setup.hosts, handler, setup.mail.clone(), setup.log.clone())
+                .await;
         let booted = harness
             .post("/v4/boot", harness.boot_values(setup.role, setup.slots))
             .await;
@@ -970,7 +927,7 @@ impl Harness {
         hosts: &[&'static str],
         handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
     ) -> Harness {
-        Harness::unbooted_with(hosts, handler, None).await
+        Harness::unbooted_with(hosts, handler, None, None).await
     }
 
     /// A node that did not receive its boot values yet, with the stand-in of a mail service.
@@ -978,8 +935,9 @@ impl Harness {
         hosts: &[&'static str],
         handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static,
         mail: Option<Arc<MailServer>>,
+        log: Option<Arc<LogStore>>,
     ) -> Harness {
-        let log = Arc::new(LogStore::default());
+        let log = log.unwrap_or_default();
         let mut names = vec![LOG_HOST];
         names.extend_from_slice(hosts);
         let store = log.clone();
@@ -1291,6 +1249,23 @@ impl Device {
         let reply = self.set(harness, None, 30).await;
         assert!(reply.ok, "{}", reply.code);
         reply.setting.unwrap()
+    }
+
+    /// The first event of the record of events the node wrote last for this key.
+    pub fn last_event(&self, harness: &Harness) -> Value {
+        let events = self.events(harness);
+        events
+            .last()
+            .and_then(|(_, events)| events.first().cloned())
+            .unwrap_or(Value::Null)
+    }
+
+    /// Turns the delegation of this key on again, from the setting the node reads now: what
+    /// the user does on the protected screen after turning it off.
+    pub async fn delegate_again(&self, harness: &Harness) {
+        let current = self.renew(harness).await.setting;
+        let reply = self.set(harness, current, 30).await;
+        assert!(reply.ok, "{}", reply.code);
     }
 
     /// The list of the names of a family the node signed, as the device reads it.

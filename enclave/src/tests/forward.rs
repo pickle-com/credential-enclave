@@ -534,3 +534,63 @@ async fn a_node_of_the_reserve_role_uses_no_credential() {
     // It takes commands and transfers: a user key is on it.
     Device::new("user-1", 1).delegate(&harness).await;
 }
+
+#[tokio::test]
+async fn an_idle_connection_to_a_provider_carries_the_requests_of_one_account() {
+    let (harness, device, definitions, record) =
+        google(|_| Reply::json(200, &json!({"ok": true})).keep_alive()).await;
+    let host = "gmail.googleapis.com";
+    let request = meta(&device, &definitions, &record, "GET", PROFILE);
+    for _ in 0..2 {
+        let answer = harness.frame("/v4/forward", request.clone(), b"").await;
+        assert_eq!(answer.status, 200, "{}", answer.json());
+    }
+    assert_eq!(harness.stand_in.accepted(host), 1);
+    // Another account opens a connection of its own: a connection carries the requests of
+    // one account, so a response that got out of step does not cross accounts.
+    let other = Device::new("user-2", 2);
+    other.delegate(&harness).await;
+    let record_of_other = other.record(
+        1,
+        Kind::Oauth,
+        "google_workspace",
+        &json!({"token": {"access_token": "ya29.token-of-another-account-0123"}, "obtained_ms": 1}),
+    );
+    let answer = harness
+        .frame(
+            "/v4/forward",
+            meta(&other, &definitions, &record_of_other, "GET", PROFILE),
+            b"",
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    assert_eq!(harness.stand_in.accepted(host), 2);
+    // The provider closes its idle connections: a GET goes once more over a new one.
+    harness.stand_in.close_idle_connections();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let answer = harness.frame("/v4/forward", request, b"").await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    assert_eq!(harness.stand_in.accepted(host), 3);
+}
+
+#[tokio::test]
+async fn a_batch_sends_six_requests_at_a_time() {
+    let (harness, device, definitions, record) =
+        google(|_| Reply::json(200, &json!({"ok": true})).after(Duration::from_millis(150))).await;
+    let requests: Vec<Value> = (0..14)
+        .map(|_| json!({"method": "GET", "url": PROFILE}))
+        .collect();
+    let answer = harness
+        .frame(
+            "/v4/forward/batch",
+            json!({"user_id": device.user_id, "record": record,
+                   "definitions_sha256": definitions, "requests": requests}),
+            b"",
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    let (response, _) = answer.frame();
+    let results = response["results"].as_array().unwrap();
+    assert!(results.iter().all(|result| result["status"] == 200));
+    assert_eq!(harness.stand_in.most_in_flight(), 6);
+}

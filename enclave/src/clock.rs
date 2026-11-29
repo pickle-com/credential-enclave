@@ -103,7 +103,7 @@ impl TimeProvider for TlsTime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::{ConnectError, Listener, Measurement, Platform, Stream};
+    use crate::platform::{ConnectError, Listener, Platform, Stream};
     use std::sync::atomic::AtomicUsize;
 
     /// A platform whose trusted time is a script: each read takes a given delay and returns a
@@ -116,10 +116,6 @@ mod tests {
     impl Platform for Scripted {
         fn name(&self) -> &'static str {
             "local"
-        }
-
-        fn measurement(&self) -> Option<Measurement> {
-            None
         }
 
         fn attestation(&self, _: &[u8]) -> Result<Vec<u8>, PlatformError> {

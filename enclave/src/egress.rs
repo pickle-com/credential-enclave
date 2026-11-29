@@ -742,14 +742,6 @@ impl ProviderConnections {
         drop(pools);
         drop(ended);
     }
-
-    /// The number of idle connections of `user_id` to `host`.
-    #[cfg(test)]
-    pub fn idle_count(&self, user_id: &str, host: &str) -> usize {
-        lock(&self.0)
-            .get(&(user_id.to_string(), host.to_string()))
-            .map_or(0, Vec::len)
-    }
 }
 
 /// The TLS client of a node.
@@ -1105,9 +1097,4 @@ fn build_request(outbound: &OutboundRequest) -> Result<Request<OnceBody>, Egress
         OutboundBody::Secret(bytes) => OnceBody::new(Bytes::copy_from_slice(bytes.expose_secret())),
     };
     builder.body(body).map_err(|_| EgressError::Invalid)
-}
-
-/// Checks that a request can be expressed as an HTTP/1.1 request, without sending it.
-pub fn check(outbound: &OutboundRequest) -> Result<(), EgressError> {
-    build_request(outbound).map(|_| ())
 }

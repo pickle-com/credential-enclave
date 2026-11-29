@@ -593,16 +593,14 @@ impl AppPassword {
     }
 }
 
-/// True for the address of a recipient: at most 254 bytes of ASCII with one `@` that stands
-/// neither first nor last, without a control character, a space, `<` or `>`.
+/// True for the address of a recipient: at most 254 bytes of ASCII with one `@`, without a
+/// control character, a space, `<` or `>`.
 fn is_recipient(address: &str) -> bool {
     address.len() <= 254
         && address
             .bytes()
             .all(|byte| byte.is_ascii_graphic() && byte != b'<' && byte != b'>')
         && address.split('@').count() == 2
-        && !address.starts_with('@')
-        && !address.ends_with('@')
 }
 
 /// True for the recipients and the message of a submission: 1 to 50 recipients that are
@@ -1652,13 +1650,7 @@ mod tests {
             assert!(!is_submission(&to, message), "{message:?}");
         }
         assert!(!is_submission(&[], b"x\r\n"));
-        for address in [
-            "a b@c.example",
-            "a@b@c",
-            "@b.example",
-            "a@",
-            "<a@b.example>",
-        ] {
+        for address in ["a b@c.example", "a@b@c", "b.example", "<a@b.example>"] {
             assert!(
                 !is_submission(&[address.to_string()], b"x\r\n"),
                 "{address}"

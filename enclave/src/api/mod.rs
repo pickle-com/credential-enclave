@@ -278,7 +278,7 @@ pub fn respond_use(node: &Node, outcome: Result<Response, ApiError>) -> Response
 /// Which nodes answer a call. One node program runs in three roles, and a node answers the
 /// calls of its role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Of {
+pub enum Of {
     /// A call a node of every role answers, also before it received its boot values:
     /// `health` and `boot`.
     Unbooted,
@@ -297,14 +297,16 @@ enum Of {
 
 /// What a node that began to end does with a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Closing {
+pub enum Closing {
     /// The node answers the call as before.
     Answered,
     /// The node answers `closing`.
     Refused,
 }
 
-struct Route {
+/// One call of a node: its path, the roles that answer it, what a node that began to end does
+/// with it, and its handler.
+pub struct Route {
     path: &'static str,
     of: Of,
     closing: Closing,
@@ -316,7 +318,13 @@ struct Route {
     reason = "runs once at the start of the node, for the rows of the table of `routes`: every \
               method of the table is GET or POST, and no input of a call reaches this place"
 )]
-fn route<H, T>(method: Method, path: &'static str, of: Of, closing: Closing, handler: H) -> Route
+pub fn route<H, T>(
+    method: Method,
+    path: &'static str,
+    of: Of,
+    closing: Closing,
+    handler: H,
+) -> Route
 where
     H: axum::handler::Handler<T, Arc<Node>>,
     T: 'static,
@@ -476,6 +484,9 @@ fn routes() -> Vec<Route> {
         ),
         route(post, "/v4/close", Of::EveryRole, Answered, close::close),
     ]
+    .into_iter()
+    .chain(crate::vault::routes())
+    .collect()
 }
 
 /// The rule every call passes before its handler reads anything of the request body: the node
