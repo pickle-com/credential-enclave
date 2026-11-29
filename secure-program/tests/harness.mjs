@@ -207,7 +207,10 @@ class NodeModel {
     this.route = given.route || "node-" + (world.nodes.length + 1);
     this.assigned = given.assigned !== false;
     this.down = false;
+    // storeDown: the node reaches the log store neither to read nor to write. writeDown: it reads
+    // the records and no record it writes is confirmed.
     this.storeDown = false;
+    this.writeDown = false;
     this.offsetMs = 0;
     this.challenges = new Set();
     this.delegations = new Map();
@@ -305,7 +308,9 @@ class NodeModel {
         return answer({ setting_read: true, setting: plainSetting(read) });
       }
       const deadline = hold(read);
-      if (this.now() - read.last_ms > 7 * DAY_MS) this.world.putSetting(keys, read, this.now(), "renew");
+      // The record of a setting of on is written again while the user opens the app. The answer
+      // does not wait for that write.
+      if (this.now() - read.last_ms > 7 * DAY_MS && !this.writeDown) this.world.putSetting(keys, read, this.now(), "renew");
       return answer({ setting_read: true, setting: plainSetting(read), deadline_ms: deadline });
     }
     if (command.type === "set") {
@@ -314,6 +319,9 @@ class NodeModel {
       const read = this.world.currentSetting(keys, this.now(), this);
       if (sameSetting(read, target)) return answer({ setting_read: true, setting: target, deadline_ms: hold(target) });
       if (sameSetting(read, command.seen)) {
+        // A record the log store did not confirm is no setting: the answer carries the setting
+        // the node read, and the node holds no delegation by this command.
+        if (this.writeDown) return refused("log_store_unavailable", { setting_read: true, setting: plainSetting(read) });
         this.world.putSetting(keys, target, this.now(), "set");
         return answer({ setting_read: true, setting: target, deadline_ms: hold(target) });
       }
@@ -323,8 +331,13 @@ class NodeModel {
     if (command.type === "off") {
       this.delegations.delete(keyId);
       const top = this.world.topSetting(keys, this);
-      if (top === null) this.world.putSetting(keys, { gen: command.first_gen, state: "off", days: 0 }, this.now(), "off");
-      else if (top.state === "on") this.world.putSetting(keys, { gen: top.gen + 1, state: "off", days: 0 }, this.now(), "off");
+      if (top === null || top.state === "on") {
+        // The user key stays erased whatever the log store answers.
+        if (this.writeDown) {
+          return refused("log_store_unavailable", { setting_read: true, setting: plainSetting(this.world.currentSetting(keys, this.now(), this)) });
+        }
+        this.world.putSetting(keys, { gen: top === null ? command.first_gen : top.gen + 1, state: "off", days: 0 }, this.now(), "off");
+      }
       return answer({ setting_read: true, setting: plainSetting(this.world.currentSetting(keys, this.now(), this)) });
     }
     if (command.type === "deposit") {
@@ -334,6 +347,7 @@ class NodeModel {
       if (held.oneTimes.has(one.id)) return answer({ deadline_ms: held.deadline });
       if (held.oneTimes.size >= 8) return refused("account_limit");
       const reading = { keyId: keyId, logPk: c.bytes(held.logPk), nameKey: c.nameKeyOf(c.bytes(held.userKey)) };
+      if (this.writeDown) return refused("log_store_unavailable");
       this.world.putEvents(reading, [{
         t: "one_time_deposit", time_ms: this.now(), one_time_id: one.id, name: one.name, sites: one.sites, slots: one.slots,
       }], this.now());

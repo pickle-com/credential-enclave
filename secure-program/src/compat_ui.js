@@ -142,7 +142,11 @@ async function compatSetDelegation(args, turn) {
         kept === null ? null : kept.setting, turn);
     }
   } else {
-    await turnOff(key, turn);
+    const off = await turnOff(key, turn);
+    compatPublishState();
+    // The device keeps off and sends no user key any more, and no node confirmed that off is
+    // recorded: the screen of such a build has a text for exactly that.
+    if (!off.confirmed) throw fail("revoke_incomplete", "no node confirmed");
   }
   compatPublishState();
   return { grant: compatGrant(key.keyId) };
@@ -224,14 +228,16 @@ function compatPublishPages() {
 }
 
 /** The place of the page after a page that has more: its before_ms is below the one of the place
- *  before it, so every place has another id. */
-function compatNextPlace(rows, before, shown) {
-  if (rows.length === 0) return null;
-  let cursor = compatOldest(rows);
+ *  before it, so every place has another id. A page without a row has a next place as well (its
+ *  names were no records, and the list goes on): readMs, the time the first content was read,
+ *  stands in for the time of a row on the first page. */
+function compatNextPlace(rows, before, shown, readMs) {
+  let cursor = rows.length > 0 ? compatOldest(rows) : before === null ? readMs : before.before_ms - 1;
   if (before !== null && cursor >= before.before_ms) cursor = before.before_ms - 1;
-  if (cursor < 1) return null;
+  if (!(cursor >= 1)) return null;
   return {
-    id: String(cursor), before_ms: cursor, after_day: rows[rows.length - 1].day_key,
+    id: String(cursor), before_ms: cursor,
+    after_day: rows.length > 0 ? rows[rows.length - 1].day_key : before === null ? "" : before.after_day,
     rows: (before === null ? 0 : before.rows) + shown, opened: false,
   };
 }
@@ -254,7 +260,7 @@ async function compatReadLog() {
   const left = FIRST_CONTENT_DEADLINE_MS - (native.nowMs() - started);
   if (left > 0) await settled(within(left, counting));
   const days = compatDays(first.rows);
-  const next = first.has_more ? compatNextPlace(first.rows, null, first.rows.length) : null;
+  const next = first.has_more ? compatNextPlace(first.rows, null, first.rows.length, first.read_ms) : null;
   compatPages = next === null ? [] : [next];
   compatPagesRead = new Map();
   compatPublishPages();
@@ -301,7 +307,7 @@ async function compatReadLogPage(args) {
   compatPagesRead.set(before, result);
   const still = compatPages.length === 0 ? null : compatPages[compatPages.length - 1];
   if (still !== null && still.before_ms === before) {
-    const next = page.has_more ? compatNextPlace(page.rows, still, page.rows.length) : null;
+    const next = page.has_more ? compatNextPlace(page.rows, still, page.rows.length, 0) : null;
     if (next !== null) {
       compatPages = compatPages.concat([next]);
       compatPublishPages();

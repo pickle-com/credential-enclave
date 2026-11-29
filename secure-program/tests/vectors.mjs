@@ -15,6 +15,7 @@ const PROBED = [
   "signedAuthorization", "operatorApprovalBytes", "readReleaseStatement", "verifyProof", "verifyOperatorSignature",
   "verifyNodeFor", "isSiteHost", "isSlot", "readReach", "readSecretPlaintext", "secretPlaintext", "readOneTime",
   "SECRET_NAME", "VAULT_PADDED_BYTES", "VAULT_VALUE_BYTES", "ONE_TIME_VALUE_BYTES", "REQUEST_VALUE_BYTES_MIN",
+  "originHost",
 ];
 
 // The check of verifyProof that each reason of a failed verification belongs to.
@@ -260,6 +261,11 @@ export function compareVectors(file) {
   expect("pad steps", same(probe.VAULT_PADDED_BYTES, secrets.pad_steps) && probe.VAULT_VALUE_BYTES === secrets.limits.stored_value_bytes &&
     probe.ONE_TIME_VALUE_BYTES === secrets.limits.one_time_value_bytes);
   expect("shortest value of a request", probe.REQUEST_VALUE_BYTES_MIN === secrets.limits.request_value_bytes_min);
+  // The host a row shows of an origin a node took is the host the node compares with the hosts of
+  // a value. An origin without such a host (an empty one in the file) has no host to compare.
+  for (const item of vectors.vault_reach.origins) {
+    if (item.valid && item.host !== "") expect("host of the origin " + item.text, probe.originHost(item.text) === item.host);
+  }
   for (const item of secrets.padding) {
     let length = null;
     try {

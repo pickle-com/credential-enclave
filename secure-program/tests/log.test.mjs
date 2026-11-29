@@ -94,6 +94,45 @@ test("the vault events are rows with the name and the place of the value", async
   assert.deepEqual(log.summary, { uses: 3, truncated: false });
 });
 
+test("the row of a value that was filled in shows the host of the origin as its event wrote it", async () => {
+  const world = new World();
+  const { device, node, keys } = reader(world);
+  const now = world.clock.now;
+  // The origin and what the row shows of it: the text between the scheme and the port, whatever
+  // characters it holds, within a length and without line breaks.
+  const origins = [
+    ["https://shop.example", "shop.example"],
+    ["https://pay.shop.example:8443", "pay.shop.example"],
+    ["https://my_shop.example", "my_shop.example"],
+    ["https://my_shop.example:443", "my_shop.example"],
+    ["https://[2001:db8::1]:8443", "[2001:db8::1]"],
+    ["https://[2001:db8::1]", "[2001:db8::1]"],
+    ["https://10.0.0.1:8080", "10.0.0.1"],
+    ["https://" + "a".repeat(300) + ".example", "a".repeat(256)],
+    ["https://line\nbreak.example", "linebreak.example"],
+    ["https://Shop.example", "Shop.example"],
+    // What follows the colon, or the brackets, is no port: the text stays as it is.
+    ["https://shop.example:80a", "shop.example:80a"],
+    ["https://[::1]other.example:443", "[::1]other.example:443"],
+  ];
+  origins.forEach((pair, at) => {
+    const event = at % 2 === 0
+      ? { t: "secret_release", time_ms: now - 1000 * (at + 1), record_id: "r", kind: "vault_password", field: "password", origin: pair[0], name: "" }
+      : { t: "totp_code", time_ms: now - 1000 * (at + 1), record_id: "r", origin: pair[0] };
+    world.putEvents(node, [event], now - 1000 * (at + 1));
+  });
+  // The records the nodes before the rebuild wrote show their origins the same way.
+  world.earlier.entries.set("user-1", [
+    earlierEntry(keys, "user-1", [{ t: "secret_released", time_ms: now - 60000, field: "password", origin: "https://old_shop.example:8443" }], now - 60000, 1),
+    earlierEntry(keys, "user-1", [{ t: "totp_issued", time_ms: now - 61000, origin: "https://[::1]:9000" }], now - 61000, 2),
+  ]);
+  const log = await device.run("read_log", { limit: 50 });
+  const groups = groupsOf(log);
+  assert.deepEqual(groups.map((group) => group.detail), origins.map((pair) => pair[1]).concat(["old_shop.example", "[::1]"]));
+  assert.deepEqual(groups.map((group) => group.kind),
+    ["filled", "code", "filled", "code", "filled", "code", "filled", "code", "filled", "code", "filled", "code", "filled", "code"]);
+});
+
 test("a backend that gives no contents takes no record off the screen and changes no count", async () => {
   const build = (withhold) => {
     const world = new World();
@@ -147,6 +186,60 @@ test("names without the tag of the key are no records: not shown, not counted, n
   assert.equal(log.summary.uses, 1);
   assert.equal(device.state.log.status, "verified");
   assert.equal(device.state.grant.state, "off");
+  assert.equal(JSON.stringify(device.state).indexOf("attention"), -1);
+});
+
+test("pages whose names are no records lead on to the pages behind them", async () => {
+  const world = new World();
+  const { device, node, keys } = reader(world);
+  const now = world.clock.now;
+  // 2,500 names that are no records lie before the one record in the list: later times first.
+  world.putEvents(node, [request(now - 9000000)], now - 9000000);
+  const head = logPrefix(keys.keyId);
+  for (let i = 0; i < 2500; i += 1) {
+    const rtime = String(9999999999999 - (now - 1000 - i)).padStart(13, "0");
+    world.records.set(head + "/e/" + rtime + ".provider_request-1." + c.b64u(crypto.randomBytes(32)) + "." + c.b64u(crypto.randomBytes(32)), Buffer.alloc(1));
+  }
+  const first = await device.run("read_log", { limit: 50 });
+  assert.equal(groupsOf(first).length, 0);
+  assert.equal(first.has_more, true);
+  assert.equal(first.status, "verified");
+  // The screen of such a build reads on from a place, also behind a page without a row.
+  assert.equal(device.runtime.log_pages.length, 1);
+  const second = await device.run("read_log_page", { before_ms: device.runtime.log_pages[0].before_ms });
+  assert.deepEqual(second, { has_more: true, days: [] });
+  assert.equal(device.runtime.log_pages.length, 2);
+  assert.ok(device.runtime.log_pages[1].before_ms < device.runtime.log_pages[0].before_ms);
+  const third = await device.run("read_log_page", { before_ms: device.runtime.log_pages[1].before_ms });
+  assert.equal(third.has_more, false);
+  assert.equal(third.days.reduce((sum, day) => sum + day.groups.length, 0), 1);
+  assert.equal(device.runtime.log_pages.length, 2);
+  assert.equal(JSON.stringify(device.state).indexOf("attention"), -1);
+});
+
+test("a page without a name that does not say the list ended is a page that was not read", async () => {
+  const world = new World();
+  const { device, node, keys } = reader(world);
+  const now = world.clock.now;
+  world.putSetting(node, { gen: 5, state: "on", days: 14 }, now - 5000);
+  for (let i = 0; i < 150; i += 1) world.putEvents(node, [request(now - 60000 * (i + 1), { path: "/gmail/v1/users/me/messages/" + i })], now - 60000 * (i + 1));
+  const kept = device.kept("delegation." + keys.keyId);
+  // The node lists no name and says that the list goes on.
+  world.listLimit = 0;
+  assert.equal(await failureOf(device.run("read_log", { limit: 50 })), "log_store_unreachable");
+  assert.deepEqual(device.kept("delegation." + keys.keyId), kept);
+  assert.equal(device.kept("log." + keys.keyId), null);
+  // The same answer for an older page leaves the reading where it stood.
+  world.listLimit = 100;
+  const first = await device.run("read_log", { limit: 50 });
+  assert.equal(first.has_more, true);
+  assert.equal(device.kept("delegation." + keys.keyId).setting.state, "on");
+  world.listLimit = 0;
+  const place = device.runtime.log_pages[0];
+  assert.equal(await failureOf(device.run("read_log_page", { before_ms: place.before_ms })), "log_store_unreachable");
+  world.listLimit = 100;
+  const second = await device.run("read_log_page", { before_ms: place.before_ms });
+  assert.equal(second.days.reduce((sum, day) => sum + day.groups.length, 0) > 0, true);
   assert.equal(JSON.stringify(device.state).indexOf("attention"), -1);
 });
 

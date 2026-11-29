@@ -5,7 +5,7 @@ import test from "node:test";
 
 import * as c from "./crypto.mjs";
 import { DAY_MS, Device, World, buildSource, failureOf, gate, register } from "./harness.mjs";
-import { EarlierDevice } from "./earlier.mjs";
+import { EarlierDevice, earlierLedger } from "./earlier.mjs";
 
 const SOURCE = buildSource();
 
@@ -124,7 +124,8 @@ test("turning off keeps the press before a command leaves and resends off until 
     if (request.path === "/api/secure/v4/nodes") keptAtRequest.push(device.kept("delegation." + keys.keyId).off_pending);
     return false;
   }, {});
-  await device.run("set_delegation", { enabled: false });
+  // No node confirmed it: the procedure says so, after it published that the delegation is off.
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: false })), "revoke_incomplete");
   world.clearFaults();
   assert.deepEqual(keptAtRequest, [true]);
   assert.equal(device.kept("delegation." + keys.keyId).off_pending, true);
@@ -150,6 +151,82 @@ test("turning off keeps the press before a command leaves and resends off until 
   assert.equal(world.received("off").length, 12);
 });
 
+test("a turning off no node could record is not confirmed by an answer that states no record", async () => {
+  const world = new World();
+  const { keys } = keyed(world);
+  const device = earlierKeyed(world, keys);
+  const kept = () => device.kept("delegation." + keys.keyId);
+  device.store.set("delegation." + keys.keyId, JSON.stringify({ v: 1, setting: null, off_pending: false, period_days: 30 }));
+  await device.event("session_ready");
+  // The nodes read that the key has no setting record, and the log store confirms no record they
+  // write: their answers state "no record".
+  for (const node of world.nodes) node.writeDown = true;
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: false })), "revoke_incomplete");
+  assert.equal(world.received("off").length, 3);
+  assert.deepEqual(kept(), { v: 1, setting: null, off_pending: true, period_days: 30 });
+  assert.equal(device.state.grant.state, "off");
+  // A read of the list that finds no record does not confirm it either, and every opening of
+  // the app sends off again.
+  await device.run("read_log", { limit: 50 });
+  assert.equal(kept().off_pending, true);
+  await world.clock.advance(60000);
+  await device.event("foreground");
+  assert.equal(world.received("off").length, 6);
+  assert.equal(kept().off_pending, true);
+  // Another device of the account moves what it kept before the rebuild in the meantime: no
+  // record of off stood against its set command, and the delegation is on.
+  for (const node of world.nodes) node.writeDown = false;
+  const other = earlierKeyed(world, keys);
+  other.keepLedger(earlierLedger({}));
+  await other.event("session_ready");
+  assert.equal(world.currentSetting(nodeKeys(keys), world.clock.now).state, "on");
+  // The device whose user turned the delegation off records the off at its next opening.
+  await world.clock.advance(60000);
+  await device.event("foreground");
+  assert.equal(world.currentSetting(nodeKeys(keys), world.clock.now).state, "off");
+  assert.equal(kept().off_pending, false);
+  assert.equal(kept().setting.state, "off");
+  for (const node of world.nodes) assert.equal(node.delegations.has(keys.keyId), false);
+});
+
+test("a change the nodes could not record is not confirmed, and is not told as a change of another device", async () => {
+  const world = new World();
+  const { keys } = keyed(world);
+  const device = earlierKeyed(world, keys);
+  await device.event("session_ready");
+  await device.run("set_delegation", { enabled: true });
+  const before = device.kept("delegation." + keys.keyId);
+  // Every node reads the setting the screen showed and cannot store the record of the change.
+  for (const node of world.nodes) node.writeDown = true;
+  assert.equal(await failureOf(device.run("set_grant_days", { days: 3 })), "change_unconfirmed");
+  assert.deepEqual(device.kept("delegation." + keys.keyId), before);
+  // One node that records it is enough.
+  world.nodes[1].writeDown = false;
+  assert.equal((await device.run("set_grant_days", { days: 3 })).days, 3);
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, { gen: before.setting.gen + 1, state: "on", days: 3 });
+});
+
+test("a renewal no node took is sent again at the next opening, without waiting for the interval", async () => {
+  const world = new World();
+  const { device, keys } = keyed(world);
+  world.putSetting(nodeKeys(keys), setting(41, "on", 7), world.clock.now - DAY_MS);
+  device.store.set("delegation." + keys.keyId, JSON.stringify({ v: 1, setting: setting(41, "on", 7), off_pending: false, period_days: 7 }));
+  // Every node answers, and none can read the setting: no node holds the delegation.
+  for (const node of world.nodes) node.storeDown = true;
+  await device.event("start");
+  assert.equal(world.received("renew").length, 3);
+  for (const node of world.nodes) assert.equal(node.delegations.has(keys.keyId), false);
+  for (const node of world.nodes) node.storeDown = false;
+  await world.clock.advance(1000);
+  await device.event("foreground");
+  assert.equal(world.received("renew").length, 6);
+  for (const node of world.nodes) assert.ok(node.delegations.has(keys.keyId));
+  // A renewal after which a node holds the delegation is not repeated within its interval.
+  await world.clock.advance(60000);
+  await device.event("foreground");
+  assert.equal(world.received("renew").length, 6);
+});
+
 test("pressing on at the device clears a turning off that was not confirmed", async () => {
   const world = new World();
   const { keys } = keyed(world);
@@ -157,7 +234,7 @@ test("pressing on at the device clears a turning off that was not confirmed", as
   await device.event("session_ready");
   await device.run("set_delegation", { enabled: true });
   world.loseReplies = true;
-  await device.run("set_delegation", { enabled: false });
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: false })), "revoke_incomplete");
   world.loseReplies = false;
   await device.run("set_delegation", { enabled: true });
   const kept = device.kept("delegation." + keys.keyId);
@@ -234,7 +311,7 @@ test("an answer to an earlier command is dropped when the backend gives it for a
   const on = device.kept("delegation." + keys.keyId).setting;
   // The answers of the set command come back for the off command: they state on.
   world.editReplies = () => earlierReplies;
-  await device.run("set_delegation", { enabled: false });
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: false })), "revoke_incomplete");
   const kept = device.kept("delegation." + keys.keyId);
   assert.deepEqual(kept.setting, on);
   assert.equal(kept.off_pending, true);

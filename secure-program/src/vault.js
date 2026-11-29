@@ -14,6 +14,9 @@ const VAULT_PADDED_BYTES = [256, 512, 1024, 2048, 4096, 8192, 12272];
 const VAULT_VALUE_BYTES = 12000;
 const ONE_TIME_VALUE_BYTES = 1024;
 const REQUEST_VALUE_BYTES_MIN = 8;
+// How often the id of a one-time value the nodes took is registered at the backend before the
+// deposit ends with the failure of the registration.
+const ONE_TIME_REGISTER_TRIES = 3;
 const VAULT_SITES_MAX = 8;
 const VAULT_SLOTS_MAX = 4;
 const VAULT_SLOT_NAME_BYTES = 64;
@@ -231,7 +234,9 @@ function depositCommand(key, base, one) {
  *  the account signing key, and is taken by a node only while it holds a delegation of the key.
  *  When no node took it and one answered that it holds no delegation, the renew command goes out
  *  once and the deposit once more. operator is true on an app build whose screens are of the
- *  operator domain: the backend then notes that the value came through such a screen. Neither the
+ *  operator domain: the backend then notes that the value came through such a screen. A
+ *  registration that got no answer, or an answer of a status of 500 or more, is sent again with
+ *  the same id, ONE_TIME_REGISTER_TRIES times in all and within the time of the work. Neither the
  *  value nor its id is kept on the device. Returns the answer of the backend {name, state}. */
 async function depositOneTime(judged, oneTime, turn, operator) {
   const key = judged.key;
@@ -255,7 +260,25 @@ async function depositOneTime(judged, oneTime, turn, operator) {
   if (!taken(sent)) throw fail(sent.failure === null ? "unavailable" : sent.failure);
   const body = { one_time_id: id, sites: reach.sites, slots: reach.slots };
   if (operator === true) body.source = "operator";
-  return api("PUT", VAULT_PATH + "/secret/" + oneTime.name, body, null, null, turn);
+  // The value is with the nodes now. A value whose id did not reach the backend could not be used,
+  // and would hold one of the places of the account at the nodes until they erase it. The backend
+  // takes the registration of one value twice, and has the nodes discard the value of a
+  // registration it refuses: such a registration is not sent again.
+  let failure = null;
+  for (let attempt = 0; attempt < ONE_TIME_REGISTER_TRIES; attempt += 1) {
+    if (attempt > 0) {
+      // Not within the time that is left of the work.
+      if (turn !== undefined && turn !== null && turn.remaining() <= 1000 * attempt) break;
+      await sleepFor(1000 * attempt);
+    }
+    const registered = await settled(api("PUT", VAULT_PATH + "/secret/" + oneTime.name, body, null, null, turn));
+    if (registered.ok) return registered.value;
+    failure = registered.error;
+    const code = failureCode(failure);
+    const status = failure !== null && typeof failure === "object" ? failure.status : undefined;
+    if (!(code === "transport" || code === "timeout" || (Number.isInteger(status) && status >= 500))) break;
+  }
+  throw failure;
 }
 
 // ---- The logins and the cards ----
