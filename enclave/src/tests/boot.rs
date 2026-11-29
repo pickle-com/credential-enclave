@@ -172,3 +172,52 @@ async fn an_unknown_path_and_an_unknown_method_are_invalid_requests() {
         .await;
     assert_eq!((large.status, large.code().as_str()), (413, "too_large"));
 }
+
+/// The bytes a node answered on a connection it then closed.
+async fn answer_of(connection: &mut tokio::io::DuplexStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut answer = Vec::new();
+    connection.read_to_end(&mut answer).await.unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_body_of_a_request_has_30_seconds_from_the_arrival_of_its_head() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{sleep, Duration};
+
+    let harness = Harness::unbooted(&[], no_provider).await;
+    let body = harness.boot_values(Role::Call, 8).to_string();
+    let head = format!(
+        "POST /v4/boot HTTP/1.1\r\nhost: node\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    let (front, back) = body.as_bytes().split_at(body.len() / 2);
+
+    // A connection that waited 20 seconds for its request: the body still has 30 seconds
+    // from the head, and the rest of it arrives 25 seconds after the head.
+    let mut connection = harness.connect();
+    sleep(Duration::from_secs(20)).await;
+    connection.write_all(head.as_bytes()).await.unwrap();
+    connection.write_all(front).await.unwrap();
+    sleep(Duration::from_secs(25)).await;
+    connection.write_all(back).await.unwrap();
+    let answer = answer_of(&mut connection).await;
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert_eq!(harness.health().await["booted"], true);
+
+    // A body that has not arrived 30 seconds after its head: the node answers and ends the
+    // connection.
+    let mut connection = harness.connect();
+    connection.write_all(head.as_bytes()).await.unwrap();
+    connection.write_all(front).await.unwrap();
+    sleep(Duration::from_secs(31)).await;
+    let answer = answer_of(&mut connection).await;
+    assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+    assert!(answer.contains("\"code\":\"invalid_request\""), "{answer}");
+
+    // A connection that carries no request ends after 30 seconds, without a response.
+    let mut connection = harness.connect();
+    sleep(Duration::from_secs(31)).await;
+    assert_eq!(answer_of(&mut connection).await, "");
+}

@@ -996,11 +996,16 @@ impl Harness {
         })
     }
 
+    /// A connection the node serves, for a test that writes the bytes of a request itself.
+    pub fn connect(&self) -> tokio::io::DuplexStream {
+        let (near, far) = tokio::io::duplex(256 * 1024);
+        tokio::spawn(api::serve_connection(far, self.router.clone()));
+        near
+    }
+
     /// Sends one request over a connection the node serves and reads the whole response.
     pub async fn send(&self, method: &str, path: &str, body: Vec<u8>) -> Answer {
-        let (near, far) = tokio::io::duplex(256 * 1024);
-        let router = self.router.clone();
-        tokio::spawn(api::serve_connection(far, router));
+        let near = self.connect();
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake::<_, OnceBody>(TokioIo::new(near))
                 .await
