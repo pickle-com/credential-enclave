@@ -2764,6 +2764,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_inbound_relay_whose_door_is_closed_refuses_a_caller_and_keeps_its_pipes() {
+        let _alone = crate::testing::CHILD_PROCESSES.lock().await;
         let (address, counters, door) = relay_with_door().await;
         let mut held = TcpStream::connect(address).await.unwrap();
         held.write_all(b"before").await.unwrap();
@@ -2800,6 +2801,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_inbound_relay_takes_the_connections_that_wait_when_its_door_closes() {
+        let _alone = crate::testing::CHILD_PROCESSES.lock().await;
         let listener =
             listen_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), LISTEN_BACKLOG).unwrap();
         let address = listener.local_addr().unwrap();

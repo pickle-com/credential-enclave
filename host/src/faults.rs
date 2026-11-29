@@ -94,6 +94,7 @@ mod tests {
     /// [`OWN_PROCESS`] set to `part`: the exit status, the signal that ended the process and
     /// what it wrote to its standard output.
     fn in_own_process(test: &str, part: &str) -> (Option<i32>, Option<i32>, String) {
+        let _alone = crate::testing::CHILD_PROCESSES.blocking_lock();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact", "--nocapture", "--test-threads=1"])
             .env(OWN_PROCESS, part)
