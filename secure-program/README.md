@@ -46,6 +46,12 @@ there, the assembly writes every screen of `contract.json`, replaces each text r
 `{"$m": id}` with the texts of `strings.json` in every language (`{"$t": {language: text}}`), and
 puts in the images of `screens/images/` (`{name}@{scale}x.png` or `.jpg`).
 
+Some images of `screens/images/` are the marks of other services (`connection-icon-*` and
+`product-*`). They are in this repository so that a row of the access log can name the service a
+credential was used at by its mark, drawn from this public definition and not from an image a
+server hands out. Those marks belong to their owners, and the license of this repository does not
+cover them.
+
 ## The assembly
 
 ```
