@@ -35,19 +35,15 @@ use crate::binding::Role;
 use crate::purpose;
 
 /// The names of the pools of an env. `call-a` and `call-b` are the two pools of the call role,
-/// `reserve` is the pool of the reserve role and `send` the pool of the send role. A node of a
-/// pool has an ordinal that starts at 0.
-pub const POOLS: [&str; 4] = ["call-a", "call-b", "reserve", "send"];
-
-/// The pools whose nodes hold delegations: the three pools an assignment names a node of.
-pub const DELEGATION_POOLS: [&str; 3] = ["call-a", "call-b", "reserve"];
+/// `reserve` is the pool of the reserve role. The nodes of every pool hold delegations, and an
+/// assignment names a node of each. A node of a pool has an ordinal that starts at 0.
+pub const POOLS: [&str; 3] = ["call-a", "call-b", "reserve"];
 
 /// The role of the nodes of a pool. `None` for a text that is no pool name.
 pub fn pool_role(pool: &str) -> Option<Role> {
     match pool {
         "call-a" | "call-b" => Some(Role::Call),
         "reserve" => Some(Role::Reserve),
-        "send" => Some(Role::Send),
         _ => None,
     }
 }
@@ -123,7 +119,7 @@ mod tests {
 
     #[test]
     fn a_node_more_moves_accounts_to_the_new_ordinal_only() {
-        for pool in DELEGATION_POOLS {
+        for pool in POOLS {
             for count in [1u64, 2, 3, 16, 257] {
                 let mut moved = 0u64;
                 for account in 0..2_000 {
@@ -149,8 +145,7 @@ mod tests {
         assert_eq!(pool_role("call-a"), Some(Role::Call));
         assert_eq!(pool_role("call-b"), Some(Role::Call));
         assert_eq!(pool_role("reserve"), Some(Role::Reserve));
-        assert_eq!(pool_role("send"), Some(Role::Send));
-        assert_eq!(pool_role("forward"), None);
+        assert_eq!(pool_role("send"), None);
         assert!(POOLS.iter().all(|pool| pool_role(pool).is_some()));
     }
 }

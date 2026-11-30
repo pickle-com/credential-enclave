@@ -26,7 +26,6 @@ use credential_enclave_protocol::encoding::hex;
 use credential_enclave_protocol::limits::BODY_BYTES;
 use credential_enclave_protocol::record::{Kind, Record};
 use credential_enclave_protocol::secret::Secret;
-use credential_enclave_protocol::vault::{header_key, names_no_other_charset};
 use credential_enclave_protocol::ProtocolError;
 use hyper::body::Bytes;
 use serde_json::{json, Value};
@@ -129,6 +128,44 @@ pub fn failure_of(error: EgressError) -> ApiError {
         // A body under a coding the node does not remove is not searched and not handed on.
         EgressError::Coded => ApiError::from(ProtocolError::ResponseWithheld).used(),
     }
+}
+
+/// A header name as it is compared: in lower case, with `-` for every `_`. Some servers read
+/// the two characters as one.
+fn header_key(name: &str) -> String {
+    name.to_ascii_lowercase().replace('_', "-")
+}
+
+/// True when `text`, the value of an `Accept` header, names no character encoding but UTF-8:
+/// wherever the word `charset` stands in it, in any case of its letters, it is the parameter
+/// `charset=utf-8` (also written `utf8`), with or without quotes and blanks.
+///
+/// A node searches the bytes of a response for a credential. Under another character encoding
+/// the bytes of a credential are not the bytes the node searches for.
+fn names_no_other_charset(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some((_, behind)) = rest.split_once("charset") {
+        let behind = behind.trim_start_matches([' ', '\t']);
+        let Some(stated) = behind.strip_prefix('=') else {
+            return false;
+        };
+        let stated = stated.trim_start_matches([' ', '\t']);
+        let stated = stated.strip_prefix('"').unwrap_or(stated);
+        let end = stated
+            .find(|character: char| {
+                !(character.is_ascii_alphanumeric() || "-_".contains(character))
+            })
+            .unwrap_or(stated.len());
+        let Some((named, behind)) = stated.split_at_checked(end) else {
+            return false;
+        };
+        if !matches!(named, "utf-8" | "utf8") {
+            return false;
+        }
+        rest = behind;
+    }
+    true
 }
 
 /// Reads the headers of a request object: an array of `[name, value]` pairs under `headers`.

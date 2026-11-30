@@ -75,9 +75,7 @@ operator_response!(
     Closed,
     Released,
     Stored,
-    HandedOff,
     Discarded,
-    SendMeta,
     StreamEnd,
     ErrorBody<'_>,
 );
@@ -333,13 +331,6 @@ pub struct Stored {
     pub log_item: String,
 }
 
-/// `POST /v4/vault/handoff`: the envelope only the node of the send role it names can open.
-#[derive(Serialize)]
-pub struct HandedOff {
-    pub envelope: serde_json::Value,
-    pub log_item: String,
-}
-
 /// `POST /v4/vault/discard`.
 #[derive(Serialize)]
 pub struct Discarded {
@@ -347,14 +338,6 @@ pub struct Discarded {
     pub discarded: usize,
     /// The name of the record of the erasures, the empty string when nothing was erased.
     pub log_item: String,
-}
-
-/// The meta of the response of `POST /v4/vault/send`: the head of the response of the host,
-/// after the check of the response.
-#[derive(Serialize)]
-pub struct SendMeta {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
 }
 
 /// The end record of a stream.

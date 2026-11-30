@@ -59,35 +59,23 @@ pub enum Role {
     /// The reserve role: the node takes user keys, handles the commands of devices and their
     /// requests to list records, and takes no call that uses a credential.
     Reserve,
-    /// The send role: the node takes no user key. It sends the request a vault value is put
-    /// into, with the value a node of the call role handed it.
-    Send,
 }
 
 impl Role {
-    /// Every role.
-    pub const ALL: [Role; 3] = [Role::Call, Role::Reserve, Role::Send];
+    /// Every role. A node of either role takes user keys and delegations.
+    pub const ALL: [Role; 2] = [Role::Call, Role::Reserve];
 
-    /// The roles of the nodes that take user keys and delegations: `call` and `reserve`.
-    pub const HOLDERS: [Role; 2] = [Role::Call, Role::Reserve];
-
-    /// The value the protocol writes: `call`, `reserve` or `send`.
+    /// The value the protocol writes: `call` or `reserve`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Role::Call => "call",
             Role::Reserve => "reserve",
-            Role::Send => "send",
         }
     }
 
     /// Reads a role value. Any other string is `None`.
     pub fn parse(text: &str) -> Option<Role> {
         Role::ALL.into_iter().find(|role| role.as_str() == text)
-    }
-
-    /// True for a role under which a node takes user keys.
-    pub const fn holds_delegations(self) -> bool {
-        matches!(self, Role::Call | Role::Reserve)
     }
 }
 
@@ -456,7 +444,6 @@ mod tests {
         }
         assert_eq!(Env::parse("production"), None);
         assert_eq!(Role::parse("forward"), None);
-        assert!(Role::Call.holds_delegations() && Role::Reserve.holds_delegations());
-        assert!(!Role::Send.holds_delegations());
+        assert_eq!(Role::parse("send"), None);
     }
 }

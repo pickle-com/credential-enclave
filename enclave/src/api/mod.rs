@@ -29,7 +29,7 @@ use credential_enclave_protocol::encoding::{b64u_decode, wipe_json};
 use credential_enclave_protocol::log::{is_event_kind, name_tail, Family};
 use credential_enclave_protocol::record::{Kind, Record};
 use credential_enclave_protocol::secret::Secret;
-use credential_enclave_protocol::verification::{verify_node, Condition, Verifier};
+use credential_enclave_protocol::verification::{verify_node, Verifier};
 use credential_enclave_protocol::{is_valid_context, is_valid_name, ProtocolError, FORMAT};
 use hyper::body::{Body as HttpBody, Bytes};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -278,7 +278,7 @@ pub fn respond_use(node: &Node, outcome: Result<Response, ApiError>) -> Response
     respond(outcome)
 }
 
-/// Which nodes answer a call. One node program runs in three roles, and a node answers the
+/// Which nodes answer a call. One node program runs in two roles, and a node answers the
 /// calls of its role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Of {
@@ -287,15 +287,10 @@ pub enum Of {
     Unbooted,
     /// A call a node of every role answers once it received its boot values.
     EveryRole,
-    /// A call a node that holds delegations answers: the call role and the reserve role. A
-    /// node of the send role refuses it, so no call puts a user key into such a node.
-    Holding,
     /// A call that opens or creates a credential record or uses a one-time value. A node of
     /// the call role answers it, and no other node: the bytes a provider or a mail service
     /// sent do not reach a node of the reserve role.
     Use,
-    /// The call of the send role.
-    Send,
 }
 
 /// What a node that began to end does with a call.
@@ -367,56 +362,56 @@ fn routes() -> Vec<Route> {
         route(
             post.clone(),
             "/v4/log-store/credentials",
-            Of::Holding,
+            Of::EveryRole,
             Refused,
             credentials::credentials,
         ),
         route(
             post.clone(),
             "/v4/challenge",
-            Of::Holding,
+            Of::EveryRole,
             Answered,
             challenge::challenge,
         ),
         route(
             post.clone(),
             "/v4/commands",
-            Of::Holding,
+            Of::EveryRole,
             Answered,
             commands::commands,
         ),
         route(
             post.clone(),
             "/v4/delegations/query",
-            Of::Holding,
+            Of::EveryRole,
             Refused,
             delegations::query,
         ),
         route(
             post.clone(),
             "/v4/log/list",
-            Of::Holding,
+            Of::EveryRole,
             Refused,
             log_list::list,
         ),
         route(
             post.clone(),
             "/v4/transfer/give",
-            Of::Holding,
+            Of::EveryRole,
             Refused,
             transfer::give,
         ),
         route(
             post.clone(),
             "/v4/transfer/take",
-            Of::Holding,
+            Of::EveryRole,
             Refused,
             transfer::take,
         ),
         route(
             post.clone(),
             "/v4/fill/complete",
-            Of::Holding,
+            Of::EveryRole,
             Refused,
             transfer::fill_complete,
         ),
@@ -501,9 +496,7 @@ fn admit(node: &Node, of: Of, closing: Closing) -> Result<(), ApiError> {
         };
         let answered = match (of, boot.values.role) {
             (Of::Unbooted | Of::EveryRole, _) => true,
-            (Of::Holding, role) => role.holds_delegations(),
             (Of::Use, role) => role == Role::Call,
-            (Of::Send, role) => role == Role::Send,
         };
         if !answered {
             return Err(ApiError::with_message(
@@ -1014,28 +1007,19 @@ impl FrameRequest {
 
 /// Verifies another node by its verification material and returns its binding: the
 /// conditions a device verifies a node by, with the env, the log store and the format number
-/// of this node, for a node of one of `roles`. A development node reads the document of a
-/// development node and checks the placement and the role. A failure is `peer_unverified` with
-/// the name of the condition that failed.
+/// of this node. A development node reads the document of a development node and checks the
+/// placement. A failure is `peer_unverified` with the name of the condition that failed.
 ///
 /// The node remembers a document that passed, by the SHA-256 of its bytes, and does not
 /// verify the same bytes again: a node gives out one document while it runs.
-pub fn verified_peer(
-    node: &Node,
-    boot: &Boot,
-    material: &Value,
-    roles: &[Role],
-) -> Result<Binding, ApiError> {
+pub fn verified_peer(node: &Node, boot: &Boot, material: &Value) -> Result<Binding, ApiError> {
     let sha256: Option<[u8; 32]> = material
         .get("document")
         .and_then(Value::as_str)
         .and_then(|document| b64u_decode(document).ok())
         .map(|document| Sha256::digest(&document).into());
     if let Some(binding) = sha256.and_then(|sha256| node.documents.get(&sha256)) {
-        return match roles.contains(&binding.role) {
-            true => Ok(binding),
-            false => Err(ApiError::unverified(Condition::Role.name())),
-        };
+        return Ok(binding);
     }
     let verifier = Verifier {
         trust: &node.trust,
@@ -1044,7 +1028,7 @@ pub fn verified_peer(
         format: FORMAT,
         local: node.platform.name() == "local",
     };
-    let binding = verify_node(material, &verifier, roles)
+    let binding = verify_node(material, &verifier)
         .map_err(|unverified| ApiError::unverified(unverified.condition()))?;
     if let Some(sha256) = sha256 {
         node.documents.put(sha256, binding.clone());

@@ -109,8 +109,6 @@ pub mod purpose {
     pub const OPERATOR_APPROVAL: &str = "pickle.secure.v4.operator-approval\n";
     /// HPKE info of a vault value that `vault/release` hands out.
     pub const VAULT_RELEASE: &str = "pickle.secure.v4.vault-release";
-    /// HPKE info of the envelope `vault/handoff` hands to a node of the send role.
-    pub const VAULT_SEND: &str = "pickle.secure.v4.vault-send";
 }
 
 /// The constants of the formats.
@@ -175,11 +173,9 @@ pub mod limits {
     pub const OPERATOR_KEYS_MAX: usize = 16;
     /// Longest definition file, in bytes.
     pub const DEFINITIONS_BYTES: usize = 262_144;
-    /// Longest address `forward` takes, and longest path and query of a request a vault value
-    /// is used in, in bytes.
+    /// Longest address `forward` takes, in bytes.
     pub const ADDRESS_BYTES: usize = 8_192;
-    /// Longest body of a request to a provider and of a request a vault value is used in:
-    /// 64 MiB.
+    /// Longest body of a request to a provider: 64 MiB.
     pub const BODY_BYTES: usize = 67_108_864;
     /// Longest name of a named secret, in characters.
     pub const VAULT_SECRET_NAME_CHARS: usize = 64;
@@ -188,11 +184,6 @@ pub mod limits {
     /// Fewest and most digits of a phone number in its international form.
     pub const PHONE_DIGITS_MIN: usize = 7;
     pub const PHONE_DIGITS_MAX: usize = 15;
-    /// Most slots of a named secret.
-    pub const VAULT_SECRET_SLOTS: usize = 4;
-    /// Longest name inside a slot (the part after `header:`, `query:`, `form:` or `json:`),
-    /// in bytes.
-    pub const SLOT_NAME_BYTES: usize = 64;
     /// Longest host, in bytes.
     pub const HOST_BYTES: usize = 253;
     /// Longest origin a call of `vault/release` states, in bytes.
@@ -207,24 +198,10 @@ pub mod limits {
     /// to, in bytes: the shortest of them the plaintext fits.
     pub const VAULT_SECRET_PADDED_BYTES: [usize; 7] =
         [256, 512, 1_024, 2_048, 4_096, 8_192, 12_272];
-    /// Shortest value that is put into a request, in bytes without the characters a server
-    /// strips at its ends. The search of a response looks for no shorter form.
-    pub const REQUEST_VALUE_BYTES_MIN: usize = 8;
     /// Longest one-time value, in bytes.
     pub const ONE_TIME_VALUE_BYTES: usize = 1_024;
     /// Most one-time values one `user_id` leaves with one node.
     pub const ONE_TIME_PER_ACCOUNT: usize = 8;
-    /// Shortest and longest placeholder, in characters.
-    pub const PLACEHOLDER_CHARS_MIN: usize = 16;
-    pub const PLACEHOLDER_CHARS_MAX: usize = 128;
-    /// How long the envelope of `vault/handoff` can be used, in milliseconds
-    /// (`SEND_ENVELOPE_MS`).
-    pub const SEND_ENVELOPE_MS: u64 = 30_000;
-    /// How long a node of the send role remembers the number of a used envelope, in
-    /// milliseconds (`SEND_NONCE_KEPT_MS`).
-    pub const SEND_NONCE_KEPT_MS: u64 = 60_000;
-    /// Most numbers of used envelopes a node of the send role remembers (`SEND_NONCES_MAX`).
-    pub const SEND_NONCES_MAX: usize = 1_048_576;
     /// How long a one-time value stays from its first use on a node, in milliseconds
     /// (`ONE_TIME_USE_MS`).
     pub const ONE_TIME_USE_MS: u64 = 3_600_000;

@@ -3,8 +3,8 @@
 //!
 //! The result of a seal is `enc` (32 bytes) and `ct` (the ciphertext and the 16-byte tag behind
 //! it). Every use of the seal has an `info` and an `aad` of its own: the envelope of a command,
-//! the envelope of a delegation transfer, the content of a record of the credential log, a
-//! vault value that is handed out and the envelope a node of the send role opens.
+//! the envelope of a delegation transfer, the content of a record of the credential log and a
+//! vault value that is handed out.
 
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;

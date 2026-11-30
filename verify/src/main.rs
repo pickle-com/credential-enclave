@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! credential-enclave-verify node MATERIAL --env ENV --log-name NAME --log-region REGION
-//!                                --log-account ACCOUNT --log-buckets COUNT --role ROLE[,ROLE]
+//!                                --log-account ACCOUNT --log-buckets COUNT
 //! credential-enclave-verify proof PROOF --kind KIND [--file FILE]
 //!                                [--operator-signature SIGNATURE --env ENV]
 //! credential-enclave-verify definitions FILE
@@ -12,7 +12,7 @@
 //!
 //! | Subcommand | What it does |
 //! | --- | --- |
-//! | `node` | verifies a node from its verification material, as a device and another node do before they hand it a key: the attestation document, the proof of its node release, the operator signature, the env and the log store it writes its records to, and its role |
+//! | `node` | verifies a node from its verification material, as a device and another node do before they hand it a key: the attestation document, the proof of its node release, the operator signature, and the env and the log store it writes its records to |
 //! | `proof` | verifies the proof of a release and writes its release statement. With `--file` the SHA-256 of that file is the one the statement states. With `--operator-signature` and `--env` the operator signature approves that release for that env |
 //! | `definitions` | judges whether a definition file keeps the rules of the provider definitions |
 //! | `statement` | judges whether the release statement of a proof is the `statement.json` of a build of your own: the same release, the same commit and the same measurement |

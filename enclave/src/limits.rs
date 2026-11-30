@@ -269,23 +269,8 @@ impl Limits {
         increment(&mut counts.slots_by_provider, provider);
         Ok(Slot {
             limits: self.clone(),
-            named: Some((user_id.to_string(), provider.to_string())),
-        })
-    }
-
-    /// Takes one slot for a call whose account and destination the node does not know yet: a
-    /// node of the send role learns both from the envelope it opens. A node whose slots are
-    /// all taken is refused with [`Refusal::Capacity`]. The call names its account and its
-    /// destination with [`Slot::name`] once it knows them.
-    pub fn take_unnamed_slot(self: &Arc<Self>) -> Result<Slot, Refusal> {
-        let mut counts = self.counts();
-        if counts.slots_in_use >= self.slots() {
-            return Err(Refusal::Capacity);
-        }
-        counts.slots_in_use = counts.slots_in_use.saturating_add(1);
-        Ok(Slot {
-            limits: self.clone(),
-            named: None,
+            user_id: user_id.to_string(),
+            provider: provider.to_string(),
         })
     }
 
@@ -366,43 +351,17 @@ impl Limits {
 /// sent its response. Dropping the value frees the slot.
 pub struct Slot {
     limits: Arc<Limits>,
-    /// The account and the destination the slot is counted for.
-    named: Option<(String, String)>,
-}
-
-impl Slot {
-    /// Counts a slot that was taken without a name for the account `user_id` and the
-    /// destination `provider`. An account that holds [`ACCOUNT_SLOTS`] slots is refused with
-    /// [`Refusal::Account`], and a destination that holds three quarters of the slots with
-    /// [`Refusal::Capacity`]. A slot that has a name keeps it.
-    pub fn name(&mut self, user_id: &str, provider: &str) -> Result<(), Refusal> {
-        if self.named.is_some() {
-            return Ok(());
-        }
-        let mut counts = self.limits.counts();
-        if counts.slots_by_user.get(user_id).copied().unwrap_or(0) >= ACCOUNT_SLOTS {
-            return Err(Refusal::Account);
-        }
-        let provider_slots = (self.limits.slots().saturating_mul(3) / 4).max(1);
-        if counts.slots_by_provider.get(provider).copied().unwrap_or(0) >= provider_slots {
-            return Err(Refusal::Capacity);
-        }
-        increment(&mut counts.slots_by_user, user_id);
-        increment(&mut counts.slots_by_provider, provider);
-        drop(counts);
-        self.named = Some((user_id.to_string(), provider.to_string()));
-        Ok(())
-    }
+    /// The account and the provider the slot is counted for.
+    user_id: String,
+    provider: String,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut counts = self.limits.counts();
         counts.slots_in_use = counts.slots_in_use.saturating_sub(1);
-        if let Some((user_id, provider)) = &self.named {
-            decrement(&mut counts.slots_by_user, user_id, 1);
-            decrement(&mut counts.slots_by_provider, provider, 1);
-        }
+        decrement(&mut counts.slots_by_user, &self.user_id, 1);
+        decrement(&mut counts.slots_by_provider, &self.provider, 1);
     }
 }
 

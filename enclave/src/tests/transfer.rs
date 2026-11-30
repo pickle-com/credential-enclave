@@ -129,23 +129,10 @@ async fn a_node_hands_over_the_delegations_of_the_accounts_assigned_to_the_recei
 async fn a_user_key_moves_only_between_nodes_that_verified_each_other() {
     let giving = node_of(Role::Call).await;
     let taking = node_of(Role::Reserve).await;
-    let sending = node_of(Role::Send).await;
     let device = Device::new("user-1", 1);
     device.delegate(&giving).await;
     let select = json!({"key_id": device.key_id()});
 
-    // A node of the send role takes no user key.
-    let refused = giving
-        .post(
-            "/v4/transfer/give",
-            json!({"to": sending.material().await, "select": select}),
-        )
-        .await;
-    assert_eq!(
-        (refused.status, refused.code().as_str()),
-        (403, "peer_unverified")
-    );
-    assert_eq!(refused.json()["condition"], "role");
     // No document, and the node itself as the receiver.
     let refused = giving
         .post(

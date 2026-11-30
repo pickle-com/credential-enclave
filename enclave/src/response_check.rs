@@ -27,12 +27,10 @@
 //! form shorter than [`SHORTEST_FORM_BYTES`] is not searched for: it would match unrelated
 //! data. The tokens of the defined providers are longer than that in every form.
 //!
-//! The search has three users. The public fields of a token response are searched for the
-//! tokens of that response (`crate::oauth::public_token`). The response of `forward` is
+//! The search has two users. The public fields of a token response are searched for the
+//! tokens of that response (`crate::oauth::public_token`). And the response of `forward` is
 //! handed on only as a [`CheckedResponse`], which only [`check`] creates, or as the head and
-//! the parts a [`StreamCheck`] gives out. And the response of `vault/send`, the request that
-//! carried the value of a vault secret, is handed on only as the head and the parts a
-//! [`StreamCheck`] gives out. Both refuse:
+//! the parts a [`StreamCheck`] gives out. Both refuse:
 //!
 //! - a response with a `Content-Encoding` other than `identity`. The node asked for `identity`
 //!   and cannot search a body it does not decode;
@@ -48,7 +46,6 @@
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use credential_enclave_protocol::secret::Secret;
-use credential_enclave_protocol::vault::searched_text;
 use credential_enclave_protocol::ProtocolError;
 use memchr::memmem;
 use zeroize::Zeroize;
@@ -239,7 +236,7 @@ impl Forms {
     /// body stands in those readings with `+` for its spaces: that text is a form of its own.
     ///
     /// A credential is searched for without the characters at its ends that a server strips
-    /// from a text (`searched_text` of the protocol crate: white space, control characters
+    /// from a text ([`searched_text`]: white space, control characters
     /// and U+FEFF). A server reads the value of a header without the white space around it,
     /// and often strips a parameter, so what it sends back of a credential that was stored
     /// with a space, a line end or a byte order mark at one of its ends may be the credential
@@ -1023,7 +1020,7 @@ impl Drop for Readings {
 }
 
 /// The search of a response body that is handed on while it arrives (the stream form of
-/// `forward`, and `vault/send`).
+/// `forward`).
 ///
 /// The body is read in the readings [`Forms::found_in`] makes of a whole body, each of them
 /// decoded part by part ([`Reading`]) and searched together with its last bytes from the part
@@ -1315,9 +1312,27 @@ fn base64_inside(engine: &impl Engine, bytes: &[u8], alignment: usize) -> Vec<u8
     form
 }
 
+/// True for a character a server strips from the ends of a text it read: a white space
+/// character, a control character (U+0000 to U+001F and U+007F to U+009F), and U+FEFF.
+fn is_stripped(character: char) -> bool {
+    character.is_whitespace() || character.is_control() || character == '\u{feff}'
+}
+
+/// A credential as the search of a response looks for it: without the characters at its ends
+/// that a server strips from a text.
+fn searched_text(value: &str) -> &str {
+    value.trim_matches(is_stripped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_credential_is_searched_for_without_what_a_server_strips_from_its_ends() {
+        assert_eq!(searched_text("\u{feff} value \n"), "value");
+        assert_eq!(searched_text("a value"), "a value");
+    }
 
     const TOKEN: &str = "ya29.a0Af/Token+With=Symbols_1234567890";
 

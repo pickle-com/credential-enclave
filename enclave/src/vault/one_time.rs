@@ -11,7 +11,7 @@
 //!
 //! | When | |
 //! | --- | --- |
-//! | 3,600,000 ms after its first use on this node | the first use is the first time this node handed the value out in `vault/release` or `vault/handoff` |
+//! | 3,600,000 ms after its first use on this node | the first use is the first time this node handed the value out in `vault/release` |
 //! | A `vault/discard` call names it | |
 //! | 86,400,000 ms after its deposit | the deposit is the node time the node that received the command noted. A transfer does not change it |
 //! | The delegation is gone from this node | its deadline passed, an off command, a setting read as not `on` |
@@ -38,8 +38,8 @@ use crate::state::{Boot, Delegation, Node, View};
 use crate::store;
 
 /// No fewer bytes than one one-time value takes in the payload of a transfer: its value of at
-/// most 1,024 bytes with every byte written as an escape of six bytes, its name, its hosts,
-/// its slots, its id and its time.
+/// most 1,024 bytes with every byte written as an escape of six bytes, its name, its places,
+/// its id and its time.
 pub const TRANSFER_WEIGHT: usize = 9_216;
 
 /// One one-time value a node holds.
@@ -177,7 +177,6 @@ pub async fn deposit(
             "one_time_id": one_time.id,
             "name": one_time.name,
             "sites": one_time.reach.sites().to_value(),
-            "slots": one_time.reach.slot_texts(),
         }),
     );
     let length = serde_json::to_vec(&deposit).map_or(0, |json| json.len());

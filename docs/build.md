@@ -106,8 +106,8 @@ they parted.
 The reference machine is Linux x86_64 with git, jq and Docker with buildx.
 
 ```sh
-git checkout v3.0.0
-build/build.sh --release v3.0.0
+git checkout v3.0.2
+build/build.sh --release v3.0.2
 cargo build --release --locked -p credential-enclave-verify
 target/release/credential-enclave-verify statement out/statement.json proof.json
 ```

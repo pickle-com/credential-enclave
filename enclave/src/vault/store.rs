@@ -11,7 +11,7 @@
 //! | `kind` | The call carries | The record |
 //! | --- | --- | --- |
 //! | `vault_password` | `value` | provider `vault`, `{"value","source":"operator"}` |
-//! | `vault_secret` | `name`, `sites`, `slots`, `value` | provider `vault`, `{"value","name","sites","slots","source":"operator"}` |
+//! | `vault_secret` | `name`, `sites`, `value` | provider `vault`, `{"value","name","sites","source":"operator"}` |
 //! | `app_password` | `username`, `password` | provider `naver_mail`, `{"username","password","source":"operator"}` |
 //!
 //! The operator domain already knew such a value: the node proves nothing about who read it
@@ -83,11 +83,10 @@ async fn stored(node: &Node, request: Request) -> Result<Response, ApiError> {
         "vault_secret" => {
             let value = value_of(&body, "value")?;
             let name = body.text("name")?;
-            let reach = match (body.get("sites"), body.get("slots")) {
-                (Some(sites), Some(slots)) => Reach::from_values(sites, slots),
-                _ => None,
-            }
-            .ok_or_else(invalid)?;
+            let reach = body
+                .get("sites")
+                .and_then(Reach::from_value)
+                .ok_or_else(invalid)?;
             if !is_name(name) {
                 return Err(invalid());
             }
@@ -98,7 +97,6 @@ async fn stored(node: &Node, request: Request) -> Result<Response, ApiError> {
             let named = json!({
                 "name": name,
                 "sites": reach.sites().to_value(),
-                "slots": reach.slot_texts(),
             });
             (Kind::VaultSecret, plaintext, named)
         }

@@ -1,4 +1,4 @@
-//! The frame of `forward`, `forward/batch`, the mail calls and `vault/send`, used for the
+//! The frame of `forward`, `forward/batch` and the mail calls, used for the
 //! request body and for the response body. A frame carries a JSON meta and a payload of bytes:
 //!
 //! ```text

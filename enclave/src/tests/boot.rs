@@ -6,7 +6,7 @@ use credential_enclave_protocol::verification::{verify_node, Verifier};
 use credential_enclave_protocol::FORMAT;
 use serde_json::{json, Value};
 
-use crate::testing::{Harness, Reply, Setup, LOG_ACCOUNT, LOG_BUCKETS, LOG_NAME, LOG_REGION};
+use crate::testing::{Harness, Reply, LOG_ACCOUNT, LOG_BUCKETS, LOG_NAME, LOG_REGION};
 
 fn no_provider(_: &crate::testing::Seen) -> Reply {
     Reply::with_body(404, &[], b"")
@@ -130,47 +130,17 @@ async fn the_document_of_a_node_states_its_keys_its_env_its_role_and_its_log_sto
         format: FORMAT,
         local: true,
     };
-    let binding = verify_node(&harness.material().await, &verifier, &[Role::Call]).unwrap();
+    let binding = verify_node(&harness.material().await, &verifier).unwrap();
     assert_eq!(binding.sign, harness.node.keys.sign_public());
     assert_eq!(binding.seal, harness.node.keys.seal_public());
     assert_eq!(binding.node(), harness.node_id());
-    // The same document does not verify as a node of another role or of another log store.
-    assert!(verify_node(&harness.material().await, &verifier, &[Role::Send]).is_err());
+    // The same document does not verify as a node of another log store.
     let other_log = LogStore::new("another-log", LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
     let elsewhere = Verifier {
         log: &other_log,
         ..verifier
     };
-    assert!(verify_node(&harness.material().await, &elsewhere, &[Role::Call]).is_err());
-}
-
-#[tokio::test]
-async fn a_node_of_the_send_role_takes_no_call_that_brings_a_user_key() {
-    let setup = Setup {
-        role: Role::Send,
-        ..Setup::default()
-    };
-    let harness = Harness::start_with(setup, no_provider).await;
-    for path in [
-        "/v4/log-store/credentials",
-        "/v4/challenge",
-        "/v4/commands",
-        "/v4/delegations/query",
-        "/v4/log/list",
-        "/v4/transfer/give",
-        "/v4/transfer/take",
-        "/v4/fill/complete",
-    ] {
-        // The body is not read: a body of no form gets the same answer.
-        let answer = harness.send("POST", path, b"not json".to_vec()).await;
-        assert_eq!(
-            (answer.status, answer.code().as_str()),
-            (403, "not_allowed"),
-            "{path}"
-        );
-    }
-    // A node of the send role is ready without credentials and without a fill.
-    assert_eq!(harness.health().await["ready"], true);
+    assert!(verify_node(&harness.material().await, &elsewhere).is_err());
 }
 
 #[tokio::test]

@@ -85,7 +85,7 @@ binding = UTF-8(JSON {"v":4,"sign":b64u(node signing public key),"seal":b64u(nod
                       "log":{"name":"...","region":"...","account":"...","buckets":n},"format":4})
 ```
 
-`env` (`prod`, `dev` or `alpha`), `role` (`call`, `reserve` or `send`) and `log` are the values
+`env` (`prod`, `dev` or `alpha`), `role` (`call` or `reserve`) and `log` are the values
 a node received at boot, and `format` is the format number of the credential log in the source
 of the node program. A node does not change its binding after boot.
 
@@ -125,7 +125,6 @@ A node passes only when every condition holds:
 | proof | the proof verifies for the kind `node`, and `pcr0`, `pcr1` and `pcr2` of its release statement are the measurement of the document |
 | operator signature | the operator signature verifies for that release statement and the env of the verifier |
 | placement | `env`, `log` and `format` of the binding are those of the verifier |
-| role | `role` of the binding is one the verifier looks for: `call` or `reserve` for a user key or a delegation, `send` for a vault value an HTTP request carries |
 
 A device hands a user key to a node, and a node hands a delegation to another node, only after
 this verification. The conditions are the same on both ways. What is carried proves itself, so
@@ -260,7 +259,7 @@ one. A command is one of:
 {"v":4,"type":"off","user_id":"...","node":"<node>","challenge":"...","nonce":"...",
  "sign_pk":"...","log_pk":"...","name_key":"...","first_gen":1234567890123}
 {"v":4,"type":"deposit","user_id":"...","node":"<node>","challenge":"...","nonce":"...",
- "sign_pk":"...","one_time":{"id":"...","name":"...","sites":["..."],"slots":["field"],"value":"..."}}
+ "sign_pk":"...","one_time":{"id":"...","name":"...","sites":["..."],"value":"..."}}
 ```
 
 `renew` moves the deadline of the delegation, `set` turns the delegation on and sets its period
@@ -384,8 +383,8 @@ an event is one the node verified itself, so a reader of the log can show the tw
 | `mail_request` | the mail calls | `provider`, `action` (`verify`, `folders`, `search`, `read` or `submit`), `host`, `port`, `recipients` (the number of addresses a `submit` goes to) |
 
 The calls of the vault make events of their own kinds, by the same rules: among them
-`secret_release` and `totp_code` (a value or a code handed out for a web page, with the origin
-the caller stated) and `secret_request` (a value handed on for one HTTP request).
+`secret_release` and `totp_code` (a value or a code handed out, with the origin the caller
+stated).
 
 **The setting of a delegation** at a time is computed from every setting record of the key:
 without a record the key has no setting and its delegation is off. Otherwise the setting of the
@@ -531,66 +530,50 @@ names the definitions it is to be handled by with `definitions_sha256`.
 
 ## Vault values (`vault.rs`)
 
-A **named secret** is one secret value under a name. Its value is bound to where it may be
-used: the places it may go to (`sites`) and the slots it is put into (`slots`). A place is a
-host, or a phone number written as `tel:+` and the 7 to 15 digits of its international form.
-Both are part of the plaintext of its record, so whoever cannot encrypt under the user key
-cannot change them. The plaintext of a record of kind `vault_secret` is:
+A **named secret** is one secret value under a name. Its value is bound to the places it may be
+used at (`sites`). The places are part of the plaintext of its record, so whoever cannot
+encrypt under the user key cannot change them. The plaintext of a record of kind `vault_secret`
+is:
 
 ```text
-{"value":"...","name":"OPENAI_API_KEY","sites":["api.openai.com"],"slots":["header:authorization"],"source":"device","pad":"..."}
+{"value":"...","name":"SHOP_PIN","sites":["shop.example"],"source":"device","pad":"..."}
 ```
 
 `source` is `device` for a record the secure program made of a value the user entered, and
 `operator` for a record a node made of a value the operator domain handed it. `pad` is a text
 the secure program adds so that the length of the plaintext is one of a few steps. A node does
-not read it. `sites` is a list of 1 to 8 places, or the string `"any"` for every place, and
-`slots` holds 1 to 4 slots.
+not read it, and it passes over every key this section does not name.
 
-| Slot | Where the value goes |
-| --- | --- |
-| `field` | an input field of a web page. The process that received the value types it there |
-| `keypad` | the keypad of a phone call. The process that received the value presses it there |
-| `header:<name>` | inside the value of the request header `<name>`: 1 to 64 characters of `a` to `z`, `0` to `9` and `-`, and no header a node of the role `send` drops or refuses |
-| `query:<name>` | the whole value of the query parameter `<name>`: 1 to 64 characters of ASCII letters, digits, `-`, `.`, `_` and `~` |
-| `form:<name>` | the whole value of the field `<name>` of an `application/x-www-form-urlencoded` body |
-| `json:<name>` | a string member of a JSON body. The name is the object keys to that member joined by `.`, at most 64 bytes |
-| `path` | inside the path of the request |
-| `basic:user`, `basic:password` | the whole user-id, or the whole password, of the HTTP Basic credentials of the `Authorization` header |
+`sites` is the string `"any"` for every place, or a list of 1 to 8 places. A place is a host, or
+a phone number written as `tel:+` and the 7 to 15 digits of its international form.
 
-A value has one of two kinds of use, never both, so which of the two a value has does not
-depend on the call that asks for it.
+A node hands a value to the process that asked for it (`vault/release`), and that process uses
+it at the **origin** the call states. The node compares that origin with the places of the
+value:
 
-- **A value that is handed out** has the slot `field`, the slot `keypad`, or both. A node
-  hands it to the process that asked for it, and that process types it into a web page or
-  presses it on the keypad of a phone call. When its `sites` is a list, the list names a host
-  exactly when the value has the slot `field`, and a phone number exactly when it has the slot
-  `keypad`. A host in that list stands for itself and for the hosts below it. When its `sites`
-  is `"any"`, the value may be typed into a page of every host if it has the slot `field`, and
-  pressed on a call to every number if it has the slot `keypad`.
-- **A value a request carries** has slots of a request. Its `sites` is a list of hosts, never
-  `"any"` and never a phone number, and a host in that list stands for itself only.
+| Origin of the call | What the caller does with the value | A value of `"any"` | A value of listed places |
+| --- | --- | --- | --- |
+| `https://<host>` | types it into a web page of that host | handed out | handed out when a host of the list is that host or a host above it |
+| `tel:+<digits>` | presses it on the keypad of a phone call to that number | handed out | handed out when a number of the list is that number |
+| `shell` | puts it into the environment of a command the agent runs | handed out | not handed out |
 
-A value that is stored in a record and a one-time value have the same grammar. Either names
-its places or has `"any"`.
+A command can send what it reads from its environment anywhere, so a node has no place to
+compare for it: a value whose user narrowed it to listed places is not handed out to a command.
+A password, a card and a TOTP code carry no places in their record, and a node hands them out
+for every origin.
 
-The grammar of names, places and slots is implemented in three places that give the same
-verdict on the same input: the `protocol` crate, the secure program and the backend. The
-verdict of a node decides the use of a value. The other two tell a user and the agent of a
-wrong form before a node is reached.
+A value that is stored in a record and a one-time value have the same grammar.
 
-- **A value typed into a web page or pressed on the keypad of a phone call**, and a code
-  computed from a TOTP seed, leave a node sealed to a key the caller named for that one call:
-  HPKE with the info `pickle.secure.v4.vault-release` and the AAD
-  `UTF-8(user_id + "\n" + id + "\n" + field + "\n" + origin)`. The seal changes where the
-  value is in the clear on its way. It does not change who can read it: the caller is the
-  operator domain.
-- **A value an HTTP request carries** never reaches the caller. The node that holds the user
-  key seals the value, together with the one request it is for, to a verified node of the role
-  `send`, which holds no user key (HPKE with the info `pickle.secure.v4.vault-send`). The node
-  of the role `send` writes the value into its slot of that request, sends the request to the
-  host the value is bound to over TLS, and searches the response for the value before it
-  returns it. The request names the host, the method and the slot. The caller supplies the
-  rest with a placeholder in the place of the value.
+The grammar of names and places is implemented in three places that give the same verdict on
+the same input: the `protocol` crate, the secure program and the backend. The verdict of a node
+decides the use of a value. The other two tell a user and the agent of a wrong form before a
+node is reached.
+
+- **A value that is handed out**, and a code computed from a TOTP seed, leave a node sealed to
+  a key the caller named for that one call: HPKE with the info `pickle.secure.v4.vault-release`
+  and the AAD `UTF-8(user_id + "\n" + id + "\n" + field + "\n" + origin)`. The seal changes
+  where the value is in the clear on its way. It does not change who can read it: the caller is
+  the operator domain, and the origin is what the caller stated. The node writes that origin
+  into the record of the use.
 - **A one-time value** is a value the user enters for one use. It is not stored as a record: a
   `deposit` command leaves it in the memory of the node, and a delegation transfer carries it.

@@ -1056,39 +1056,29 @@ pub fn verification_cases() -> Value {
     };
     let call = bound(Env::Prod, Role::Call, &log);
     let mut nodes: Vec<Value> = Vec::new();
-    let mut verified = |name: &str, roles: &[&str], material: Value, condition: &str| {
+    let mut verified = |name: &str, material: Value, condition: &str| {
         nodes.push(json!({
             "name": name,
             "verifier": {"env": "prod", "log": log.to_value(), "format": 4, "local": false},
-            "roles": roles,
             "material": material,
             "condition": condition,
         }));
     };
-    let holders = ["call", "reserve"];
+    verified("a node of the call role", material(&call, &PCRS), "");
     verified(
-        "a node of the call role",
-        &holders,
-        material(&call, &PCRS),
-        "",
-    );
-    verified(
-        "a node of the send role",
-        &["send"],
-        material(&bound(Env::Prod, Role::Send, &log), &PCRS),
+        "a node of the reserve role",
+        material(&bound(Env::Prod, Role::Reserve, &log), &PCRS),
         "",
     );
     let mut under_another_root = material(&call, &PCRS);
     under_another_root["document"] = json!(b64u(&nitro_document(&other.nitro, &call, &PCRS)));
     verified(
         "attestation: a document under a root that is not of the trust",
-        &holders,
         under_another_root,
         "attestation",
     );
     verified(
         "attestation: the document of an enclave in debug mode",
-        &holders,
         material(&call, &[[0u8; 48], [0u8; 48], [0u8; 48]]),
         "attestation",
     );
@@ -1100,7 +1090,6 @@ pub fn verification_cases() -> Value {
     ));
     verified(
         "attestation: a document without a binding",
-        &holders,
         unbound,
         "attestation",
     );
@@ -1108,13 +1097,11 @@ pub fn verification_cases() -> Value {
     local["document"] = json!(b64u(&crate::attestation::local_document(&call)));
     verified(
         "attestation: the document of a development node",
-        &holders,
         local,
         "attestation",
     );
     verified(
         "proof: a release statement of another measurement",
-        &holders,
         material(&call, &[[0xb0; 48], [0xb1; 48], [0xb2; 48]]),
         "proof",
     );
@@ -1122,7 +1109,6 @@ pub fn verification_cases() -> Value {
     for_dev["operator_signature"] = releases.operator_signature(&stated, Env::Dev);
     verified(
         "operator_signature: a signature for another env",
-        &holders,
         for_dev,
         "operator_signature",
     );
@@ -1133,13 +1119,11 @@ pub fn verification_cases() -> Value {
         .remove("operator_signature");
     verified(
         "operator_signature: no signature",
-        &holders,
         unsigned,
         "operator_signature",
     );
     verified(
         "placement: a node of another env",
-        &holders,
         material(&bound(Env::Dev, Role::Call, &log), &PCRS),
         "placement",
     );
@@ -1147,15 +1131,8 @@ pub fn verification_cases() -> Value {
         LogStore::new("pickle-credential-log", "us-west-2", "000000000000", 64).unwrap();
     verified(
         "placement: a node of another log store",
-        &holders,
         material(&bound(Env::Prod, Role::Call, &elsewhere), &PCRS),
         "placement",
-    );
-    verified(
-        "role: a node of the send role asked for as a holder of delegations",
-        &holders,
-        material(&bound(Env::Prod, Role::Send, &log), &PCRS),
-        "role",
     );
 
     json!({
@@ -1215,7 +1192,7 @@ fn trust_of_cases(cases: &Value) -> Trust {
 
 /// Asserts that every case of `cases` gets the verdict it is made for.
 fn assert_verdicts(cases: &Value) {
-    use crate::binding::{LogStore, Role};
+    use crate::binding::LogStore;
     use crate::release::{
         read_statement, verify_operator_signature, verify_proof, ApprovalError, ReleaseKind,
     };
@@ -1260,13 +1237,7 @@ fn assert_verdicts(cases: &Value) {
             format: verifier["format"].as_u64().unwrap(),
             local: verifier["local"].as_bool().unwrap(),
         };
-        let roles: Vec<Role> = case["roles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|role| Role::parse(role.as_str().unwrap()).unwrap())
-            .collect();
-        let condition = verify_node(&case["material"], &verifier, &roles)
+        let condition = verify_node(&case["material"], &verifier)
             .map_or_else(|unverified| unverified.condition(), |_| "");
         assert_eq!(
             condition,

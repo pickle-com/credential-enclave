@@ -23,9 +23,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
-use credential_enclave_protocol::assignment::{assign, seed, DELEGATION_POOLS, POOLS};
+use credential_enclave_protocol::assignment::{assign, seed, POOLS};
 use credential_enclave_protocol::attestation::local_document;
 use credential_enclave_protocol::binding::{Binding, Env, LogStore, Role};
 use credential_enclave_protocol::command::{
@@ -50,11 +48,10 @@ use credential_enclave_protocol::statement::{oauth_begin, open_oauth_begin};
 use credential_enclave_protocol::totp::totp;
 use credential_enclave_protocol::transfer::{open_transfer, seal_transfer, TransferDelegation};
 use credential_enclave_protocol::vault::{
-    device_plaintext, fits_request, is_host, is_name, is_one_time_value, is_phone, is_stored_value,
-    open_send, operator_app_password_plaintext, operator_password_plaintext,
-    operator_secret_plaintext, outgoing_request, padded_length, released_aad, seal_released,
-    seal_send, BoundRequest, HeldOneTime, NamedSecret, OneTime, Origin, Reach, Receiver, SealTo,
-    Slot, DROPPED_HEADERS, REFUSED_HEADERS, REFUSED_SCHEMES,
+    device_plaintext, is_host, is_name, is_one_time_value, is_phone, is_stored_value,
+    operator_app_password_plaintext, operator_password_plaintext, operator_secret_plaintext,
+    padded_length, released_aad, seal_released, HeldOneTime, NamedSecret, OneTime, Origin, Reach,
+    Receiver, SealTo,
 };
 use credential_enclave_protocol::verification::{verify_node, Verifier};
 use credential_enclave_protocol::{limits, purpose, ProtocolError, FORMAT, VERSION};
@@ -398,7 +395,7 @@ fn binding_section() -> Value {
 
 fn assign_section() -> Value {
     let mut cases = Vec::new();
-    for pool in DELEGATION_POOLS {
+    for pool in POOLS {
         for user_id in ["user-7f3a", "0", "\u{acc4}\u{c815}"] {
             for count in [1u64, 3, 64, 1000] {
                 cases.push(json!({
@@ -420,7 +417,6 @@ fn assign_section() -> Value {
     }));
     json!({
         "pools": POOLS,
-        "delegation_pools": DELEGATION_POOLS,
         "cases": cases,
     })
 }
@@ -879,12 +875,11 @@ fn current_setting_section() -> Value {
 }
 
 /// The object of a one-time value of the cases.
-fn one_time_object(label: &str, sites: Value, slots: Value, value: &str) -> Value {
+fn one_time_object(label: &str, sites: Value, value: &str) -> Value {
     json!({
         "id": b64u(&fixed_prefix::<16>(label)),
         "name": "RESIDENT_NUMBER",
         "sites": sites,
-        "slots": slots,
         "value": value,
     })
 }
@@ -924,7 +919,6 @@ fn command_section() -> Value {
     let deposited = one_time_object(
         "one-time value id",
         json!(["shop.example"]),
-        json!(["field"]),
         "900101-1234567",
     );
     let nonces: [[u8; 16]; 5] = [
@@ -1376,7 +1370,6 @@ fn transfer_section() -> Value {
         one_time: OneTime::from_value(&one_time_object(
             "one-time value id",
             json!("any"),
-            json!(["field"]),
             "900101-1234567",
         ))
         .expect("the one-time value of a case has its form"),
@@ -1753,20 +1746,10 @@ fn verification_section() -> Value {
             format: verifier["format"].as_u64().unwrap_or_default(),
             local: verifier["local"].as_bool().unwrap_or_default(),
         };
-        let roles: Vec<Role> = case["roles"]
-            .as_array()
-            .map(|roles| {
-                roles
-                    .iter()
-                    .filter_map(|role| Role::parse(role.as_str().unwrap_or_default()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let verdict = verify_node(&case["material"], &verifier, &roles);
+        let verdict = verify_node(&case["material"], &verifier);
         json!({
             "name": case["name"],
             "verifier": case["verifier"],
-            "roles": case["roles"],
             "material": case["material"],
             "condition": verdict.as_ref().map_or_else(|unverified| unverified.condition(), |_| ""),
             "binding_text": verdict.ok().map(|binding| text(&binding.to_bytes())),
@@ -1782,35 +1765,26 @@ fn verification_section() -> Value {
         .collect();
 
     // The verification a development node makes: it reads the document of a development node
-    // and checks the placement and the role.
+    // and checks the placement.
     let keys = node_keys();
     let log = log_store();
     let local = |role: Role, env: Env, log: &LogStore| json!({"document": b64u(&local_document(&Binding::of(&keys, env, role, log).to_bytes()))});
     let verifier = json!({"env": "local", "log": log.to_value(), "format": FORMAT, "local": true});
     let elsewhere = LogStore::new("credential-log-example", "us-west-2", "000000000000", 32)
         .expect("the log store of a case has its form");
-    for (name, roles, material, condition) in [
+    for (name, material, condition) in [
         (
             "a development node at a development node",
-            json!(["call", "reserve"]),
             local(Role::Reserve, Env::Local, &log),
             "",
         ),
         (
             "placement: a development node of another log store",
-            json!(["call", "reserve"]),
             local(Role::Call, Env::Local, &elsewhere),
             "placement",
         ),
         (
-            "role: a development node of the call role asked for as a node of the send role",
-            json!(["send"]),
-            local(Role::Call, Env::Local, &log),
-            "role",
-        ),
-        (
             "attestation: a text that is no document",
-            json!(["call", "reserve"]),
             json!({"document": b64u(b"{}")}),
             "attestation",
         ),
@@ -1818,7 +1792,6 @@ fn verification_section() -> Value {
         let node = judged(&json!({
             "name": name,
             "verifier": verifier,
-            "roles": roles,
             "material": material,
         }));
         assert_eq!(node["condition"], condition, "{name}");
@@ -1907,64 +1880,6 @@ fn vault_secret_section() -> Value {
         ],
         &is_host,
     );
-    let query_64 = format!("query:{}", "a".repeat(64));
-    let query_65 = format!("query:{}", "a".repeat(65));
-    let mut slot_texts: Vec<String> = [
-        "field",
-        "keypad",
-        "Keypad",
-        "keypad:1",
-        "path",
-        "basic:user",
-        "basic:password",
-        "header:authorization",
-        "header:x-api-key",
-        "header:cookie",
-        "query:api_key",
-        "query:a.b-c~d",
-        "form:client_secret",
-        "json:token",
-        "json:auth.token",
-        "json:\u{d0a4}",
-        &query_64,
-        "",
-        "body",
-        "Field",
-        "basic",
-        "basic:",
-        "basic:other",
-        "header:",
-        "header:Authorization",
-        "header:x_api_key",
-        "header:content_length",
-        "query:a b",
-        "query:a%20",
-        "query:a=b",
-        "form:a&b",
-        "json:",
-        "json:a..b",
-        "json:.a",
-        "json:a.",
-        "json:a b",
-        "json:a\tb",
-        "cookie:session",
-        &query_65,
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    // No slot names a header a node of the send role drops or refuses.
-    slot_texts.extend(
-        DROPPED_HEADERS
-            .iter()
-            .chain(REFUSED_HEADERS.iter())
-            .map(|header| format!("header:{header}")),
-    );
-    let slots: Vec<Value> = slot_texts
-        .iter()
-        .map(|stated| json!({"text": stated, "valid": Slot::parse(stated).is_some()}))
-        .collect();
-
     // A phone number in the international form: `tel:+` and 7 to 15 digits, the first not 0.
     let phones = verdicts(
         &[
@@ -1988,108 +1903,54 @@ fn vault_secret_section() -> Value {
         &is_phone,
     );
 
-    // `sites` and `slots` together. `stored` says whether a record can hold the reach: a value
-    // that may go to every host is a one-time value only.
+    // `sites`: the string `"any"` for every place, or a list of 1 to 8 places (hosts and phone
+    // numbers) in which no place stands twice. The text `shell` is no place: a value that names
+    // its places goes to no command.
+    let eight_hosts: Vec<String> = (0..8).map(|index| format!("h{index}.example")).collect();
     let nine_hosts: Vec<String> = (0..9).map(|index| format!("h{index}.example")).collect();
     let reaches: Vec<Value> = [
-        (json!(["shop.example"]), json!(["field"])),
-        (json!(["api.openai.com"]), json!(["header:authorization"])),
-        (
-            json!(["api.example.com", "files.example.com"]),
-            json!([
-                "header:authorization",
-                "query:key",
-                "form:token",
-                "json:auth.token"
-            ]),
-        ),
-        (
-            json!(["api.example.com"]),
-            json!(["basic:user", "basic:password", "path"]),
-        ),
-        (json!("any"), json!(["field"])),
-        // A value that is pressed on the keypad of a call names phone numbers, and a value of
-        // both slots a place of each kind.
-        (json!(["tel:+8215881234"]), json!(["keypad"])),
-        (
-            json!(["shop.example", "tel:+8215881234"]),
-            json!(["field", "keypad"]),
-        ),
-        (
-            json!(["tel:+8215881234", "shop.example"]),
-            json!(["keypad", "field"]),
-        ),
-        (json!("any"), json!(["keypad"])),
-        (json!("any"), json!(["field", "keypad"])),
-        (json!(["shop.example"]), json!(["keypad"])),
-        (json!(["tel:+8215881234"]), json!(["field"])),
-        (json!(["shop.example"]), json!(["field", "keypad"])),
-        (json!(["tel:+8215881234"]), json!(["field", "keypad"])),
-        (json!(["shop.example", "tel:+8215881234"]), json!(["field"])),
-        (
-            json!(["shop.example", "tel:+8215881234"]),
-            json!(["keypad"]),
-        ),
-        (json!(["tel:+8215881234"]), json!(["path"])),
-        (
-            json!(["api.example.com", "tel:+8215881234"]),
-            json!(["header:x-api-key"]),
-        ),
-        (json!(["tel:+8215881234"]), json!(["keypad", "path"])),
-        (json!("any"), json!(["keypad", "path"])),
-        (
-            json!(["tel:+8215881234", "tel:+8215881234"]),
-            json!(["keypad"]),
-        ),
-        (json!(["tel:15881234"]), json!(["keypad"])),
-        (json!(["shop.example"]), json!(["field", "path"])),
-        (json!(["shop.example"]), json!(["path", "field"])),
-        (json!("any"), json!(["path"])),
-        (json!("any"), json!(["header:authorization"])),
-        (json!("all"), json!(["field"])),
-        (json!("shop.example"), json!(["field"])),
-        (json!([]), json!(["field"])),
-        (json!(["shop.example", "shop.example"]), json!(["field"])),
-        (json!(["Shop.example"]), json!(["field"])),
-        (json!(nine_hosts), json!(["field"])),
-        (json!(["shop.example"]), json!([])),
-        (json!(["shop.example"]), json!(["path", "path"])),
-        (json!(["shop.example"]), json!("field")),
-        (json!(["shop.example"]), json!(["cookie:session"])),
-        (
-            json!(["api.example.com"]),
-            json!(["path", "query:a", "form:b", "json:c", "header:d"]),
-        ),
+        json!("any"),
+        json!(["shop.example"]),
+        json!(["shop.example", "pay.shop.example"]),
+        json!(["tel:+8215881234"]),
+        json!(["shop.example", "tel:+8215881234"]),
+        json!(["tel:+8215881234", "shop.example"]),
+        json!(eight_hosts),
+        json!("all"),
+        json!("shop.example"),
+        json!([]),
+        json!(["shop.example", "shop.example"]),
+        json!(["tel:+8215881234", "tel:+8215881234"]),
+        json!(["Shop.example"]),
+        json!(["tel:15881234"]),
+        json!(["shell"]),
+        json!([7]),
+        json!(nine_hosts),
+        json!(null),
     ]
     .into_iter()
-    .map(|(sites, slots)| {
-        let reach = Reach::from_values(&sites, &slots);
-        json!({
-            "sites": sites,
-            "slots": slots,
-            "valid": reach.is_some(),
-        })
+    .map(|sites| {
+        let valid = Reach::from_value(&sites).is_some();
+        json!({"sites": sites, "valid": valid})
     })
     .collect();
 
     // The plaintext of a record of kind `vault_secret`.
-    let typed = Reach::from_values(&json!(["shop.example"]), &json!(["field"]))
-        .expect("the reach of a case has its form");
-    let sent = Reach::from_values(&json!(["api.openai.com"]), &json!(["header:authorization"]))
-        .expect("the reach of a case has its form");
-    let device = device_plaintext("sk-example-secret-value", "OPENAI_API_KEY", &sent)
+    let typed =
+        Reach::from_value(&json!(["shop.example"])).expect("the reach of a case has its form");
+    let anywhere = Reach::from_value(&json!("any")).expect("the reach of a case has its form");
+    let device = device_plaintext("sk-example-secret-value", "OPENAI_API_KEY", &anywhere)
         .expect("the plaintext of a case is made");
     let operator = operator_secret_plaintext(
         &Secret::new("sk-example-secret-value".to_string()),
         "OPENAI_API_KEY",
-        &sent,
+        &anywhere,
     )
     .expect("the plaintext of a case is made");
     let base = json!({
         "value": "correct horse battery staple",
         "name": "SHOP_PIN",
         "sites": ["shop.example"],
-        "slots": ["field"],
         "source": "device",
     });
     let changed = |change: &dyn Fn(&mut Value)| {
@@ -2111,23 +1972,28 @@ fn vault_secret_section() -> Value {
             "a value the operator domain handed over",
             text(operator.expose_secret()),
         ),
-        ("a value that is typed into pages", changed(&|_| {})),
+        ("a value for the pages of one site", changed(&|_| {})),
         (
             "keys the format does not name are passed over",
             changed(&|plaintext| plaintext["later"] = json!({"key": 1})),
         ),
         (
-            "refused: a field and a place of a request together",
-            changed(&|plaintext| plaintext["slots"] = json!(["field", "path"])),
+            "the key slots of a record made before this grammar is passed over",
+            changed(&|plaintext| plaintext["slots"] = json!(["header:authorization"])),
         ),
         (
             "a value of every place",
             changed(&|plaintext| plaintext["sites"] = json!("any")),
         ),
         (
+            "a value for the calls to one phone number",
+            changed(&|plaintext| plaintext["sites"] = json!(["tel:+8215881234"])),
+        ),
+        (
             "refused: sites that are neither a list nor any",
             changed(&|plaintext| plaintext["sites"] = json!("all")),
         ),
+        ("refused: no sites", changed(&remove("sites"))),
         (
             "refused: a source that is none",
             changed(&|plaintext| plaintext["source"] = json!("backend")),
@@ -2159,7 +2025,6 @@ fn vault_secret_section() -> Value {
                 "read": read.ok().map(|secret| json!({
                     "name": secret.name,
                     "sites": secret.reach.sites().to_value(),
-                    "slots": secret.reach.slot_texts(),
                     "source": secret.source.as_str(),
                     "value": secret.value.expose_secret().as_str(),
                 })),
@@ -2167,26 +2032,42 @@ fn vault_secret_section() -> Value {
         })
         .collect();
 
-    // The length the secure program pads a plaintext to.
+    // The length the secure program pads a plaintext to. `around` is the length of the plaintext
+    // without its value and its padding, so the cases stand on both sides of a step.
+    let pad_of = |padded: &[u8]| {
+        padded
+            .iter()
+            .rev()
+            .skip(2)
+            .take_while(|byte| **byte == b'.')
+            .count()
+    };
+    let shortest =
+        device_plaintext("v", "SHOP_PIN", &typed).expect("the plaintext of a case is made");
+    let around = shortest.len() - pad_of(&shortest) - 1;
     let padding: Vec<Value> = [
-        1usize, 164, 165, 420, 421, 932, 1_956, 4_004, 8_100, 8_101, 12_000,
+        1usize,
+        256 - around,
+        257 - around,
+        512 - around,
+        513 - around,
+        1_024 - around,
+        2_048 - around,
+        4_096 - around,
+        8_192 - around,
+        8_193 - around,
+        12_000,
     ]
     .into_iter()
     .map(|value_bytes| {
         let value = "v".repeat(value_bytes);
         let padded =
             device_plaintext(&value, "SHOP_PIN", &typed).expect("the plaintext of a case is made");
-        let pad = padded
-            .iter()
-            .rev()
-            .skip(2)
-            .take_while(|byte| **byte == b'.')
-            .count();
+        let pad = pad_of(&padded);
         assert_eq!(Some(padded.len()), padded_length(padded.len() - pad));
         json!({
             "name": "SHOP_PIN",
             "sites": ["shop.example"],
-            "slots": ["field"],
             "value_bytes": value_bytes,
             "unpadded_bytes": padded.len() - pad,
             "pad_bytes": pad,
@@ -2233,7 +2114,6 @@ fn vault_secret_section() -> Value {
         "names": names,
         "hosts": hosts,
         "phones": phones,
-        "slots": slots,
         "reaches": reaches,
         "plaintexts": plaintexts,
         "pad_steps": limits::VAULT_SECRET_PADDED_BYTES,
@@ -2249,7 +2129,6 @@ fn vault_secret_section() -> Value {
             "stored_value_bytes": limits::VAULT_VALUE_BYTES,
             "one_time_value_bytes": limits::ONE_TIME_VALUE_BYTES,
             "plaintext_bytes": limits::VAULT_SECRET_PLAINTEXT_BYTES,
-            "request_value_bytes_min": limits::REQUEST_VALUE_BYTES_MIN,
         },
     })
 }
@@ -2287,6 +2166,12 @@ fn vault_reach_section() -> Value {
         "tel:+82-1588-1234",
         "tel:+8215881234/",
         "tel://+8215881234",
+        // The origin of a command of the user's shell is the text `shell`.
+        "shell",
+        "Shell",
+        "shell:",
+        "shell ",
+        "https://shell",
     ]
     .into_iter()
     .map(|stated| {
@@ -2296,79 +2181,20 @@ fn vault_reach_section() -> Value {
             "valid": origin.is_some(),
             "host": origin.as_ref().map(|origin| origin.host().to_string()),
             "phone": origin.as_ref().and_then(|origin| origin.phone().map(str::to_string)),
+            "shell": origin.as_ref().is_some_and(Origin::is_shell),
         })
     })
     .collect();
 
-    // A value that is pressed on the keypad of a call: a number names itself as a whole, and
-    // `"any"` every number. A value is handed out for the origin of a web page by its slot
-    // `field` and for the origin of a phone call by its slot `keypad`.
-    let keypad: Vec<Value> = [
-        (
-            json!(["tel:+8215881234"]),
-            json!(["keypad"]),
-            "tel:+8215881234",
-        ),
-        (
-            json!(["tel:+8215881234"]),
-            json!(["keypad"]),
-            "tel:+8215881235",
-        ),
-        (
-            json!(["tel:+8215881234"]),
-            json!(["keypad"]),
-            "tel:+821588123",
-        ),
-        (
-            json!(["tel:+8215881234", "tel:+12025550123"]),
-            json!(["keypad"]),
-            "tel:+12025550123",
-        ),
-        (
-            json!(["tel:+8215881234"]),
-            json!(["keypad"]),
-            "https://shop.example",
-        ),
-        (json!("any"), json!(["keypad"]), "tel:+12025550123"),
-        (json!("any"), json!(["keypad"]), "https://shop.example"),
-        (json!("any"), json!(["field"]), "tel:+12025550123"),
-        (json!("any"), json!(["field", "keypad"]), "tel:+12025550123"),
-        (
-            json!("any"),
-            json!(["field", "keypad"]),
-            "https://shop.example",
-        ),
-        (json!(["shop.example"]), json!(["field"]), "tel:+8215881234"),
-        (
-            json!(["shop.example", "tel:+8215881234"]),
-            json!(["field", "keypad"]),
-            "tel:+8215881234",
-        ),
-        (
-            json!(["shop.example", "tel:+8215881234"]),
-            json!(["field", "keypad"]),
-            "https://pay.shop.example",
-        ),
-        (
-            json!(["shop.example", "tel:+8215881234"]),
-            json!(["field", "keypad"]),
-            "tel:+8215881235",
-        ),
-    ]
-    .into_iter()
-    .map(|(sites, slots, stated)| {
-        let reach = Reach::from_values(&sites, &slots).expect("the reach of a case has its form");
-        let origin = Origin::parse(stated).expect("the origin of a case has its form");
-        let admits = match origin.phone() {
-            Some(number) => reach.admits_keypad(number),
-            None => reach.admits_field(origin.host()),
-        };
-        json!({"sites": sites, "slots": slots, "origin": stated, "admits": admits})
-    })
-    .collect();
-
-    // A value that is typed into pages: its hosts name themselves and the hosts below them.
-    let field: Vec<Value> = [
+    // Where a value is handed out. A value of every place is handed out for every origin. A
+    // value that names its places is handed out for a web page of a host it names or of a host
+    // below one, for a call to a phone number it names as a whole, and for no command.
+    let admits: Vec<Value> = [
+        (json!("any"), "https://whatever.example"),
+        (json!("any"), "https://some_name.example.com"),
+        (json!("any"), "https://[2001:db8::1]:8443"),
+        (json!("any"), "tel:+12025550123"),
+        (json!("any"), "shell"),
         (json!(["shop.example"]), "https://shop.example"),
         (json!(["shop.example"]), "https://pay.shop.example"),
         (json!(["shop.example"]), "https://a.b.shop.example:8443"),
@@ -2381,109 +2207,46 @@ fn vault_reach_section() -> Value {
             "https://login.bank.example",
         ),
         (json!(["shop.example"]), "https://.shop.example"),
-        (json!("any"), "https://whatever.example"),
         // The text in the place of the host of an origin is compared as it stands: one that
-        // is no host is in no list of hosts, and `"any"` is every origin.
+        // is no host is in no list of places.
         (json!(["example.com"]), "https://some_name.example.com"),
         (json!(["shop.example"]), "https://Shop.example"),
         (json!(["shop.example"]), "https://shop.example:80a"),
         (json!(["shop.example"]), "https://[2001:db8::1]:8443"),
-        (json!("any"), "https://some_name.example.com"),
-        (json!("any"), "https://[2001:db8::1]:8443"),
+        (json!(["shop.example"]), "tel:+8215881234"),
+        (json!(["shop.example"]), "shell"),
+        (json!(["tel:+8215881234"]), "tel:+8215881234"),
+        (json!(["tel:+8215881234"]), "tel:+8215881235"),
+        (json!(["tel:+8215881234"]), "tel:+821588123"),
+        (
+            json!(["tel:+8215881234", "tel:+12025550123"]),
+            "tel:+12025550123",
+        ),
+        (json!(["tel:+8215881234"]), "https://shop.example"),
+        (json!(["tel:+8215881234"]), "shell"),
+        (
+            json!(["shop.example", "tel:+8215881234"]),
+            "tel:+8215881234",
+        ),
+        (
+            json!(["shop.example", "tel:+8215881234"]),
+            "https://pay.shop.example",
+        ),
+        (
+            json!(["shop.example", "tel:+8215881234"]),
+            "tel:+8215881235",
+        ),
+        (json!(["shop.example", "tel:+8215881234"]), "shell"),
     ]
     .into_iter()
     .map(|(sites, stated)| {
-        let reach = Reach::from_values(&sites, &json!(["field"]))
-            .expect("the reach of a case has its form");
+        let reach = Reach::from_value(&sites).expect("the reach of a case has its form");
         let origin = Origin::parse(stated).expect("the origin of a case has its form");
-        json!({
-            "sites": sites,
-            "slots": ["field"],
-            "origin": stated,
-            "admits": reach.admits_field(origin.host()),
-        })
+        json!({"sites": sites, "origin": stated, "admits": reach.admits(&origin)})
     })
     .collect();
 
-    // A value that is put into requests: a host names itself and no host below it, and the
-    // slot is one of the slots of the value.
-    let request: Vec<Value> = [
-        (
-            json!(["api.openai.com"]),
-            json!(["header:authorization"]),
-            "api.openai.com",
-            "header:authorization",
-        ),
-        (
-            json!(["api.openai.com"]),
-            json!(["header:authorization"]),
-            "files.api.openai.com",
-            "header:authorization",
-        ),
-        (
-            json!(["api.openai.com"]),
-            json!(["header:authorization"]),
-            "openai.com",
-            "header:authorization",
-        ),
-        (
-            json!(["api.openai.com"]),
-            json!(["header:authorization"]),
-            "api.openai.com",
-            "header:x-api-key",
-        ),
-        (
-            json!(["api.openai.com"]),
-            json!(["header:authorization"]),
-            "api.openai.com",
-            "path",
-        ),
-        (
-            json!(["api.example.com", "files.example.com"]),
-            json!(["query:key", "path"]),
-            "files.example.com",
-            "query:key",
-        ),
-        (
-            json!(["api.example.com", "files.example.com"]),
-            json!(["query:key", "path"]),
-            "files.example.com",
-            "query:other",
-        ),
-        (
-            json!(["api.example.com"]),
-            json!(["basic:password"]),
-            "api.example.com",
-            "basic:password",
-        ),
-        (
-            json!(["api.example.com"]),
-            json!(["basic:password"]),
-            "api.example.com",
-            "basic:user",
-        ),
-        (
-            json!(["shop.example"]),
-            json!(["field"]),
-            "shop.example",
-            "path",
-        ),
-    ]
-    .into_iter()
-    .map(|(sites, slots, host, slot)| {
-        let reach = Reach::from_values(&sites, &slots).expect("the reach of a case has its form");
-        let asked = Slot::parse(slot).expect("the slot of a case has its form");
-        json!({
-            "sites": sites,
-            "slots": slots,
-            "host": host,
-            "slot": slot,
-            "admits": reach.admits_request(host, &asked),
-        })
-    })
-    .collect();
-
-    json!({ "origins": origins, "field": field, "keypad": keypad, "request": request })
+    json!({ "origins": origins, "admits": admits })
 }
 
 fn vault_release_section() -> Value {
@@ -2539,6 +2302,14 @@ fn vault_release_section() -> Value {
             "287082",
         ),
         case(
+            "the value of a named secret for a command of the shell",
+            "shell release",
+            record_id.clone(),
+            "value",
+            "shell",
+            "sk-example-secret-value",
+        ),
+        case(
             "a one-time value",
             "one-time release",
             b64u(&fixed_prefix::<16>("one-time value id")),
@@ -2592,923 +2363,29 @@ fn vault_totp_section() -> Value {
     json!({ "cases": cases })
 }
 
-/// The host of the requests of the cases.
-const HOST: &str = "api.example.com";
-
-/// The placeholder of the requests of the cases.
-const PLACEHOLDER: &str = "PICKLE_PLACEHOLDER_3f9a1c";
-
-fn send_node() -> (NodeKeys, Binding) {
-    let keys = NodeKeys::from_random(
-        &fixed("send node sign seed"),
-        &fixed("send node seal private"),
-    );
-    let binding = Binding::of(&keys, Env::Prod, Role::Send, &log_store());
-    (keys, binding)
-}
-
-/// The request object of a request with the body `body`.
-fn request_object(method: &str, path: &str, query: &str, slot: &str, body: &[u8]) -> Value {
-    json!({
-        "method": method,
-        "host": HOST,
-        "path": path,
-        "query": query,
-        "slot": slot,
-        "placeholder": PLACEHOLDER,
-        "body_bytes": body.len(),
-        "body_sha256": if body.is_empty() { String::new() } else { sha256_hex(body) },
-    })
-}
-
-/// One case of a request a value is put into: the request object a caller of `vault/handoff`
-/// states, the value, and the headers and the body a caller of `vault/send` gives. The result
-/// is the bytes of the request a node of the send role sends, or who refuses and with which
-/// code: `request` (the request object does not have its form), `value` (the value cannot be
-/// put into the slot) or `send` (the headers and the body are not the request of the
-/// envelope).
-fn request_case(name: &str, request: Value, headers: Value, body: &[u8], value: &str) -> Value {
-    let (keys, binding) = send_node();
-    let mut case = json!({
-        "name": name,
-        "request": request,
-        "value_text": value,
-        "headers": headers,
-        "body": b64u(body),
-        "body_text": text(body),
-    });
-    let refused = |case: &mut Value, by: &str, error: ProtocolError| {
-        case["sent"] = Value::Null;
-        case["refused_by"] = json!(by);
-        case["code"] = code(error);
-    };
-    let bound = match BoundRequest::from_value(&case["request"]) {
-        Ok(bound) => bound,
-        Err(error) => {
-            refused(&mut case, "request", error);
-            return case;
-        }
-    };
-    let envelope = match seal_send(
-        &binding,
-        TIME_MS,
-        &fixed_prefix("send nonce"),
-        USER_ID,
-        &Secret::new(value.to_string()),
-        &bound,
-        &fixed("send hpke seed"),
-    ) {
-        Ok(envelope) => envelope,
-        Err(error) => {
-            assert!(!fits_request(value, bound.slot()));
-            refused(&mut case, "value", error);
-            return case;
-        }
-    };
-    let send = open_send(&keys, &envelope).expect("the envelope of a case opens");
-    match outgoing_request(&send, Some(&case["headers"]), body) {
-        Ok(outgoing) => {
-            let sent = outgoing.to_bytes();
-            case["sent"] = json!(b64u(sent.expose_secret()));
-            case["sent_text"] = json!(text(sent.expose_secret()));
-        }
-        Err(error) => refused(&mut case, "send", error),
-    }
-    case
-}
-
-fn vault_request_section() -> Value {
-    let p = PLACEHOLDER;
-    let token = "sk-example-secret-value";
-    let bearer = || json!([["Authorization", format!("Bearer {p}")]]);
-    let header = |name: &str, request: Value, headers: Value| {
-        request_case(name, request, headers, b"", token)
-    };
-    let get = |slot: &str| request_object("GET", "/v1/models", "", slot, b"");
-    let basic = |credentials: String| format!("Basic {}", STANDARD.encode(credentials));
-    let form_type = || json!(["Content-Type", "application/x-www-form-urlencoded"]);
-    let json_type = || json!(["Content-Type", "application/json"]);
-    let form_body = format!("grant_type=client_credentials&client_secret={p}&scope=read");
-    let json_body = format!(r#"{{"model":"example","auth":{{"token":"{p}"}}}}"#);
-    let post = |slot: &str, body: &[u8]| request_object("POST", "/v1/items", "", slot, body);
-
-    let mut cases: Vec<Value> = vec![
-        // A value at each kind of slot.
-        header(
-            "header: a bearer token",
-            get("header:authorization"),
-            bearer(),
-        ),
-        header(
-            "header: a header of its own",
-            get("header:x-api-key"),
-            json!([["X-Api-Key", p], ["Accept", "application/json"]]),
-        ),
-        header(
-            "header: behind a name and an equals sign",
-            get("header:cookie"),
-            json!([["Cookie", format!("theme=dark; session={p}")]]),
-        ),
-        header(
-            "header: inside quotes",
-            get("header:authorization"),
-            json!([[
-                "Authorization",
-                format!("Token token=\"{p}\", scope=\"read\"")
-            ]]),
-        ),
-        header(
-            "header: the whole value of an authorization header",
-            get("header:authorization"),
-            json!([["Authorization", p]]),
-        ),
-        request_case(
-            "query: the value is percent-encoded",
-            request_object(
-                "GET",
-                "/v1/search",
-                &format!("q=cats&api_key={p}&page=2"),
-                "query:api_key",
-                b"",
-            ),
-            json!([["Accept", "application/json"]]),
-            b"",
-            "va&lue=1+2 3/4?5#6%7",
-        ),
-        request_case(
-            "path: the value is percent-encoded",
-            request_object(
-                "GET",
-                &format!("/bot{p}/getUpdates"),
-                "offset=1",
-                "path",
-                b"",
-            ),
-            json!([]),
-            b"",
-            "123456:AAH-example/token value",
-        ),
-        request_case(
-            "form: the value is percent-encoded",
-            post("form:client_secret", form_body.as_bytes()),
-            json!([form_type()]),
-            form_body.as_bytes(),
-            "s3cr&t=va lue+1",
-        ),
-        request_case(
-            "json: the value is written as the content of a JSON string",
-            post("json:auth.token", json_body.as_bytes()),
-            json!([json_type()]),
-            json_body.as_bytes(),
-            "quo\"te\\back\nline\ttab \u{d55c}\u{ae00}",
-        ),
-        request_case(
-            "json: a media type whose subtype ends with +json, and a charset of UTF-8",
-            post("json:auth.token", json_body.as_bytes()),
-            json!([["content-type", "application/vnd.api+json; charset=UTF-8"]]),
-            json_body.as_bytes(),
-            token,
-        ),
-        request_case(
-            "basic:password: the node writes the header anew",
-            get("basic:password"),
-            json!([["Authorization", basic(format!("account:{p}"))]]),
-            b"",
-            "pass:word-value",
-        ),
-        request_case(
-            "basic:user: the node writes the header anew",
-            get("basic:user"),
-            json!([["Authorization", basic(format!("{p}:"))]]),
-            b"",
-            token,
-        ),
-        // The headers the node writes itself.
-        request_case(
-            "a request with a body the value is not in",
-            request_object(
-                "PUT",
-                "/v1/items/1",
-                "",
-                "header:authorization",
-                br#"{"n":1}"#,
-            ),
-            json!([["Authorization", format!("Bearer {p}")], json_type()]),
-            br#"{"n":1}"#,
-            token,
-        ),
-        request_case(
-            "a POST without a body states the length 0",
-            request_object("POST", "/v1/items/1/close", "", "header:authorization", b""),
-            bearer(),
-            b"",
-            token,
-        ),
-        request_case(
-            "a DELETE without a body states no length",
-            request_object("DELETE", "/v1/items/1", "", "header:authorization", b""),
-            bearer(),
-            b"",
-            token,
-        ),
-        request_case(
-            "no list of headers and a value in the path",
-            request_object("GET", &format!("/v1/keys/{p}"), "", "path", b""),
-            Value::Null,
-            b"",
-            token,
-        ),
-    ];
-
-    // The headers a node drops: every one of them is given, and none of them is sent.
-    let mut dropped: Vec<Value> = vec![json!(["Authorization", format!("Bearer {p}")])];
-    dropped.extend(
-        DROPPED_HEADERS
-            .iter()
-            .map(|name| json!([name, "the value of the caller"])),
-    );
-    dropped.push(json!(["Accept_Charset", "the value of the caller"]));
-    dropped.push(json!(["X-Kept", "kept"]));
-    cases.push(header(
-        "dropped: every header the node does not send for its caller",
-        get("header:authorization"),
-        Value::Array(dropped),
-    ));
-
-    // The headers a node refuses a call for.
-    for name in REFUSED_HEADERS {
-        cases.push(header(
-            &format!("refused header: {name}"),
-            get("header:authorization"),
-            json!([["Authorization", format!("Bearer {p}")], [name, "other"]]),
-        ));
-    }
-    cases.push(header(
-        "refused header: a name written with an underscore and in upper case",
-        get("header:authorization"),
-        json!([
-            ["Authorization", format!("Bearer {p}")],
-            ["X_FORWARDED_HOST", "other"]
-        ]),
-    ));
-    cases.push(header(
-        "refused header: an accept header that names another character encoding",
-        get("header:authorization"),
-        json!([
-            ["Authorization", format!("Bearer {p}")],
-            ["Accept", "text/html; charset=utf-16"]
-        ]),
-    ));
-    cases.push(header(
-        "an accept header that names UTF-8 is sent",
-        get("header:authorization"),
-        json!([
-            ["Authorization", format!("Bearer {p}")],
-            ["Accept", "text/html; charset=\"UTF-8\""]
-        ]),
-    ));
-
-    // The schemes of an authorization header.
-    for scheme in [
-        "Bearer",
-        "bearer",
-        "Token",
-        "token",
-        "ApiKey",
-        "AWS4-HMAC-SHA256 Credential=",
-    ] {
-        let front = match scheme.ends_with('=') {
-            true => scheme.to_string(),
-            false => format!("{scheme} "),
-        };
-        cases.push(header(
-            &format!("scheme: {scheme}"),
-            get("header:authorization"),
-            json!([["Authorization", format!("{front}{p}")]]),
-        ));
-    }
-    for scheme in REFUSED_SCHEMES {
-        let upper = scheme.to_ascii_uppercase();
-        let mut title = scheme.to_string();
-        if let Some(first) = title.get_mut(..1) {
-            first.make_ascii_uppercase();
-        }
-        for written in [scheme.to_string(), upper, title] {
-            cases.push(header(
-                &format!("scheme: {written}"),
-                get("header:authorization"),
-                json!([["Authorization", format!("{written} {p}")]]),
-            ));
-        }
-    }
-    cases.push(header(
-        "scheme: a refused scheme in a header whose name holds the word authorization",
-        get("header:x-amz-authorization"),
-        json!([["X-Amz-Authorization", format!("Digest username=\"{p}\"")]]),
-    ));
-    cases.push(header(
-        "scheme: the word of a refused scheme in a header that carries no credentials",
-        get("header:x-note"),
-        json!([["X-Note", format!("basic {p}")]]),
-    ));
-    cases.push(header(
-        "scheme: a text outside ASCII in front of the value",
-        get("header:authorization"),
-        json!([["Authorization", format!("B\u{e9}arer {p}")]]),
-    ));
-
-    // Requests that are not the request of their envelope.
-    cases.extend([
-        header(
-            "send: the placeholder in two headers",
-            get("header:authorization"),
-            json!([["Authorization", format!("Bearer {p}")], ["X-Copy", p]]),
-        ),
-        header(
-            "send: the placeholder twice in its header",
-            get("header:authorization"),
-            json!([["Authorization", format!("Bearer {p} {p}")]]),
-        ),
-        header(
-            "send: the placeholder in another header than the one of the slot",
-            get("header:authorization"),
-            json!([["X-Api-Key", p]]),
-        ),
-        header(
-            "send: the placeholder in the name of a header",
-            get("header:authorization"),
-            json!([[format!("X-{p}"), "value"]]),
-        ),
-        header(
-            "send: no placeholder",
-            get("header:authorization"),
-            json!([]),
-        ),
-        header(
-            "send: the header of the slot twice",
-            get("header:authorization"),
-            json!([
-                ["Authorization", format!("Bearer {p}")],
-                ["authorization", "Bearer other"]
-            ]),
-        ),
-        header(
-            "send: the header of the slot under a name written with an underscore",
-            get("header:x-api-key"),
-            json!([["X_Api_Key", p]]),
-        ),
-        header(
-            "send: the placeholder behind other characters of a word",
-            get("header:authorization"),
-            json!([["Authorization", format!("Bearer abc{p}")]]),
-        ),
-        header(
-            "send: the placeholder behind a character that is none of blank, =, : and \"",
-            get("header:authorization"),
-            json!([["Authorization", format!("Bearer %{p}")]]),
-        ),
-        header(
-            "send: a header name that is no token",
-            get("header:authorization"),
-            json!([["Authorization", format!("Bearer {p}")], ["Bad Name", "x"]]),
-        ),
-        header(
-            "send: a header value with a line break",
-            get("header:authorization"),
-            json!([
-                ["Authorization", format!("Bearer {p}")],
-                ["X-A", "one\r\ntwo"]
-            ]),
-        ),
-        header(
-            "send: headers that are no list of pairs",
-            get("header:authorization"),
-            json!({"Authorization": format!("Bearer {p}")}),
-        ),
-        request_case(
-            "send: a form body without the type of a form",
-            post("form:client_secret", form_body.as_bytes()),
-            json!([["Content-Type", "text/plain"]]),
-            form_body.as_bytes(),
-            token,
-        ),
-        request_case(
-            "send: a form body without a content type",
-            post("form:client_secret", form_body.as_bytes()),
-            json!([]),
-            form_body.as_bytes(),
-            token,
-        ),
-        request_case(
-            "send: a form body under a content encoding",
-            post("form:client_secret", form_body.as_bytes()),
-            json!([form_type(), ["Content-Encoding", "gzip"]]),
-            form_body.as_bytes(),
-            token,
-        ),
-        request_case(
-            "send: a form body in another character encoding",
-            post("form:client_secret", form_body.as_bytes()),
-            json!([[
-                "Content-Type",
-                "application/x-www-form-urlencoded; charset=euc-kr"
-            ]]),
-            form_body.as_bytes(),
-            token,
-        ),
-        request_case(
-            "send: two content types",
-            post("form:client_secret", form_body.as_bytes()),
-            json!([form_type(), json_type()]),
-            form_body.as_bytes(),
-            token,
-        ),
-        {
-            let body = format!("client_secret=x{p}");
-            request_case(
-                "send: the placeholder is not the whole value of the form field",
-                post("form:client_secret", body.as_bytes()),
-                json!([form_type()]),
-                body.as_bytes(),
-                token,
-            )
-        },
-        {
-            let body = format!("other={p}");
-            request_case(
-                "send: the placeholder in another form field",
-                post("form:client_secret", body.as_bytes()),
-                json!([form_type()]),
-                body.as_bytes(),
-                token,
-            )
-        },
-        request_case(
-            "send: a JSON body without the type of JSON",
-            post("json:auth.token", json_body.as_bytes()),
-            json!([form_type()]),
-            json_body.as_bytes(),
-            token,
-        ),
-        {
-            let body = format!(r#"{{"auth":{{"token":"x","token":"{p}"}}}}"#);
-            request_case(
-                "send: the member of the slot named twice",
-                post("json:auth.token", body.as_bytes()),
-                json!([json_type()]),
-                body.as_bytes(),
-                token,
-            )
-        },
-        {
-            let body = format!(r#"{{"auth":{{}},"auth":{{"token":"{p}"}}}}"#);
-            request_case(
-                "send: an object on the way to the member named twice",
-                post("json:auth.token", body.as_bytes()),
-                json!([json_type()]),
-                body.as_bytes(),
-                token,
-            )
-        },
-        {
-            let body = format!(r#"{{"auth":{{"token":"Bearer {p}"}}}}"#);
-            request_case(
-                "send: the placeholder is not the whole content of the string",
-                post("json:auth.token", body.as_bytes()),
-                json!([json_type()]),
-                body.as_bytes(),
-                token,
-            )
-        },
-        {
-            let body = format!(r#"{{"auth":{{"token":["{p}"]}}}}"#);
-            request_case(
-                "send: the member of the slot is no string",
-                post("json:auth.token", body.as_bytes()),
-                json!([json_type()]),
-                body.as_bytes(),
-                token,
-            )
-        },
-        {
-            let body = format!(r#"{{"auth":{{"other":"{p}"}}}}"#);
-            request_case(
-                "send: the placeholder in another member",
-                post("json:auth.token", body.as_bytes()),
-                json!([json_type()]),
-                body.as_bytes(),
-                token,
-            )
-        },
-        {
-            let body = format!(r#"{{"auth":{{"token":"{p}"}}}} trailing"#);
-            request_case(
-                "send: a body that is no JSON document",
-                post("json:auth.token", body.as_bytes()),
-                json!([json_type()]),
-                body.as_bytes(),
-                token,
-            )
-        },
-        request_case(
-            "send: the placeholder as the other half of the credentials",
-            get("basic:password"),
-            json!([["Authorization", basic(format!("{p}:password"))]]),
-            b"",
-            "pass-word-value",
-        ),
-        request_case(
-            "send: the placeholder inside a half of the credentials",
-            get("basic:password"),
-            json!([["Authorization", basic(format!("account:x{p}"))]]),
-            b"",
-            "pass-word-value",
-        ),
-        request_case(
-            "send: credentials without a colon",
-            get("basic:password"),
-            json!([["Authorization", basic(p.to_string())]]),
-            b"",
-            "pass-word-value",
-        ),
-        request_case(
-            "send: credentials in base64 without its padding",
-            get("basic:password"),
-            json!([[
-                "Authorization",
-                format!(
-                    "Basic {}",
-                    STANDARD.encode(format!("user1:{p}")).trim_end_matches('=')
-                )
-            ]]),
-            b"",
-            "pass-word-value",
-        ),
-        request_case(
-            "send: credentials in the base64 alphabet of URLs",
-            get("basic:password"),
-            json!([[
-                "Authorization",
-                format!("Basic {}", b64u(format!("us>r?:{p}").as_bytes()))
-            ]]),
-            b"",
-            "pass-word-value",
-        ),
-        request_case(
-            "send: two authorization headers",
-            get("basic:password"),
-            json!([
-                ["Authorization", basic(format!("account:{p}"))],
-                ["Authorization", "Bearer other"]
-            ]),
-            b"",
-            "pass-word-value",
-        ),
-        request_case(
-            "send: another scheme than Basic",
-            get("basic:password"),
-            json!([[
-                "Authorization",
-                format!("Bearer {}", STANDARD.encode(format!("account:{p}")))
-            ]]),
-            b"",
-            "pass-word-value",
-        ),
-        request_case(
-            "send: the placeholder as it stands next to the credentials",
-            get("basic:password"),
-            json!([
-                ["Authorization", basic(format!("account:{p}"))],
-                ["X-Copy", p]
-            ]),
-            b"",
-            "pass-word-value",
-        ),
-    ]);
-
-    // The body of the call is another body than the one the envelope names.
-    {
-        let stated = br#"{"n":1}"#;
-        let mut case = request_case(
-            "send: another body than the one the envelope names",
-            request_object("PUT", "/v1/items/1", "", "header:authorization", stated),
-            json!([["Authorization", format!("Bearer {p}")], json_type()]),
-            br#"{"n":2}"#,
-            token,
-        );
-        case["note"] = json!("body is the body of the call; body_sha256 of the request is the SHA-256 of another body of the same length");
-        cases.push(case);
-    }
-
-    // Values that cannot be put into the slot of the request.
-    cases.extend([
-        request_case(
-            "value: 8 bytes are sent",
-            get("header:authorization"),
-            bearer(),
-            b"",
-            "12345678",
-        ),
-        request_case(
-            "value: shorter than 8 bytes",
-            get("header:authorization"),
-            bearer(),
-            b"",
-            "1234567",
-        ),
-        request_case(
-            "value: shorter than 8 bytes without the white space at its ends",
-            get("header:authorization"),
-            bearer(),
-            b"",
-            "  \t1234567\u{feff}\n",
-        ),
-        request_case(
-            "value: a line break for a header",
-            get("header:authorization"),
-            bearer(),
-            b"",
-            "line one\nline two",
-        ),
-        request_case(
-            "value: a colon for the user-id of HTTP Basic",
-            get("basic:user"),
-            json!([["Authorization", basic(format!("{p}:x"))]]),
-            b"",
-            "user:name-value",
-        ),
-        request_case(
-            "value: a control character for the password of HTTP Basic",
-            get("basic:password"),
-            json!([["Authorization", basic(format!("account:{p}"))]]),
-            b"",
-            "pass\u{7f}word-value",
-        ),
-    ]);
-    // Request objects that do not have their form.
-    let object = |name: &str, change: &dyn Fn(&mut Value)| {
-        let mut request = get("header:authorization");
-        change(&mut request);
-        request_case(name, request, bearer(), b"", token)
-    };
-    cases.extend([
-        object("request: the slot field", &|request| {
-            request["slot"] = json!("field")
-        }),
-        object("request: a slot that is none", &|request| {
-            request["slot"] = json!("cookie:session")
-        }),
-        object("request: a method that is none", &|request| {
-            request["method"] = json!("TRACE")
-        }),
-        object("request: a method in lower case", &|request| {
-            request["method"] = json!("get")
-        }),
-        object("request: a host in upper case", &|request| {
-            request["host"] = json!("API.example.com")
-        }),
-        object("request: a host with a port", &|request| {
-            request["host"] = json!("api.example.com:8443")
-        }),
-        object("request: an address in the place of a host", &|request| {
-            request["host"] = json!("10.0.0.1")
-        }),
-        object("request: a path without its slash", &|request| {
-            request["path"] = json!("v1/models")
-        }),
-        object("request: a path with a question mark", &|request| {
-            request["path"] = json!("/v1/models?x=1")
-        }),
-        object("request: a path with a blank", &|request| {
-            request["path"] = json!("/v1/my models")
-        }),
-        object("request: a path outside ASCII", &|request| {
-            request["path"] = json!("/v1/\u{d55c}")
-        }),
-        object("request: a query with a fragment", &|request| {
-            request["query"] = json!("a=1#b")
-        }),
-        object("request: a path above 8,192 bytes", &|request| {
-            request["path"] = json!(format!("/{}", "a".repeat(8_192)))
-        }),
-        object("request: a placeholder of 15 characters", &|request| {
-            request["placeholder"] = json!("A".repeat(15))
-        }),
-        object(
-            "request: a placeholder with a character outside its alphabet",
-            &|request| request["placeholder"] = json!("PICKLE.PLACEHOLDER.3f9a1c"),
-        ),
-        object(
-            "request: the placeholder of a header slot in the path",
-            &|request| request["path"] = json!(format!("/v1/{p}")),
-        ),
-        object(
-            "request: the placeholder of a header slot in the query",
-            &|request| request["query"] = json!(format!("key={p}")),
-        ),
-        object("request: a body above 64 MiB", &|request| {
-            request["body_bytes"] = json!(67_108_865u64);
-            request["body_sha256"] = json!(sha256_hex(b"x"));
-        }),
-        object("request: a body without its SHA-256", &|request| {
-            request["body_bytes"] = json!(1)
-        }),
-        object("request: a SHA-256 without a body", &|request| {
-            request["body_sha256"] = json!(sha256_hex(b"x"))
-        }),
-        object("request: a SHA-256 in upper case", &|request| {
-            request["body_bytes"] = json!(1);
-            request["body_sha256"] = json!(sha256_hex(b"x").to_ascii_uppercase());
-        }),
-        object("request: no query", &|request| {
-            request
-                .as_object_mut()
-                .expect("a request is an object")
-                .remove("query");
-        }),
-    ]);
-    let address = |name: &str, path: String, query: String, slot: &str| {
-        request_case(
-            name,
-            request_object("GET", &path, &query, slot, b""),
-            json!([]),
-            b"",
-            token,
-        )
-    };
-    cases.extend([
-        address("request: a path slot without the placeholder", "/v1/keys".to_string(), String::new(), "path"),
-        address("request: the placeholder twice in the path", format!("/v1/{p}/{p}"), String::new(), "path"),
-        address("request: the placeholder of a path slot in the query as well", format!("/v1/{p}"), format!("key={p}"), "path"),
-        address("request: the placeholder behind a percent sign", format!("/v1/%{p}"), String::new(), "path"),
-        address("request: the placeholder behind a percent sign and one digit", format!("/v1/%4{p}"), String::new(), "path"),
-        address("request: the placeholder behind an encoded percent sign", format!("/v1/%25{p}"), String::new(), "path"),
-        address("request: the placeholder behind a percent sign encoded three times", format!("/v1/%252525{p}"), String::new(), "path"),
-        address("request: the placeholder behind a percent sign and one digit, the percent sign encoded three times", format!("/v1/%2525252{p}"), String::new(), "path"),
-        address("a percent sign encoded four times is read no further", format!("/v1/%25252525{p}"), String::new(), "path"),
-        address("the placeholder behind a whole percent escape", format!("/v1/%41{p}"), String::new(), "path"),
-        address("request: the placeholder is not the whole value of the parameter", "/v1".to_string(), format!("api_key=x{p}"), "query:api_key"),
-        address("request: the placeholder in another parameter", "/v1".to_string(), format!("other={p}"), "query:api_key"),
-        address("request: the placeholder in two parameters", "/v1".to_string(), format!("api_key={p}&again={p}"), "query:api_key"),
-        address("the parameter of the slot twice, the placeholder the whole value of one of the two", "/v1".to_string(), format!("api_key=x&api_key={p}"), "query:api_key"),
-        address("request: the placeholder of a query slot in the path as well", format!("/v1/{p}"), format!("api_key={p}"), "query:api_key"),
-    ]);
-
-    json!({
-        "node_sign_seed": b64u(&fixed("send node sign seed")),
-        "node_seal_private": b64u(&fixed("send node seal private")),
-        "host": HOST,
-        "placeholder": PLACEHOLDER,
-        "dropped_headers": DROPPED_HEADERS,
-        "refused_headers": REFUSED_HEADERS,
-        "refused_schemes": REFUSED_SCHEMES,
-        "cases": cases,
-    })
-}
-
-fn vault_send_section() -> Value {
-    let (keys, binding) = send_node();
-    let node = keys.node();
-    let nonce: [u8; 16] = fixed_prefix("send nonce");
-    let hpke_seed = fixed("send hpke seed");
-    let request = request_object(
-        "POST",
-        "/v1/chat/completions",
-        "",
-        "header:authorization",
-        br#"{"model":"example"}"#,
-    );
-    let bound = BoundRequest::from_value(&request).expect("the request of a case has its form");
-    let value = "sk-example-secret-value";
-    let envelope = seal_send(
-        &binding,
-        TIME_MS,
-        &nonce,
-        USER_ID,
-        &Secret::new(value.to_string()),
-        &bound,
-        &hpke_seed,
-    )
-    .expect("the envelope of a case is made");
-    let send = open_send(&keys, &envelope).expect("the envelope of a case opens");
-    assert_eq!(send.request(), &bound);
-    let bytes = |envelope: &Value, key: &str| {
-        b64u_decode(envelope[key].as_str().unwrap_or_default()).expect("base64url")
-    };
-    let payload = keys
-        .open(
-            &bytes(&envelope, "enc"),
-            purpose::VAULT_SEND.as_bytes(),
-            node.as_bytes(),
-            &bytes(&envelope, "ct"),
-        )
-        .expect("the envelope of a case opens");
-
-    // Envelopes a node of the send role does not take. An envelope has no signature, so the
-    // cases are sealed here with a payload of the wrong form.
-    let other = receiving_node_keys();
-    let sealed_payload = |change: &dyn Fn(&mut Value)| {
-        let mut body: Value =
-            serde_json::from_slice(payload.expose_secret()).expect("a payload is JSON");
-        change(&mut body);
-        let (enc, ct) = hpke_seal(
-            &keys.seal_public(),
-            purpose::VAULT_SEND.as_bytes(),
-            node.as_bytes(),
-            &to_json(&body),
-            &fixed("refused send hpke seed"),
-        )
-        .expect("the envelope of a case is sealed");
-        json!({"v": VERSION, "to": node, "enc": b64u(&enc), "ct": b64u(&ct)})
-    };
-    let refused = |name: &str, envelope: Value| {
-        let error = open_send(&keys, &envelope).expect_err("a refused envelope does not open");
-        json!({"name": name, "envelope": envelope, "code": code(error)})
-    };
-    let mut earlier = envelope.clone();
-    earlier["v"] = json!(3);
-    let mut renamed = envelope.clone();
-    renamed["to"] = json!(other.node());
-    let mut cut = envelope.clone();
-    cut["ct"] = json!(b64u(&[0u8; 48]));
-    let refused: Vec<Value> = vec![
-        refused("another version of the envelope", earlier),
-        refused("an envelope for another node", renamed),
-        refused("a ciphertext that is not the one of this envelope", cut),
-        refused(
-            "another version of the payload",
-            sealed_payload(&|body| body["v"] = json!(3)),
-        ),
-        refused(
-            "a payload of another type",
-            sealed_payload(&|body| body["type"] = json!("transfer")),
-        ),
-        refused(
-            "a payload for another node inside an envelope of this node",
-            sealed_payload(&|body| body["to"] = json!(other.node())),
-        ),
-        refused(
-            "a nonce of 15 bytes",
-            sealed_payload(&|body| body["nonce"] = json!(b64u(&[1u8; 15]))),
-        ),
-        refused(
-            "a value shorter than 8 bytes",
-            sealed_payload(&|body| body["value"] = json!("1234567")),
-        ),
-        refused(
-            "a request for an input field of a web page",
-            sealed_payload(&|body| body["request"]["slot"] = json!("field")),
-        ),
-        refused(
-            "a time that is no integer",
-            sealed_payload(&|body| body["not_after_ms"] = json!("soon")),
-        ),
-    ];
-
-    json!({
-        "node_sign_seed": b64u(&fixed("send node sign seed")),
-        "node_seal_private": b64u(&fixed("send node seal private")),
-        "node": node,
-        "node_seal": b64u(&keys.seal_public()),
-        "binding_text": text(&binding.to_bytes()),
-        "time_ms": TIME_MS,
-        "not_after_ms": send.not_after_ms(),
-        "nonce": b64u(&nonce),
-        "user_id": USER_ID,
-        "value_text": value,
-        "request": request,
-        "hpke_seed": b64u(&hpke_seed),
-        "payload_text": text(payload.expose_secret()),
-        "info_text": purpose::VAULT_SEND,
-        "aad_text": node,
-        "envelope": envelope,
-        "refused": refused,
-    })
-}
-
 fn one_time_section() -> Value {
-    let stated = one_time_object(
-        "one-time value id",
-        json!("any"),
-        json!(["field"]),
-        "900101-1234567",
-    );
+    let stated = one_time_object("one-time value id", json!("any"), "900101-1234567");
     let changed = |name: &str, change: &dyn Fn(&mut Value)| {
         let mut value = stated.clone();
         change(&mut value);
         json!({"name": name, "one_time": value, "valid": OneTime::from_value(&value).is_ok()})
     };
     let cases: Vec<Value> = vec![
-        changed("a value that may go to every host", &|_| {}),
+        changed("a value that may go to every place", &|_| {}),
         changed("a value for the pages of one site", &|value| {
             value["sites"] = json!(["gov.example"])
         }),
-        changed("a value that is put into requests", &|value| {
-            value["sites"] = json!(["api.example.com"]);
-            value["slots"] = json!(["header:authorization"]);
+        changed("a value for the calls to one phone number", &|value| {
+            value["sites"] = json!(["tel:+8215881234"])
         }),
-        changed("refused: every host with a place of a request", &|value| {
-            value["slots"] = json!(["path"])
+        changed("refused: no sites", &|value| {
+            value
+                .as_object_mut()
+                .expect("a one-time value is an object")
+                .remove("sites");
+        }),
+        changed("refused: sites that name a place twice", &|value| {
+            value["sites"] = json!(["gov.example", "gov.example"])
         }),
         changed("refused: an id of 15 bytes", &|value| {
             value["id"] = json!(b64u(&[1u8; 15]))
@@ -3554,8 +2431,6 @@ fn vectors() -> Value {
         "vault_reach": vault_reach_section(),
         "vault_release": vault_release_section(),
         "vault_totp": vault_totp_section(),
-        "vault_request": vault_request_section(),
-        "vault_send": vault_send_section(),
         "one_time": one_time_section(),
     })
 }

@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use credential_enclave_protocol::binding::{Env, LogStore, Role};
+use credential_enclave_protocol::binding::{Env, LogStore};
 use credential_enclave_protocol::definitions::Definitions;
 use credential_enclave_protocol::encoding::{hex, read_strict_json};
 use credential_enclave_protocol::release::{
@@ -70,12 +70,7 @@ fn trust() -> Result<Trust, End> {
 /// Runs a command.
 pub fn run(command: &Command) -> End {
     let ended = match command {
-        Command::Node {
-            material,
-            env,
-            log,
-            roles,
-        } => node(material, *env, log, roles),
+        Command::Node { material, env, log } => node(material, *env, log),
         Command::Proof {
             proof,
             kind,
@@ -100,7 +95,7 @@ fn line(report: &mut String, name: &str, value: &str) {
     let _ = writeln!(report, "{name:<20}{value}");
 }
 
-fn node(material: &str, env: Env, log: &LogStore, roles: &[Role]) -> Result<End, End> {
+fn node(material: &str, env: Env, log: &LogStore) -> Result<End, End> {
     let material = read_json(material)?;
     let trust = trust()?;
     let verifier = Verifier {
@@ -110,7 +105,7 @@ fn node(material: &str, env: Env, log: &LogStore, roles: &[Role]) -> Result<End,
         format: FORMAT,
         local: env == Env::Local,
     };
-    let examined = examine_node(&material, &verifier, roles);
+    let examined = examine_node(&material, &verifier);
     let mut report = String::new();
     for (condition, outcome) in &examined.outcomes {
         let result = match outcome {

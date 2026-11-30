@@ -927,12 +927,10 @@ impl Harness {
             .post("/v4/boot", harness.boot_values(setup.role, setup.slots))
             .await;
         assert_eq!(booted.status, 200, "{}", booted.json());
-        if setup.role.holds_delegations() {
-            let stored = harness
-                .post("/v4/log-store/credentials", harness.log_credentials())
-                .await;
-            assert_eq!(stored.status, 200, "{}", stored.json());
-        }
+        let stored = harness
+            .post("/v4/log-store/credentials", harness.log_credentials())
+            .await;
+        assert_eq!(stored.status, 200, "{}", stored.json());
         harness
     }
 

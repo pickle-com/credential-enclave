@@ -17,12 +17,11 @@
 //! certificate of that host. So a relay that resolved a name to another address would reach a
 //! server that cannot present the certificate of that host.
 //!
-//! The rule of the internet address keeps the network of the operator: a node of the send
-//! role sends a request to a host any account can name, and without the rule an account could
-//! reach a service that answers only inside that network. The rule is here and not in the node
-//! because a name is resolved outside the enclave. It is the same for every role: what a node
-//! of the call role and of the reserve role connects to (the log store, the hosts of a
-//! definition release, the mail service) resolves to internet addresses.
+//! The rule of the internet address keeps the network of the operator. What a node connects
+//! to (the log store, the hosts of a definition release, the mail service) resolves to
+//! internet addresses, so a name that resolves to an address inside that network is a name
+//! whose lookup was answered by somebody else. The rule is here and not in the node because a
+//! name is resolved outside the enclave.
 //!
 //! A development node (the env `local`) opens its connections itself, so its pod has no
 //! egress relay.

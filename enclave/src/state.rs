@@ -10,7 +10,6 @@
 //! | Refresh responses, signed-in IMAP connections | the times of `crate::api::refresh` and `crate::mail_sessions` |
 //! | Attestation documents that passed verification (1,024) and definition releases that passed verification (8) | least recently used first |
 //! | The credentials for the log store | replaced, or their time passed |
-//! | The numbers of used envelopes of a node of the send role | 60 seconds |
 //! | Counters | the node ends |
 //!
 //! Everything but the delegations has a lifetime or a bound of its count, so the memory of a
@@ -38,7 +37,6 @@ use crate::mail_sessions::MailSessions;
 use crate::oauth::{PkceVerifier, ProviderError};
 use crate::platform::{PlatformError, SharedPlatform};
 use crate::store::Store;
-use crate::vault::nonces::UsedNonces;
 use crate::vault::one_time::{Held, TRANSFER_WEIGHT};
 
 /// How long a node remembers a challenge it issued: 300 seconds. The operator domain cannot
@@ -1132,8 +1130,6 @@ pub struct Node {
     pub mail_sessions: Arc<MailSessions>,
     pub documents: VerifiedDocuments,
     pub definitions: DefinitionReleases,
-    /// The numbers of the envelopes a node of the send role used.
-    pub send_nonces: UsedNonces,
     pub counts: Counts,
     pub inbound: Inbound,
     /// The connections from callers the node holds at once.
@@ -1177,7 +1173,6 @@ impl Node {
             mail_sessions: Arc::new(MailSessions::default()),
             documents: VerifiedDocuments::default(),
             definitions: DefinitionReleases::default(),
-            send_nonces: UsedNonces::default(),
             counts: Counts::default(),
             inbound: Inbound::default(),
             inbound_connections,
@@ -1218,7 +1213,6 @@ impl Node {
         self.authorizations.sweep(now_ms);
         self.refreshes.sweep(now_ms);
         self.mail_sessions.sweep(now_ms);
-        self.send_nonces.sweep(now_ms);
         self.limits.sweep(now_ms);
         self.store.end_idle(now_ms);
         self.egress.provider_idle.end_idle(now_ms);
@@ -1268,21 +1262,13 @@ impl Node {
         self.filled.store(true, Ordering::SeqCst);
     }
 
-    /// Whether the node is ready: it received its boot values, it did not begin to end, and,
-    /// in the call role and in the reserve role, it holds credentials for the log store within
-    /// their time and heard that it took over the delegations of its accounts.
+    /// Whether the node is ready: it received its boot values, it did not begin to end, it
+    /// holds credentials for the log store within their time, and it heard that it took over
+    /// the delegations of its accounts.
     pub fn is_ready(&self) -> bool {
-        let Some(boot) = self.boot() else {
-            return false;
-        };
-        if self.is_closing() {
-            return false;
-        }
-        match boot.values.role {
-            Role::Send => true,
-            Role::Call | Role::Reserve => {
-                self.store.credentials_expires_ms(self.now_ms()) > 0 && self.is_filled()
-            }
-        }
+        self.boot().is_some()
+            && !self.is_closing()
+            && self.store.credentials_expires_ms(self.now_ms()) > 0
+            && self.is_filled()
     }
 }

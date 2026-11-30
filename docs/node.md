@@ -32,7 +32,6 @@ binding, where a verifier reads it.
 | --- | --- |
 | `call` | holds delegations and takes the calls that use a credential |
 | `reserve` | holds delegations, hands them to a node of the role `call` that booted, and takes no call that uses a connection |
-| `send` | holds no user key. It takes a vault value another node sealed to it, with the one request the value is for, and sends that request |
 
 The delegation of an account is at three nodes: one of each of the pools `call-a`, `call-b` and
 `reserve`, which are in different availability zones. A node that boots takes the delegations
@@ -51,8 +50,7 @@ The host program makes these calls, and every role takes them:
 | `GET /v4/attestation` | `api/attestation.rs` | returns that attestation document |
 | `POST /v4/close` | `api/close.rs` | begins its planned end: it takes no new call that uses a credential and no new authorization, and finishes the ones in progress |
 
-The backend makes these calls about delegations and records, and the roles `call` and
-`reserve` take them:
+The backend makes these calls about delegations and records, and every role takes them:
 
 | Call | Module | What the node does |
 | --- | --- | --- |
@@ -79,9 +77,7 @@ makes one:
 | `POST /v4/forward`, `POST /v4/forward/batch` | `call` | `api/forward.rs`, `api/forward_batch.rs` | sends the request of the caller, with the token of a record, to an address the provider definitions name for that provider, and returns the response after it searched the response for the token |
 | `POST /v4/mail/verify`, `POST /v4/mail/read`, `POST /v4/mail/submit` | `call` | `api/mail.rs` | signs in to the mail service with the mail app password of a record, at the addresses of that service in the node source, and verifies the sign-in, reads mail or submits a mail |
 | `POST /v4/store` | `call` | `vault/store.rs` | encrypts a value the operator domain handed it under the user key and makes a credential record of it |
-| `POST /v4/vault/release` | `call` | `vault/release.rs` | hands out one value that is typed into a web page, or one code computed from a TOTP seed, sealed to a key the caller named for that call |
-| `POST /v4/vault/handoff` | `call` | `vault/handoff.rs` | seals one vault value, with the one request it is for, to a verified node of the role `send` |
-| `POST /v4/vault/send` | `send` | `vault/send.rs` | opens such a seal, writes the value into its place of that request, and sends the request to the host the value is bound to |
+| `POST /v4/vault/release` | `call` | `vault/release.rs` | hands out one vault value for the origin the caller states (a web page, a phone call or a command), or one code computed from a TOTP seed, sealed to a key the caller named for that call |
 
 A node answers a call its role does not take with `not_allowed`, before it reads the body.
 
@@ -199,23 +195,18 @@ POST /v4/revoke
 POST /v4/store
      {"user_id":"...","key_id":"...","kind":"vault_password","value":"...","context":"..."}
      {"user_id":"...","key_id":"...","kind":"vault_secret","name":"OPENAI_API_KEY",
-      "sites":["api.openai.com"],"slots":["header:authorization"],"value":"...","context":"..."}
+      "sites":"any","value":"...","context":"..."}
      {"user_id":"...","key_id":"...","kind":"app_password","username":"...","password":"...","context":"..."}
      -> {"record":{...},"log_item":"..."}
 
 POST /v4/vault/release
      {"user_id":"...","record":{...},"field":"password","origin":"https://host",
       "seal_to":"<b64u of 32 bytes>","context":"..."}
-     {"user_id":"...","one_time":{"key_id":"...","id":"..."},"field":"value","origin":"https://host",
+     {"user_id":"...","record":{...},"field":"value","origin":"shell",
+      "seal_to":"<b64u of 32 bytes>","context":"..."}
+     {"user_id":"...","one_time":{"key_id":"...","id":"..."},"field":"value","origin":"tel:+8215881234",
       "seal_to":"<b64u of 32 bytes>","context":"..."}
      -> {"sealed":{"enc":"<b64u of 32 bytes>","ct":"<b64u>"},"log_item":"..."}
-
-POST /v4/vault/handoff
-     {"user_id":"...","record":{...},"to":<verification material of a node of the role send>,
-      "request":{"method":"POST","host":"api.openai.com","path":"/v1/chat/completions","query":"",
-                 "slot":"header:authorization","placeholder":"...","body_bytes":0,"body_sha256":""},
-      "context":"..."}
-     -> {"envelope":{"v":4,"to":"<node>","enc":"<b64u>","ct":"<b64u>"},"log_item":"..."}
 
 POST /v4/vault/discard
      {"user_id":"...","key_id":"...","ids":["..."],"context":"..."}
@@ -226,8 +217,8 @@ POST /v4/vault/discard
 definitions name as public (the granted scope, the lifetime of the access token and the like).
 The tokens themselves are in `record`, encrypted.
 
-**Calls with a frame.** `forward`, `forward/batch`, the mail calls and `vault/send` carry a body
-of bytes beside their JSON, in a frame:
+**Calls with a frame.** `forward`, `forward/batch` and the mail calls carry a body of bytes
+beside their JSON, in a frame:
 
 ```text
 frame  = meta_len (unsigned 32-bit, big-endian) || meta (a UTF-8 JSON object of meta_len bytes) || payload (the rest)
@@ -255,11 +246,6 @@ POST /v4/forward/batch
                                         "headers":[["name","value"]],"body_bytes":0}]}
      meta of the answer:  {"results":[{"status":200,"headers":[["name","value"]],"body_bytes":0},
                                       {"error":"timeout","used":true}],"log_item":"..."}
-
-POST /v4/vault/send
-     meta of the request: {"envelope":{...},"headers":[["name","value"]],"timeout_ms":30000}
-     payload of the request: the body of the request, with the placeholder in the place of the value
-     answer: a stream whose meta is {"status":200,"headers":[["name","value"]]}
 
 POST /v4/mail/verify, POST /v4/mail/read, POST /v4/mail/submit
      meta of the request: {"user_id":"...","record":{...},"context":"...","request":{...}}
@@ -293,12 +279,16 @@ are:
 - **What the record states.** What the node verified itself: the time, the kind of the event,
   the provider, and the address the credential went to. A text the caller supplies about what
   the call is for is recorded as a statement of the operator, apart from those values.
-- **The address.** The caller does not choose where a credential goes. A token goes to the
-  addresses the provider definitions name, a mail app password to the addresses in the node
-  source, and a vault value to the host it is bound to.
-- **The response.** Before the node returns a response of a provider, of a host or of a mail
-  service, it searches the response for the credential the call used, in the forms a server
-  commonly writes it in, and withholds a response that holds it (`response_withheld`).
+- **The address.** The caller does not choose where a token or a mail app password goes. A
+  token goes to the addresses the provider definitions name, and a mail app password to the
+  addresses in the node source.
+- **The origin.** A vault value is handed out to the caller, for the origin the caller states:
+  the web page it is typed into, the phone call it is pressed on, or a command. The node
+  writes that origin into the record of the use, and hands out a value its user bound to
+  listed places only for an origin among them ([protocol.md](protocol.md)).
+- **The response.** Before the node returns a response of a provider or of a mail service, it
+  searches the response for the credential the call used, in the forms a server commonly
+  writes it in, and withholds a response that holds it (`response_withheld`).
 - **The plaintext.** No answer of a call holds an OAuth token, a mail app password or a TOTP
   seed. The types of every answer are in `enclave/src/api/responses.rs`, and the type that
   holds a secret cannot be serialized.

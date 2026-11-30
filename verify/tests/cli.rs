@@ -54,12 +54,6 @@ fn a_node_is_judged_by_its_material_and_the_values_of_the_verifier() {
             &format!("material-{index}.json"),
             case["material"].to_string().as_bytes(),
         );
-        let roles: Vec<&str> = case["roles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|role| role.as_str().unwrap())
-            .collect();
         let buckets = verifier["log"]["buckets"].to_string();
         let (status, output, _) = run(&[
             "node",
@@ -74,8 +68,6 @@ fn a_node_is_judged_by_its_material_and_the_values_of_the_verifier() {
             verifier["log"]["account"].as_str().unwrap(),
             "--log-buckets",
             &buckets,
-            "--role",
-            &roles.join(","),
         ]);
         let name = case["name"].as_str().unwrap();
         let condition = case["condition"].as_str().unwrap();
@@ -110,7 +102,7 @@ fn a_node_is_judged_by_its_material_and_the_values_of_the_verifier() {
             );
         }
     }
-    assert!(judged >= 4);
+    assert!(judged >= 3);
 }
 
 #[test]

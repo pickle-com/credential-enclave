@@ -1,13 +1,13 @@
 //! The arguments of the tool: one subcommand, its files and its options.
 
-use credential_enclave_protocol::binding::{Env, LogStore, Role};
+use credential_enclave_protocol::binding::{Env, LogStore};
 use credential_enclave_protocol::release::ReleaseKind;
 
 /// How the tool is called.
 pub const USAGE: &str = "\
 usage:
   credential-enclave-verify node MATERIAL --env ENV --log-name NAME --log-region REGION
-                                 --log-account ACCOUNT --log-buckets COUNT --role ROLE[,ROLE]
+                                 --log-account ACCOUNT --log-buckets COUNT
   credential-enclave-verify proof PROOF --kind KIND [--file FILE]
                                  [--operator-signature SIGNATURE --env ENV]
   credential-enclave-verify definitions FILE
@@ -21,7 +21,6 @@ usage:
   SIGNATURE  an operator signature: {\"v\":4,\"env\":...,\"key\":...,\"sig\":...}
   STATEMENT  the statement.json of a build of your own
   ENV        prod, dev, alpha or local
-  ROLE       call, reserve or send
 
 exit status: 0 verified, 1 not verified, 2 no verdict (the arguments or a file)";
 
@@ -33,7 +32,6 @@ pub enum Command {
         material: String,
         env: Env,
         log: LogStore,
-        roles: Vec<Role>,
     },
     /// Verify the proof of a release.
     Proof {
@@ -121,21 +119,8 @@ pub fn parse(arguments: &[String]) -> Result<Command, String> {
                 .map_err(|_| format!("{buckets} is no number of buckets"))?;
             let log = LogStore::new(&name, &region, &account, buckets)
                 .ok_or_else(|| "the four --log values are no log store".to_string())?;
-            let mut roles = Vec::new();
-            for text in words.required("role")?.split(',') {
-                let role = Role::parse(text)
-                    .ok_or_else(|| format!("{text} is no role: call, reserve or send"))?;
-                if !roles.contains(&role) {
-                    roles.push(role);
-                }
-            }
             let [material] = words.files()?;
-            Ok(Command::Node {
-                material,
-                env,
-                log,
-                roles,
-            })
+            Ok(Command::Node { material, env, log })
         }
         "proof" => {
             let kind = words.required("kind")?;

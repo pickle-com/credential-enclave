@@ -6,15 +6,13 @@
 //! time. A response that tells the node to go to another address is not followed, and a
 //! response is returned without decompression.
 //!
-//! Three kinds of requests leave through this module:
+//! Two kinds of requests leave through this module:
 //!
 //! - [`Egress::send_to_provider`]: a request with an OAuth token, a token request or a
 //!   revocation request. [`build_request`] is the one place where such a request is written.
 //!   It is addressed to a [`Destination`], which only a verified provider definition creates:
 //!   the host is one the address check of that definition passed, or the host of its token
 //!   address or of its revocation address.
-//! - [`Egress::send_to_bound_host`]: the request of a node of the send role that carries a
-//!   vault value. [`BoundRequest::build`] is the one place where such a request is written.
 //! - [`Egress::open_log_store`] and [`Egress::open_mail`]: the connection to the log store
 //!   (`crate::store`) and the connection to a mail service (`crate::mail`).
 //!
@@ -414,98 +412,6 @@ impl OutboundHeader {
     }
 }
 
-/// The body of the request that carries a vault value.
-pub enum BoundBody {
-    /// The body of the caller as it is: the value goes to another place of the request.
-    Plain(Bytes),
-    /// The body of the caller with the value in the place of the placeholder: the bytes in
-    /// front of the placeholder, the value in the form of its place, the bytes behind the
-    /// placeholder.
-    Spliced {
-        before: Bytes,
-        written: Secret<Vec<u8>>,
-        after: Bytes,
-    },
-}
-
-impl BoundBody {
-    /// The length of the body in bytes.
-    fn len(&self) -> usize {
-        match self {
-            BoundBody::Plain(bytes) => bytes.len(),
-            BoundBody::Spliced {
-                before,
-                written,
-                after,
-            } => before.len() + written.expose_secret().len() + after.len(),
-        }
-    }
-}
-
-/// The request of an opened envelope of `vault/send`, with the value at its place, ready to be
-/// sent. Only [`BoundRequest::build`] creates one.
-pub struct BoundRequest {
-    host: String,
-    request: Request<OnceBody>,
-}
-
-impl BoundRequest {
-    /// Writes the request of an opened envelope: the one place where a vault value is written
-    /// into a request. `host` and `method` are those of the envelope, `target` is the request
-    /// target in origin form, `headers` the headers after `Host` and `Content-Length`, and each
-    /// of the three may hold the value. The request carries `Connection: close` as its last
-    /// header.
-    ///
-    /// A target or a header that cannot be expressed in HTTP/1.1 is [`EgressError::Invalid`].
-    pub fn build(
-        host: &str,
-        method: &str,
-        target: &Secret<String>,
-        headers: &[OutboundHeader],
-        body: &BoundBody,
-    ) -> Result<BoundRequest, EgressError> {
-        let method = Method::from_bytes(method.as_bytes()).map_err(|_| EgressError::Invalid)?;
-        let target: Uri = target
-            .expose_secret()
-            .parse()
-            .map_err(|_| EgressError::Invalid)?;
-        if target.scheme().is_some() || target.authority().is_some() || target.path().is_empty() {
-            return Err(EgressError::Invalid);
-        }
-        let body_length = body.len();
-        let sends_length =
-            body_length > 0 || matches!(method, Method::POST | Method::PUT | Method::PATCH);
-        let mut builder = Request::builder().method(method).uri(target).header(
-            HOST,
-            HeaderValue::from_str(host).map_err(|_| EgressError::Invalid)?,
-        );
-        if sends_length {
-            builder = builder.header(CONTENT_LENGTH, body_length);
-        }
-        for header in headers {
-            builder = builder.header(header_name(header)?, header_value(header)?);
-        }
-        builder = builder.header(CONNECTION, HeaderValue::from_static("close"));
-        let body = match body {
-            BoundBody::Plain(bytes) => OnceBody::new(bytes.clone()),
-            BoundBody::Spliced {
-                before,
-                written,
-                after,
-            } => OnceBody::of([
-                before.clone(),
-                Bytes::copy_from_slice(written.expose_secret()),
-                after.clone(),
-            ]),
-        };
-        let request = builder.body(body).map_err(|_| EgressError::Invalid)?;
-        Ok(BoundRequest {
-            host: host.to_string(),
-            request,
-        })
-    }
-}
-
 fn header_name(header: &OutboundHeader) -> Result<HeaderName, EgressError> {
     HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| EgressError::Invalid)
 }
@@ -526,20 +432,13 @@ fn header_value(header: &OutboundHeader) -> Result<HeaderValue, EgressError> {
     }
 }
 
-/// A request body the node holds whole. It is sent in the runs of bytes it is made of: one
-/// run for a body of the caller or a body the node assembled, three for a body of the caller
-/// that a vault value was written into.
-pub(crate) struct OnceBody([Option<Bytes>; 3]);
+/// A request body the node holds whole: a body of the caller or a body the node assembled.
+pub(crate) struct OnceBody(Option<Bytes>);
 
 impl OnceBody {
     /// A body of these bytes. No bytes are no body.
     pub(crate) fn new(bytes: Bytes) -> OnceBody {
-        OnceBody::of([bytes, Bytes::new(), Bytes::new()])
-    }
-
-    /// A body of these runs of bytes, one after another. An empty run is left out.
-    fn of(runs: [Bytes; 3]) -> OnceBody {
-        OnceBody(runs.map(|run| (!run.is_empty()).then_some(run)))
+        OnceBody((!bytes.is_empty()).then_some(bytes))
     }
 }
 
@@ -551,17 +450,15 @@ impl Body for OnceBody {
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        let next = self.0.iter_mut().find_map(Option::take);
-        Poll::Ready(next.map(|bytes| Ok(Frame::data(bytes))))
+        Poll::Ready(self.0.take().map(|bytes| Ok(Frame::data(bytes))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.0.iter().all(Option::is_none)
+        self.0.is_none()
     }
 
     fn size_hint(&self) -> SizeHint {
-        let length: usize = self.0.iter().flatten().map(Bytes::len).sum();
-        SizeHint::with_exact(length as u64)
+        SizeHint::with_exact(self.0.as_ref().map_or(0, Bytes::len) as u64)
     }
 }
 
@@ -1151,32 +1048,6 @@ impl Egress {
             now_ms,
         });
         Exchange::of(response, sender, keep, account.is_some())
-    }
-
-    /// Sends the request of an opened envelope of `vault/send` to the host the envelope names
-    /// and returns the response head.
-    ///
-    /// The request goes over a connection of its own, which carries no other request: the
-    /// node opens it for this request, says `Connection: close` in it, and drops it when the
-    /// response has ended. The request is sent once: one envelope stands for one request. A
-    /// failed attempt to open the connection is repeated within half of `budget`: no byte of
-    /// the request is written before the connection is open.
-    pub async fn send_to_bound_host(
-        &self,
-        platform: &dyn DynPlatform,
-        request: BoundRequest,
-        budget: Duration,
-    ) -> Result<Exchange, EgressError> {
-        let outcome = async {
-            let mut sender = self.open(platform, &request.host, budget).await?;
-            let response = sender
-                .send_request(request.request)
-                .await
-                .map_err(|_| EgressError::Unreachable)?;
-            Exchange::of(response, sender, None, true)
-        }
-        .await;
-        self.counted(outcome)
     }
 }
 

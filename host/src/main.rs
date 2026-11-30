@@ -16,8 +16,7 @@
 //! 3. relays the outbound connections of an enclave, vsock port 8443, to internet addresses
 //!    (`egress`);
 //! 4. gives the node its boot values once it answers (`boot`), and from then on the
-//!    credentials of the log store when the node is of the role `call` or `reserve`
-//!    (`credentials`);
+//!    credentials of the log store (`credentials`);
 //! 5. relays TCP `0.0.0.0:8080` to the listener of the node (`relay`): vsock `16:8080` of an
 //!    enclave, TCP `127.0.0.1:8081` of a development node;
 //! 6. answers the probes of the pod and the metrics on TCP 9091 (`status`);
@@ -29,11 +28,11 @@
 //!
 //! | Variable | Meaning |
 //! | --- | --- |
-//! | `CREDENTIAL_ENCLAVE_ENV`, `CREDENTIAL_ENCLAVE_ROLE` | the env (`prod`, `dev`, `alpha` or `local`) and the role (`call`, `reserve` or `send`) of the boot values |
+//! | `CREDENTIAL_ENCLAVE_ENV`, `CREDENTIAL_ENCLAVE_ROLE` | the env (`prod`, `dev`, `alpha` or `local`) and the role (`call` or `reserve`) of the boot values |
 //! | `CREDENTIAL_ENCLAVE_LOG_NAME`, `CREDENTIAL_ENCLAVE_LOG_REGION`, `CREDENTIAL_ENCLAVE_LOG_ACCOUNT`, `CREDENTIAL_ENCLAVE_LOG_BUCKETS` | the log store of the boot values |
 //! | `CREDENTIAL_ENCLAVE_SLOTS` | `slots` of the boot values: the calls that use a credential the node handles at once |
 //! | `CREDENTIAL_ENCLAVE_CPU_COUNT`, `CREDENTIAL_ENCLAVE_MEMORY_MIB` | the vCPUs and the memory (MiB) of the enclave. Read when the env is not `local` |
-//! | `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_REGION` | the IAM role the credentials of the log store are fetched for, the file of the token of the service account of the pod, and the region of AWS STS. Read when the env is not `local` and the role is `call` or `reserve` |
+//! | `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_REGION` | the IAM role the credentials of the log store are fetched for, the file of the token of the service account of the pod, and the region of AWS STS. Read when the env is not `local` |
 //! | `CREDENTIAL_ENCLAVE_LOG_ENDPOINT`, `CREDENTIAL_ENCLAVE_LOG_ACCESS_KEY_ID`, `CREDENTIAL_ENCLAVE_LOG_SECRET_ACCESS_KEY` | the address of the store of the env `local` and the key the requests to that store are signed with. Read when the env is `local` |
 //!
 //! The size of a node (its vCPUs, its memory and its `slots`) is a value of the environment
@@ -118,9 +117,8 @@ struct Settings {
     /// The vCPUs and the memory (MiB) of the enclave. `None` in the env `local`, whose node is
     /// a child process.
     enclave: Option<(u32, u32)>,
-    /// Where the credentials of the log store come from. `None` for a node of the role
-    /// `send`, which writes no record.
-    credentials: Option<Arc<dyn Source>>,
+    /// Where the credentials of the log store come from.
+    credentials: Arc<dyn Source>,
 }
 
 /// A decimal number without a sign and without a leading zero, from `least` to `most`.
@@ -168,7 +166,7 @@ fn settings(variable: &dyn Fn(&str) -> Option<String>) -> Result<Settings, &'sta
         matches!(value, "prod" | "dev" | "alpha" | "local")
     })?;
     let role = read("CREDENTIAL_ENCLAVE_ROLE", &|value| {
-        matches!(value, "call" | "reserve" | "send")
+        matches!(value, "call" | "reserve")
     })?;
     let log = LogStore {
         name: read("CREDENTIAL_ENCLAVE_LOG_NAME", &|value| {
@@ -184,22 +182,18 @@ fn settings(variable: &dyn Fn(&str) -> Option<String>) -> Result<Settings, &'sta
     };
     let slots = count("CREDENTIAL_ENCLAVE_SLOTS", 1, 65_536)?;
     let local = env == "local";
-    let holds_delegations = role != "send";
-    let (enclave, log_endpoint, credentials): (_, _, Option<Arc<dyn Source>>) = match local {
+    let (enclave, log_endpoint, credentials): (_, _, Arc<dyn Source>) = match local {
         false => {
             let cpu_count = count("CREDENTIAL_ENCLAVE_CPU_COUNT", 1, 1_024)?;
             let memory_mib = count("CREDENTIAL_ENCLAVE_MEMORY_MIB", 1, 16_777_216)?;
             let size = u32::try_from(cpu_count)
                 .ok()
                 .zip(u32::try_from(memory_mib).ok());
-            let credentials: Option<Arc<dyn Source>> = match holds_delegations {
-                true => Some(Arc::new(WebIdentity {
-                    role_arn: read("AWS_ROLE_ARN", &is_plain_text)?,
-                    token_file: read("AWS_WEB_IDENTITY_TOKEN_FILE", &|value| !value.is_empty())?,
-                    region: read("AWS_REGION", &|value| is_plain_name(value, 5, 32))?,
-                })),
-                false => None,
-            };
+            let credentials: Arc<dyn Source> = Arc::new(WebIdentity {
+                role_arn: read("AWS_ROLE_ARN", &is_plain_text)?,
+                token_file: read("AWS_WEB_IDENTITY_TOKEN_FILE", &|value| !value.is_empty())?,
+                region: read("AWS_REGION", &|value| is_plain_name(value, 5, 32))?,
+            });
             (size, None, credentials)
         }
         true => {
@@ -214,10 +208,7 @@ fn settings(variable: &dyn Fn(&str) -> Option<String>) -> Result<Settings, &'sta
                     &is_plain_text,
                 )?,
             };
-            let credentials: Option<Arc<dyn Source>> = match holds_delegations {
-                true => Some(Arc::new(key)),
-                false => None,
-            };
+            let credentials: Arc<dyn Source> = Arc::new(key);
             (None, Some(endpoint), credentials)
         }
     };
@@ -462,13 +453,11 @@ async fn run(settings: Settings) -> Result<(), String> {
         Some(Ok(identifier)) => log(&format!("boot: the node {identifier} took its boot values")),
     }
 
-    if let Some(source) = credentials {
-        tokio::spawn(vital(credentials::keep_supplied(
-            node.clone(),
-            source,
-            now_ms,
-        )));
-    }
+    tokio::spawn(vital(credentials::keep_supplied(
+        node.clone(),
+        credentials,
+        now_ms,
+    )));
     // The planned termination closes the door of the inbound relay before the node ends.
     let (inbound_door, door_order) = relay::inbound_door();
     tokio::spawn(vital(relay::serve(
@@ -609,33 +598,20 @@ mod tests {
     fn the_settings_of_an_enclave_hold_its_size_and_the_role_of_its_service_account() {
         let settings = read(&prod_call()).ok().unwrap();
         assert_eq!(settings.enclave, Some((2, 4096)));
-        assert!(settings.credentials.is_some());
         assert_eq!(
             String::from_utf8(settings.values.body()).unwrap(),
             r#"{"env":"prod","role":"call","log":{"name":"character-credential-log-prod","region":"us-west-2","account":"000000000000","buckets":1024},"slots":512}"#
         );
-        // A node of the role send writes no record: its pod reads no role of AWS and gets no
-        // credentials.
-        let mut send = prod_call();
-        send.insert("CREDENTIAL_ENCLAVE_ROLE", "send");
-        for name in ["AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_REGION"] {
-            send.remove(name);
-        }
-        let settings = read(&send).ok().unwrap();
-        assert!(settings.credentials.is_none());
-        assert_eq!(settings.values.role, "send");
     }
 
     #[test]
     fn the_settings_of_the_env_local_hold_the_store_and_no_enclave() {
         let settings = read(&local("reserve")).ok().unwrap();
         assert_eq!(settings.enclave, None);
-        assert!(settings.credentials.is_some());
         assert_eq!(
             settings.values.log_endpoint.as_deref(),
             Some("http://credential-log-store.character.svc.cluster.local:9000")
         );
-        assert!(read(&local("send")).ok().unwrap().credentials.is_none());
     }
 
     #[test]
@@ -657,6 +633,7 @@ mod tests {
             ("CREDENTIAL_ENCLAVE_ENV", "staging"),
             ("CREDENTIAL_ENCLAVE_ENV", "PROD"),
             ("CREDENTIAL_ENCLAVE_ROLE", "forward"),
+            ("CREDENTIAL_ENCLAVE_ROLE", "send"),
             ("CREDENTIAL_ENCLAVE_CPU_COUNT", "0"),
             ("CREDENTIAL_ENCLAVE_CPU_COUNT", "two"),
             ("CREDENTIAL_ENCLAVE_MEMORY_MIB", "04096"),

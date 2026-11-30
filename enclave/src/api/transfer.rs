@@ -31,8 +31,7 @@ use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::response::Response;
-use credential_enclave_protocol::assignment::DELEGATION_POOLS;
-use credential_enclave_protocol::binding::Role;
+use credential_enclave_protocol::assignment::POOLS;
 use credential_enclave_protocol::keys::{is_key_id, key_id, name_key};
 use credential_enclave_protocol::limits::TRANSFER_DELEGATIONS;
 use credential_enclave_protocol::transfer::{open_transfer, seal_transfer, TransferDelegation};
@@ -44,9 +43,6 @@ use super::{json_ok, missing, respond, verified_peer, ApiError, JsonBody};
 use crate::state::{count, Boot, Incoming, Node, Outgoing};
 use crate::store;
 use crate::vault::one_time;
-
-/// The roles of a node that takes a user key or a delegation.
-const HOLDING_ROLES: [Role; 2] = [Role::Call, Role::Reserve];
 
 /// The bytes of delegations one envelope carries at the most, as [`Outgoing::weight`] counts
 /// them. The envelope of that many bytes, sealed and written as text, stays below the longest
@@ -106,7 +102,7 @@ async fn given(node: &Node, request: Request) -> Result<Response, ApiError> {
     let body = JsonBody::read(node, request).await?;
     let boot = node.boot().ok_or(ProtocolError::NotBooted)?;
     // 1. The receiving node passes verification, in a role that holds delegations.
-    let to = verified_peer(node, boot, body.object("to")?, &HOLDING_ROLES)?;
+    let to = verified_peer(node, boot, body.object("to")?)?;
     if to.node() == node.keys.node() {
         return Err(ApiError::invalid("the receiving node is this node"));
     }
@@ -127,7 +123,7 @@ async fn given(node: &Node, request: Request) -> Result<Response, ApiError> {
             let pool = select
                 .get("pool")
                 .and_then(Value::as_str)
-                .filter(|pool| DELEGATION_POOLS.contains(pool))
+                .filter(|pool| POOLS.contains(pool))
                 .ok_or_else(|| missing("select"))?;
             let (ordinal, count) = (number(select, "ordinal")?, number(select, "count")?);
             let after = select
@@ -185,7 +181,7 @@ async fn taken(node: &Node, request: Request) -> Result<Response, ApiError> {
     let body = JsonBody::read(node, request).await?;
     let boot = node.boot().ok_or(ProtocolError::NotBooted)?;
     // 1. The giving node passes verification, in a role that holds delegations.
-    let from = verified_peer(node, boot, body.object("from")?, &HOLDING_ROLES)?;
+    let from = verified_peer(node, boot, body.object("from")?)?;
     // 2. The envelope names this node and the verified node, opens with the sealing key of
     // this node, and carries the signature of the verified node.
     let delegations = open_transfer(&node.keys, &from, body.object("envelope")?)?;

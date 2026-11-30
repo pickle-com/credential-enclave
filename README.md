@@ -84,14 +84,14 @@ operator domain                               node (AWS Nitro Enclave, state in 
   verification does the device hand over the user key, sealed to that node, for a period the
   user chose (1 to 30 days, counted from the last time the user opened the app). That is a
   **delegation**. A node hands a delegation on only to a node that passes the same verification.
-- **A node sends a secret to fixed places only.** OAuth tokens are issued by the provider to the
+- **A node sends a token to fixed places only.** OAuth tokens are issued by the provider to the
   node directly and go only to the addresses the public provider definitions name for that
-  provider. A vault value an HTTP request carries goes only to the host it is bound to. The
-  caller of a node cannot choose where a credential goes.
-- **The agent's model is not given a vault value.** Its tools take the name of a vault item.
-  The code that fills a form or sends a request puts the value in. That code is part of
-  Pickle's backend, which is not in this repository: this line describes it, and this source
-  does not show it.
+  provider. The caller of a node cannot choose where a token goes.
+- **A vault value stays out of the agent's conversation.** The agent's tools and commands take
+  the name of a vault item. The code that fills a form, presses the keypad of a call or starts
+  a command puts the value in, and takes the value out of what a tool returns to the model.
+  That code is part of Pickle's backend, which is not in this repository: this line describes
+  it, and this source does not show it.
 - **A node records a use before the use.** Before it uses a credential, the node writes a record
   of that use to the log store, with a retention the operator cannot shorten or remove (S3
   Object Lock in compliance mode, 365 days), over a TLS connection that ends inside the node. It
@@ -110,14 +110,13 @@ the guarantee: where a row does not say "proven", this design does not claim it.
 | Credential | Principle 1 | Why |
 | --- | --- | --- |
 | OAuth tokens | Proven. For `slack`, `notion` and `github` only after two follow-up changes: see [What is in effect today](#what-is-in-effect-today) | The provider issues the token to the node directly: only the node that began an authorization holds the secret that turns its result into a token (PKCE). The token is never in plaintext outside the node, and the node sends it only to the addresses the public provider definitions name |
-| A vault value the user entered on the device and that is used inside an HTTP request (an API key) | Proven | It is encrypted on the device, and a node sends it only to the host it is bound to |
-| A value that is used by typing it into a web page, and a login such a value opens: a site password, a card number and its CVC, a login made with TOTP codes, a mail app password | Not proven | At the moment of use the value, or the login it opens, is in a browser the operator runs. A mail app password is in this row because the web login of the mail account, a value of this kind, opens the same mailbox and issues new app passwords. A TOTP seed itself never leaves a node |
+| A value of the vault, and a login such a value opens: a site password, a card number and its CVC, an API key, a login made with TOTP codes. And a mail app password | Not proven | At the moment of use the value, or the login it opens, is in a process the operator runs: the browser it is typed into, the phone call it is pressed on, the command it is given to. A mail app password is in this row because the web login of the mail account, a value of this kind, opens the same mailbox and issues new app passwords. A TOTP seed itself never leaves a node |
 | A value the operator domain handed to a node for storage (a value the agent obtained while working, or one backend code made) | Does not hold | The operator domain knew the value before it was stored |
 
 **Principle 2 holds for every row**, for every use that passes a node. The values of the last
 two rows are stored and used by the same path as the others: they are encrypted under the user
-key and opened only inside a node, a value that is typed into a page is handed out only sealed
-to the process that types it, and each use is recorded before it happens.
+key and opened only inside a node, a value is handed out only sealed to the process that uses
+it, and each use is recorded before it happens.
 
 The proof rests on the following, and on nothing else:
 
@@ -174,7 +173,7 @@ same values of `protocol/trust/`, that a node calls when it verifies another nod
 is the verdict of a node built from the same commit. It sends no request: it reads files.
 
 ```sh
-git checkout v3.0.0   # the tag of a node release
+git checkout v3.0.2   # the tag of a node release
 cargo build --release --locked -p credential-enclave-verify
 ```
 
@@ -187,7 +186,7 @@ signature. Save one `material` to a file and run:
 ```sh
 target/release/credential-enclave-verify node material.json \
     --env prod --log-name character-credential-log-prod --log-region us-west-2 \
-    --log-account 553424001018 --log-buckets 1024 --role call,reserve
+    --log-account 553424001018 --log-buckets 1024
 ```
 
 The tool prints the result of each condition, the node's identifier, its measurement, and the
@@ -219,8 +218,8 @@ also verifies the approval of that release for that environment.
 **The measurement, from source.** On Linux x86_64 with Docker:
 
 ```sh
-git checkout v3.0.0
-build/build.sh --release v3.0.0
+git checkout v3.0.2
+build/build.sh --release v3.0.2
 target/release/credential-enclave-verify statement out/statement.json proof.json
 ```
 

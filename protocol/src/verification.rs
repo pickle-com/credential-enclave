@@ -22,7 +22,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::attestation::{read_local_document, verify_nitro_document};
-use crate::binding::{Binding, Env, LogStore, Role};
+use crate::binding::{Binding, Env, LogStore};
 use crate::definitions::Definitions;
 use crate::encoding::b64u_decode;
 use crate::release::{
@@ -62,18 +62,15 @@ pub enum Condition {
     OperatorSignature,
     /// The env, the log store and the format number of the binding are those of the verifier.
     Placement,
-    /// The role of the binding is one the verifier looks for.
-    Role,
 }
 
 impl Condition {
-    /// The five conditions, in the order they are judged in.
-    pub const ALL: [Condition; 5] = [
+    /// The four conditions, in the order they are judged in.
+    pub const ALL: [Condition; 4] = [
         Condition::Attestation,
         Condition::Proof,
         Condition::OperatorSignature,
         Condition::Placement,
-        Condition::Role,
     ];
 
     /// The name of the condition. A node writes the name of the condition that failed into its
@@ -84,7 +81,6 @@ impl Condition {
             Condition::Proof => "proof",
             Condition::OperatorSignature => "operator_signature",
             Condition::Placement => "placement",
-            Condition::Role => "role",
         }
     }
 }
@@ -104,7 +100,7 @@ pub enum Outcome {
 #[derive(Clone, Debug)]
 pub struct Examined {
     /// The result of each condition, in the order of [`Condition::ALL`].
-    pub outcomes: [(Condition, Outcome); 5],
+    pub outcomes: [(Condition, Outcome); 4],
     /// The binding of the node, when the document was read.
     pub binding: Option<Binding>,
     /// The measurement of the document, when it is an attestation document that verified.
@@ -160,8 +156,7 @@ impl fmt::Display for Unverified {
 
 impl std::error::Error for Unverified {}
 
-/// Judges every condition of the verification of a node and returns each result. `roles` are
-/// the roles the verifier looks for.
+/// Judges every condition of the verification of a node and returns each result.
 ///
 /// | Condition | What is checked |
 /// | --- | --- |
@@ -169,13 +164,15 @@ impl std::error::Error for Unverified {}
 /// | proof | [`verify_proof`] passes for the kind `node`, and `pcr0`, `pcr1` and `pcr2` of the release statement are the measurement of the document |
 /// | operator signature | `operator_signature` verifies for that release statement and the env of the verifier |
 /// | placement | `env`, `log` and `format` of the binding are those of the verifier |
-/// | role | `role` of the binding is one of `roles` |
+///
+/// The role of a node (`call` or `reserve`) is no condition: a node of either role takes user
+/// keys, and a binding that states another role is no binding ([`Binding::from_bytes`]).
 ///
 /// A verifier that is a development node does not check the first three conditions: it reads
-/// `document` as the document of a development node, and checks the last two. A verifier that
+/// `document` as the document of a development node, and checks the placement. A verifier that
 /// is no development node does not read the document of a development node: such a document is
 /// no attestation document.
-pub fn examine_node(material: &Value, verifier: &Verifier<'_>, roles: &[Role]) -> Examined {
+pub fn examine_node(material: &Value, verifier: &Verifier<'_>) -> Examined {
     let failed = |reason: &str| Outcome::Failed(reason.to_string());
     let document = material
         .get("document")
@@ -252,20 +249,12 @@ pub fn examine_node(material: &Value, verifier: &Verifier<'_>, roles: &[Role]) -
         }
         Some(_) => Outcome::Passed,
     };
-    let role = match &binding {
-        None => failed("the binding of the node is not known"),
-        Some(binding) if !roles.contains(&binding.role) => {
-            failed("the node has another role than the one looked for")
-        }
-        Some(_) => Outcome::Passed,
-    };
     Examined {
         outcomes: [
             (Condition::Attestation, attestation),
             (Condition::Proof, proof),
             (Condition::OperatorSignature, operator_signature),
             (Condition::Placement, placement),
-            (Condition::Role, role),
         ],
         binding,
         pcrs,
@@ -275,16 +264,8 @@ pub fn examine_node(material: &Value, verifier: &Verifier<'_>, roles: &[Role]) -
 
 /// Verifies a node and returns its binding. The verification passes only when every condition
 /// of [`examine_node`] holds. Otherwise the result names the condition that failed first.
-///
-/// A verifier that hands a user key or a delegation to a node looks for the roles `call` and
-/// `reserve` ([`Role::HOLDERS`]). A node of the call role that hands a vault value to a node of
-/// the send role looks for `send`.
-pub fn verify_node(
-    material: &Value,
-    verifier: &Verifier<'_>,
-    roles: &[Role],
-) -> Result<Binding, Unverified> {
-    let examined = examine_node(material, verifier, roles);
+pub fn verify_node(material: &Value, verifier: &Verifier<'_>) -> Result<Binding, Unverified> {
+    let examined = examine_node(material, verifier);
     match (examined.failure(), examined.binding) {
         (Some(unverified), _) => Err(unverified),
         (None, Some(binding)) => Ok(binding),
@@ -398,6 +379,7 @@ pub fn verify_definitions(
 mod tests {
     use super::*;
     use crate::attestation::local_document;
+    use crate::binding::Role;
     use crate::encoding::b64u;
     use crate::keys::NodeKeys;
     use crate::release::read_statement;
@@ -439,11 +421,8 @@ mod tests {
         };
         let bound = binding(Env::Prod, Role::Call);
         let good = material(&releases, &bound, Env::Prod);
-        assert_eq!(
-            verify_node(&good, &verifier, &Role::HOLDERS),
-            Ok(bound.clone())
-        );
-        let examined = examine_node(&good, &verifier, &Role::HOLDERS);
+        assert_eq!(verify_node(&good, &verifier), Ok(bound.clone()));
+        let examined = examine_node(&good, &verifier);
         assert!(examined
             .outcomes
             .iter()
@@ -451,10 +430,8 @@ mod tests {
         assert_eq!(examined.pcrs, Some(PCRS));
         assert_eq!(examined.statement.unwrap().release, "v3.0.0");
 
-        let failed = |material: &Value, verifier: &Verifier<'_>, roles: &[Role]| {
-            verify_node(material, verifier, roles)
-                .unwrap_err()
-                .condition()
+        let failed = |material: &Value, verifier: &Verifier<'_>| {
+            verify_node(material, verifier).unwrap_err().condition()
         };
         // The attestation document: of an enclave in debug mode, and none.
         let mut debug = good.clone();
@@ -465,14 +442,14 @@ mod tests {
             &bound.to_bytes(),
             &pcrs
         )));
-        assert_eq!(failed(&debug, &verifier, &Role::HOLDERS), "attestation");
+        assert_eq!(failed(&debug, &verifier), "attestation");
         let mut none = good.clone();
         none.as_object_mut().unwrap().remove("document");
-        assert_eq!(failed(&none, &verifier, &Role::HOLDERS), "attestation");
+        assert_eq!(failed(&none, &verifier), "attestation");
         // The document of a development node is no attestation document.
         let mut local = good.clone();
         local["document"] = json!(b64u(&local_document(&bound.to_bytes())));
-        assert_eq!(failed(&local, &verifier, &Role::HOLDERS), "attestation");
+        assert_eq!(failed(&local, &verifier), "attestation");
 
         // The proof: of another measurement than the one of the document.
         let mut other = good.clone();
@@ -481,52 +458,46 @@ mod tests {
             &bound.to_bytes(),
             &[[0xb0; 48], PCRS[1], PCRS[2]]
         )));
-        assert_eq!(failed(&other, &verifier, &Role::HOLDERS), "proof");
+        assert_eq!(failed(&other, &verifier), "proof");
         let mut unproved = good.clone();
         unproved["proof"] = json!(null);
-        assert_eq!(failed(&unproved, &verifier, &Role::HOLDERS), "proof");
+        assert_eq!(failed(&unproved, &verifier), "proof");
 
         // The operator signature: for another env, and none.
         let for_dev = material(&releases, &bound, Env::Dev);
-        assert_eq!(
-            failed(&for_dev, &verifier, &Role::HOLDERS),
-            "operator_signature"
-        );
+        assert_eq!(failed(&for_dev, &verifier), "operator_signature");
         let mut unsigned = good.clone();
         unsigned["operator_signature"] = json!(null);
-        assert_eq!(
-            failed(&unsigned, &verifier, &Role::HOLDERS),
-            "operator_signature"
-        );
+        assert_eq!(failed(&unsigned, &verifier), "operator_signature");
 
         // Placement: a node of another env, of another log store, of another format number.
         let dev = Verifier {
             env: Env::Dev,
             ..verifier
         };
-        assert_eq!(failed(&for_dev, &dev, &Role::HOLDERS), "placement");
+        assert_eq!(failed(&for_dev, &dev), "placement");
         let elsewhere = LogStore::new("log-store", "us-west-2", "000000000000", 8).unwrap();
         let other_log = Verifier {
             log: &elsewhere,
             ..verifier
         };
-        assert_eq!(failed(&good, &other_log, &Role::HOLDERS), "placement");
+        assert_eq!(failed(&good, &other_log), "placement");
         let other_format = Verifier {
             format: 5,
             ..verifier
         };
-        assert_eq!(failed(&good, &other_format, &Role::HOLDERS), "placement");
+        assert_eq!(failed(&good, &other_format), "placement");
 
-        // The role: a node of the send role takes no user key, and a node that hands a vault
-        // value on looks for the send role only.
-        let sender = material(&releases, &binding(Env::Prod, Role::Send), Env::Prod);
-        assert_eq!(failed(&sender, &verifier, &Role::HOLDERS), "role");
-        assert!(verify_node(&sender, &verifier, &[Role::Send]).is_ok());
-        assert_eq!(failed(&good, &verifier, &[Role::Send]), "role");
+        // A node of the reserve role passes like a node of the call role.
+        let reserve = binding(Env::Prod, Role::Reserve);
+        assert_eq!(
+            verify_node(&material(&releases, &reserve, Env::Prod), &verifier),
+            Ok(reserve)
+        );
     }
 
     #[test]
-    fn a_development_node_reads_the_document_and_checks_placement_and_role_only() {
+    fn a_development_node_reads_the_document_and_checks_the_placement_only() {
         let releases = Releases::new();
         let trust = releases.trust();
         let log = log();
@@ -543,20 +514,11 @@ mod tests {
             "proof": null,
             "operator_signature": null,
         });
-        assert_eq!(
-            verify_node(&material, &verifier, &Role::HOLDERS),
-            Ok(bound.clone())
-        );
-        let examined = examine_node(&material, &verifier, &Role::HOLDERS);
+        assert_eq!(verify_node(&material, &verifier), Ok(bound.clone()));
+        let examined = examine_node(&material, &verifier);
         assert_eq!(examined.outcomes[0].1, Outcome::NotChecked);
         assert_eq!(examined.outcomes[1].1, Outcome::NotChecked);
         assert_eq!(examined.outcomes[2].1, Outcome::NotChecked);
-        assert_eq!(
-            verify_node(&material, &verifier, &[Role::Send])
-                .unwrap_err()
-                .condition(),
-            "role"
-        );
         // A node that is no development node does not take the document of one.
         let nitro = Verifier {
             env: Env::Dev,
@@ -564,22 +526,18 @@ mod tests {
             ..verifier
         };
         assert_eq!(
-            verify_node(&material, &nitro, &Role::HOLDERS)
-                .unwrap_err()
-                .condition(),
+            verify_node(&material, &nitro).unwrap_err().condition(),
             "attestation"
         );
         // A development node does not take a node of another env.
         let prod =
             json!({"document": b64u(&local_document(&binding(Env::Prod, Role::Call).to_bytes()))});
         assert_eq!(
-            verify_node(&prod, &verifier, &Role::HOLDERS)
-                .unwrap_err()
-                .condition(),
+            verify_node(&prod, &verifier).unwrap_err().condition(),
             "placement"
         );
         assert_eq!(
-            verify_node(&json!({"document": "e30"}), &verifier, &Role::HOLDERS)
+            verify_node(&json!({"document": "e30"}), &verifier)
                 .unwrap_err()
                 .condition(),
             "attestation"
