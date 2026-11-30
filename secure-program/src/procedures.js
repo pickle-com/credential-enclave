@@ -92,5 +92,5 @@ globalThis.secureProgram = {
   version: VERSION,
   procedures: PROCEDURES,
   onEvent: onEvent,
-  protectedScreens: SCREENS,
+  protectedScreensDigest: SCREENS_DIGEST,
 };

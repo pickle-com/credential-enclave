@@ -7,7 +7,8 @@ let programCheckedAt = null;
 /** One element of the list of the served releases, {version, sha256}, or null. */
 function servedRelease(value) {
   return isObject(value) && Number.isSafeInteger(value.version) && value.version >= 1 && isHex(value.sha256, 64)
-    ? { version: value.version, sha256: value.sha256 } : null;
+    ? { version: value.version, sha256: value.sha256, screens: isHex(value.screens_sha256, 64) ? value.screens_sha256 : null }
+    : null;
 }
 
 /** Whether what the backend served for the release listed is the source of a program release that
@@ -32,8 +33,13 @@ function servedSourceVerifies(served, listed, runningVersion, env) {
  *  most PROGRAM_CANDIDATES sources are received. A list, a source or a verification that fails
  *  ends the check without a hand-over, and the running program runs on: no answer of the backend
  *  stops it. A device whose env is local hands over the last release listed without verification
- *  whenever its SHA-256 differs from the one of the running program, at every check. An app build
- *  that receives and replaces the program by itself has no hand-over, and the check does nothing. */
+ *  whenever its SHA-256, or the SHA-256 of the definition of the protected screens the backend
+ *  serves with it, differs from what the app runs and holds, at every check. An app build that
+ *  receives and replaces the program by itself has no hand-over, and the check does nothing.
+ *
+ *  The backend serves the definition of the protected screens of a release beside its source. The
+ *  program hands it over as it came: the app binary draws it only when its bytes have the SHA-256
+ *  the source names. */
 async function checkProgram() {
   if (!has("programAccept")) return;
   const env = deviceEnv();
@@ -53,7 +59,8 @@ async function checkProgram() {
   let candidates = [];
   if (env === "local") {
     const last = releases.length > 0 ? releases[releases.length - 1] : null;
-    if (last !== null && last.sha256 !== running.sha256) candidates = [last];
+    const held = isHex(running.screens_sha256, 64) ? running.screens_sha256 : null;
+    if (last !== null && (last.sha256 !== running.sha256 || (last.screens !== null && last.screens !== held))) candidates = [last];
   } else {
     candidates = releases
       .filter(function (release) { return release.version > running.version; })
@@ -69,7 +76,10 @@ async function checkProgram() {
     const source = served.value.source;
     if (typeof source !== "string" || source === "") continue;
     if (env !== "local" && !servedSourceVerifies(served.value, candidate, running.version, env)) continue;
-    await native.programAccept({ version: candidate.version, source: source });
+    const screens = served.value.screens;
+    await native.programAccept(typeof screens === "string" && screens !== ""
+      ? { version: candidate.version, source: source, screens: screens }
+      : { version: candidate.version, source: source });
     return;
   }
 }

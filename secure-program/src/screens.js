@@ -1,10 +1,11 @@
-// The protected screens: the definition the app binary draws them from, and the one screen this
-// runtime has open.
+// The protected screens: the SHA-256 of the definition the app binary draws them from, and the
+// one screen this runtime has open.
 
-// The definition of the protected screens. The assembly puts it into the line below from
-// secure-program/screens/: tokens, styles and motion of shared.json, one component per file of
-// components/ with its texts in every language, the names of the protected screens, the images.
-/* @screens */
+// The SHA-256 (64 hexadecimal digits) of the definition of the protected screens this program was
+// released with, or null for a program released without one. The definition is no part of this
+// source: an app binary draws the definition whose bytes have this SHA-256, and no other. The
+// assembly puts the value into the line below from secure-program/SCREENS_SHA256.
+/* @screens_digest */
 
 // The protected screen this runtime opened and did not close (a session of showScreen), or null.
 let openScreen = null;

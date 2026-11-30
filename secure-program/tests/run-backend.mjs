@@ -175,7 +175,7 @@ async function main() {
   let source = null;
   if (options.source !== null) source = fs.readFileSync(options.source, "utf8");
   else if (options.bridge === "screens" && Object.keys(readScreenFiles(fileURLToPath(new URL("../screens", import.meta.url))).components).length === 0) {
-    source = assemble({ screens: bareScreens() });
+    source = assemble({ screensDigest: bareScreens() });
   } else source = assemble();
   device.load(source);
   console.error("program version " + device.program.version + " on the bridge " + options.bridge + ", env " + options.env);

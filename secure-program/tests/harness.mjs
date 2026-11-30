@@ -32,11 +32,11 @@ export const PARTIES = party.makeParties();
 const TRUST_FOLDER = party.writeTrust(PARTIES);
 
 /** The source of the program assembled with the trust values of the test parties. options:
- *  screens (a folder of screen definitions), version (another version number), trust (other trust
+ *  screens (the SHA-256 of a definition of the protected screens, or null for none), version (another version number), trust (other trust
  *  values, in the form the program carries them). */
 export function buildSource(options) {
   const given = options || {};
-  const source = assemble({ trust: given.trust === undefined ? TRUST_FOLDER : given.trust, screens: given.screens });
+  const source = assemble({ trust: given.trust === undefined ? TRUST_FOLDER : given.trust, screensDigest: given.screens });
   return given.version === undefined ? source : withVersion(source, given.version);
 }
 
@@ -45,29 +45,19 @@ export function buildSource(options) {
 export const CONTRACT = JSON.parse(fs.readFileSync(
   path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "screens", "contract.json"), "utf8"));
 
-/** A folder of screen definitions with the contract of this repository and one bare component per
- *  screen. A program assembled from it has every protected screen to open, whatever the screens
- *  of this repository look like: the tests of the program look at what the program hands a screen
- *  and takes from it. */
+// The SHA-256 of the definition of the protected screens the device of the tests holds. That
+// definition draws every screen contract.json names: the tests of the program look at what the
+// program hands a screen and takes from it, not at what a screen looks like.
+export const HELD_SCREENS = crypto.createHash("sha256").update("the definition the device of the tests holds").digest("hex");
+
+/** The SHA-256 a program names to have every protected screen of contract.json to open. */
 export function bareScreens() {
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "secure-program-screens-"));
-  process.on("exit", () => fs.rmSync(folder, { recursive: true, force: true }));
-  fs.mkdirSync(path.join(folder, "components"));
-  fs.writeFileSync(path.join(folder, "contract.json"), JSON.stringify(CONTRACT));
-  for (const screen of Object.keys(CONTRACT)) {
-    fs.writeFileSync(path.join(folder, "components", screen + ".json"),
-      JSON.stringify({ props: {}, tree: { type: "stack", props: { axis: "v" } } }));
-  }
-  return folder;
+  return HELD_SCREENS;
 }
 
-/** A folder of screen definitions with the contract of this repository and no component. A
- *  program assembled from it carries no screen, whatever the screens of this repository hold. */
+/** What a program released without a definition names: it opens no protected screen. */
 export function emptyScreens() {
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "secure-program-screens-"));
-  process.on("exit", () => fs.rmSync(folder, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(folder, "contract.json"), JSON.stringify(CONTRACT));
-  return folder;
+  return null;
 }
 
 /** The same source with the functions and values named put on the global __probe, so a check can
@@ -1097,9 +1087,14 @@ export class Device {
         else device.store.delete(key);
         return null;
       },
-      programInfo: () => ({ version: device.program.version, sha256: c.sha256(c.utf8(device.source)).toString("hex") }),
+      programInfo: () => ({
+        version: device.program.version, sha256: c.sha256(c.utf8(device.source)).toString("hex"),
+        screens_sha256: device.heldScreens === undefined ? null : device.heldScreens,
+      }),
       programAccept: (args) => {
-        device.accepted.push({ version: args.version, source: args.source });
+        device.accepted.push(args.screens === undefined
+          ? { version: args.version, source: args.source }
+          : { version: args.version, source: args.source, screens: args.screens });
         return Promise.resolve(null);
       },
       publish: (fields) => {
@@ -1122,8 +1117,9 @@ export class Device {
   // ---- The protected screens ----
 
   async screenOpen(args) {
-    const definition = this.program.protectedScreens;
-    if (!this.foreground || !Array.isArray(definition.protected_screens) || definition.protected_screens.indexOf(args.screen) < 0) {
+    // An app draws the definition whose SHA-256 the running program names, and no other.
+    const drawn = this.program.protectedScreensDigest === HELD_SCREENS && CONTRACT[args.screen] !== undefined;
+    if (!this.foreground || !drawn) {
       throw new SecureError("screen_unavailable", String(args.screen));
     }
     if (this.screen !== null || this.opening) throw new SecureError("screen_busy", String(args.screen));

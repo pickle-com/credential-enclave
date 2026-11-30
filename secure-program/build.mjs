@@ -1,11 +1,14 @@
-// The assembly of the secure program: secure-program.js from VERSION, src/, screens/ and the trust
-// values of protocol/trust/. The same inputs give the same bytes.
+// The assembly of the secure program: secure-program.js from VERSION, SCREENS_SHA256, src/ and the
+// trust values of protocol/trust/. The same inputs give the same bytes.
 //
 //   node secure-program/build.mjs                 writes secure-program/secure-program.js
 //   node secure-program/build.mjs --out FILE      writes FILE
 //   node secure-program/build.mjs --stdout        writes the source to the standard output
 //   node secure-program/build.mjs --trust DIR     reads trust.json and its files from DIR
 //                                                 (protocol/trust/ of this repository without it)
+//
+// The definition of the protected screens is no part of the source and no file of this
+// repository. The source names it by the SHA-256 of its bytes, the one line of SCREENS_SHA256.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -89,81 +92,15 @@ export function sortedJson(value) {
   return JSON.stringify(value);
 }
 
-/** Replaces every text reference {"$m": id} of a component with the texts of that id by language
- *  {"$t": {language: text}}. */
-function withTexts(node, strings, file) {
-  if (Array.isArray(node)) return node.map((item) => withTexts(item, strings, file));
-  if (node === null || typeof node !== "object") return node;
-  const keys = Object.keys(node);
-  if (keys.length === 1 && keys[0] === "$m") {
-    const texts = strings[node.$m];
-    if (texts === undefined) throw new Error(file + ": no text of the id " + node.$m);
-    return { $t: texts };
-  }
-  const out = {};
-  for (const key of keys) out[key] = withTexts(node[key], strings, file);
-  return out;
-}
-
-/** The files of a screens folder as they are written: {shared, strings, contract, components,
- *  images}. components: the JSON of each file of components/ under its name. images: the file
- *  name and the bytes of each file of images/ under the name of the image. A file that is absent
- *  reads as an empty object. */
-export function readScreenFiles(folder) {
-  const read = (name) => {
-    const file = path.join(folder, name);
-    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
-  };
-  const list = (name) => {
-    const directory = path.join(folder, name);
-    return fs.existsSync(directory) ? fs.readdirSync(directory).filter((file) => !file.startsWith(".")).sort() : [];
-  };
-  const components = {};
-  for (const file of list("components")) {
-    if (!file.endsWith(".json")) throw new Error("screens/components/" + file + ": not a component file");
-    components[file.slice(0, -5)] = read(path.join("components", file));
-  }
-  const images = {};
-  for (const file of list("images")) {
-    const match = /^(.+)@([123])x\.(png|jpg)$/.exec(file);
-    if (match === null) throw new Error("screens/images/" + file + ": the name is not {name}@{scale}x.{ext}");
-    if (images[match[1]] !== undefined) throw new Error("screens/images/" + file + ": the image " + match[1] + " twice");
-    images[match[1]] = { file: file, ext: match[3], scale: Number(match[2]), bytes: fs.readFileSync(path.join(folder, "images", file)) };
-  }
-  return {
-    shared: read("shared.json"), strings: read("strings.json"), contract: read("contract.json"),
-    components: components, images: images,
-  };
-}
-
-/** The definition of the protected screens from the files of screens/ (the JSON object of the
- *  form the apps read). A folder without components gives the definition without a screen: a
- *  program assembled from it opens no protected screen. */
-export function readScreens(folder) {
-  const files = readScreenFiles(folder);
-  if (Object.keys(files.components).length === 0) {
-    return { tokens: {}, styles: {}, motion: {}, components: {}, protected_screens: [], images: {} };
-  }
-  const components = {};
-  for (const name of Object.keys(files.components)) {
-    components[name] = withTexts(files.components[name], files.strings, "screens/components/" + name + ".json");
-  }
-  const images = {};
-  for (const name of Object.keys(files.images)) {
-    const image = files.images[name];
-    images[name] = { ext: image.ext, scale: image.scale, data: image.bytes.toString("base64") };
-  }
-  const screens = Object.keys(files.contract).sort();
-  for (const screen of screens) {
-    if (components[screen] === undefined) throw new Error("screens/contract.json: no component of the screen " + screen);
-  }
-  const shared = files.shared;
-  return {
-    tokens: shared.tokens === undefined ? {} : shared.tokens,
-    styles: shared.styles === undefined ? {} : shared.styles,
-    motion: shared.motion === undefined ? {} : shared.motion,
-    components: components, protected_screens: screens, images: images,
-  };
+/** The SHA-256 of the definition of the protected screens of this program: the 64 hexadecimal
+ *  digits of the file SCREENS_SHA256, or null when the folder holds no such file (a program
+ *  released without a definition opens no protected screen). */
+export function screensDigestOfFile() {
+  const file = path.join(HERE, "SCREENS_SHA256");
+  if (!fs.existsSync(file)) return null;
+  const text = fs.readFileSync(file, "utf8");
+  if (!/^[0-9a-f]{64}\n$/.test(text)) throw new Error("SCREENS_SHA256: not 64 hexadecimal digits and one line feed");
+  return text.trim();
 }
 
 /** One module with the value of its placeholder line put in. */
@@ -190,10 +127,14 @@ export function assemble(options) {
   // trust: a folder of the form of protocol/trust/, or the trust values themselves.
   const trust = given.trust !== null && typeof given.trust === "object"
     ? given.trust : readTrust(given.trust === undefined ? path.join(HERE, "..", "protocol", "trust") : given.trust);
-  const screens = readScreens(given.screens === undefined ? path.join(HERE, "screens") : given.screens);
+  // screensDigest: the SHA-256 of a definition, or null for a program without one.
+  const digest = given.screensDigest === undefined ? screensDigestOfFile() : given.screensDigest;
+  if (digest !== null && !/^[0-9a-f]{64}$/.test(String(digest))) {
+    throw new Error("the SHA-256 of the definition of the protected screens is not 64 hexadecimal digits");
+  }
   const values = {
     trust: "const TRUST = " + sortedJson(trust) + ";",
-    screens: "const SCREENS = " + sortedJson(screens) + ";",
+    screens_digest: "const SCREENS_DIGEST = " + (digest === null ? "null" : JSON.stringify(digest)) + ";",
   };
   const lines = [FIRST_LINE, "(function () {", "  \"use strict\";", "  const VERSION = " + versionText.trim() + ";"];
   for (const name of MODULES) {
@@ -213,7 +154,6 @@ function main(argv) {
     if (argv[at] === "--out") out = argv[++at];
     else if (argv[at] === "--stdout") out = null;
     else if (argv[at] === "--trust") options.trust = argv[++at];
-    else if (argv[at] === "--screens") options.screens = argv[++at];
     else throw new Error("unknown argument " + argv[at]);
   }
   const source = assemble(options);
