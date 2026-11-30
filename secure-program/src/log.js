@@ -8,7 +8,7 @@ const ON_COUNTS_MS = 364 * DAY_MS;
 const RTIME_TOP = 9999999999999;
 // The kinds of events that count as a use of a credential: the requests to a provider and to a
 // mail service, and the uses of a vault value.
-const USE_KINDS = ["mail_request", "provider_request", "secret_release", "secret_request", "totp_code"];
+const USE_KINDS = ["mail_request", "provider_request", "secret_release", "totp_code"];
 
 /** The request for a list of record names of a key, signed with its account signing key: {body,
  *  sig}. nonce is the random value of the device the list must state. sift asks a node that holds

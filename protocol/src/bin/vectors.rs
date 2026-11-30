@@ -547,7 +547,7 @@ fn log_section() -> Value {
             ],
             b"body",
         ),
-        event_case(TIME_MS, &[("secret_request", 128)], b"body"),
+        event_case(TIME_MS, &[("secret_release", 128)], b"body"),
     ];
 
     // Names that are the name of no record. The ones that are named "form" carry the tag that

@@ -397,8 +397,8 @@ test("a record of on counts by the time of the node, whatever the clock of the d
 
 test("a node that does not verify receives no command", async () => {
   const world = new World({ nodes: 0 });
-  // The document of the node states the role send; the backend offers it all the same.
-  const node = world.addNode({ role: "send" });
+  // The document of the node states a role that is none; the backend offers it all the same.
+  const node = world.addNode({ role: "other" });
   node.role = "call";
   const { device, keys } = keyed(world);
   device.store.set("delegation." + keys.keyId, JSON.stringify({ v: 1, setting: setting(41, "on", 7), off_pending: false, period_days: 7 }));

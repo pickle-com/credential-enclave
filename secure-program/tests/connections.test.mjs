@@ -71,7 +71,7 @@ test("an authorization that is not bound to the key of the account is not opened
     "an end before its time": (world) => { world.beginStatement = { expires_ms: 5 }; },
     "the statement names another node": (world) => { world.beginStatement = { node: world.nodes[1].id }; },
     "a node that does not verify": (world) => {
-      const node = world.addNode({ role: "send", assigned: false });
+      const node = world.addNode({ role: "other", assigned: false });
       world.beginNode = node;
     },
   };

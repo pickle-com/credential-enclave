@@ -77,18 +77,19 @@ const CONTEXT_KINDS = new Map([
   ["refresh", "signed_in"], ["refresh:auth_failure", "signed_in"], ["refresh:scheduled", "signed_in"],
   ["disconnect", "disconnect"], ["account:delete", "account_delete"],
   ["operator:connection_smoke", "smoke"],
-  ["browser:scrub_rebuild", "web_fill"], ["shell:request", "task"], ["tool:naver-mail-setup", "connect"],
+  ["browser:scrub_rebuild", "web_fill"], ["tool:naver-mail-setup", "connect"],
 ]);
 
-/** The kind of a declared text: the value of the table; a text that begins with vault: or
- *  phone: has none (the row of such a use says what was done by its own kind: a value shown in
- *  the vault, a value pressed on the keypad of a call); cli:* is task; everything else is memo
- *  (the definition shows the text as it is). An absent text has no kind. */
+/** The kind of a declared text: the value of the table; a text that begins with vault:, phone:
+ *  or shell: has none (the row of such a use says what was done by its own kind: a value shown
+ *  in the vault, a value pressed on the keypad of a call, a value handed to a command); cli:* is
+ *  task; everything else is memo (the definition shows the text as it is). An absent text has no
+ *  kind. */
 function contextKind(context) {
   if (typeof context !== "string" || context === "") return "";
   const kind = CONTEXT_KINDS.get(context);
   if (kind !== undefined) return kind;
-  if (context.indexOf("vault:") === 0 || context.indexOf("phone:") === 0) return "";
+  if (context.indexOf("vault:") === 0 || context.indexOf("phone:") === 0 || context.indexOf("shell:") === 0) return "";
   return context.indexOf("cli:") === 0 ? "task" : "memo";
 }
 
@@ -166,7 +167,7 @@ function textOf(value) {
 const ROW_KINDS = new Map([
   ["provider_request", "request"], ["mail_request", "request"], ["token_exchange", "connected"],
   ["token_revoke", "disconnected"], ["token_refresh", "signed_in"], ["token_merge", "signed_in"],
-  ["secret_release", "filled"], ["totp_code", "code"], ["secret_request", "secret_sent"],
+  ["secret_release", "filled"], ["totp_code", "code"],
   ["secret_store", "secret_saved"], ["one_time_deposit", "one_time_kept"],
   ["one_time_discard", "one_time_discarded"],
 ]);
@@ -239,22 +240,17 @@ function eventItem(id, timeMs, event) {
   } else if (kind === "token_refresh" || kind === "token_merge") {
     item.kind = "signed_in";
   } else if (kind === "secret_release") {
-    // A value that was handed out for the keypad of a call names the number of the call.
+    // A value that was handed out for the keypad of a call names the number of the call, and one
+    // that was handed to a command of the user's shell names no place.
     const phone = originPhone(event.origin);
-    item.kind = phone === null ? "filled" : "pressed";
+    const shell = event.origin === "shell";
+    item.kind = shell ? "handed" : phone === null ? "filled" : "pressed";
     item.name = textOf(event.name);
     item.field = textOf(event.field);
-    item.detail = phone === null ? originHost(event.origin) : phone;
+    item.detail = shell ? "" : phone === null ? originHost(event.origin) : phone;
   } else if (kind === "totp_code") {
     item.kind = "code";
     item.detail = originHost(event.origin);
-  } else if (kind === "secret_request") {
-    item.kind = "secret_sent";
-    item.name = textOf(event.name);
-    item.detail = textOf(event.host);
-    item.method = textOf(event.method);
-    item.target = textOf(event.host) + textOf(event.path);
-    item.request = true;
   } else if (kind === "secret_store") {
     item.kind = "secret_saved";
     item.name = textOf(event.name);

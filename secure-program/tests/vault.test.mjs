@@ -29,7 +29,7 @@ function outside(world, device) {
 }
 
 function secret(name, more) {
-  return Object.assign({ name: name, label: "", sites: ["api.example.com"], slots: ["header:authorization"], record: null, one_time: false, source: "" }, more || {});
+  return Object.assign({ name: name, label: "", sites: ["shop.example"], record: null, one_time: false, source: "" }, more || {});
 }
 
 // ---- vault_login ----
@@ -168,59 +168,56 @@ test("a card is saved from its screen as one record, and a saved card is deleted
 test("a value entered for an item is bound to the places its screen showed", async () => {
   const world = new World();
   const { device, keys, account } = await keyed(world);
-  account.secrets.set("API_KEY", secret("API_KEY", { label: "Key" }));
-  const item = await open(device, "open_secret", { name: "API_KEY", character_name: "Pickle" });
+  account.secrets.set("SHOP_PIN", secret("SHOP_PIN", { label: "Pin" }));
+  const item = await open(device, "open_secret", { name: "SHOP_PIN", character_name: "Pickle" });
   const screen = device.screen;
   assert.deepEqual(screen.values, {
-    name: "API_KEY", label: "Key", state: "empty", one_time: false, use: "request", page: false, call: false,
-    sites: ["api.example.com"], site_items: [{ site: "api.example.com", kind: "host", text: "api.example.com" }],
-    any_site: false, places: [{ slot: "header:authorization", kind: "header", name: "authorization" }], source: "",
-    openable: false, revealed: null, character_name: "Pickle", character_name_subject: "",
+    name: "SHOP_PIN", label: "Pin", state: "empty", one_time: false,
+    sites: ["shop.example"], site_items: [{ site: "shop.example", kind: "host", text: "shop.example" }],
+    any_site: false, source: "", openable: false, revealed: null, character_name: "Pickle", character_name_subject: "",
   });
   await arm(device);
-  // A value for requests that no node would send, an empty value and a value that is too long.
-  assert.equal(await failureOf(act(device, "save", { value: "short" })), "invalid_input");
-  assert.equal(await failureOf(act(device, "save", { value: " \t1234567\u00a0\ufeff\n" })), "invalid_input");
+  // An empty value and a value that is too long.
   assert.equal(await failureOf(act(device, "save", { value: "" })), "invalid_input");
   assert.equal(await failureOf(act(device, "save", { value: "x".repeat(12001) })), "too_large");
   assert.equal(await failureOf(act(device, "show")), "record_invalid");
   assert.equal(await failureOf(act(device, "add_site", { host: "b.example.com" })), "invalid_state");
-  assert.equal(world.sent("/api/secure/v4/vault/secret/API_KEY", "PUT").length, 0);
+  assert.equal(world.sent("/api/secure/v4/vault/secret/SHOP_PIN", "PUT").length, 0);
   // The character agent defined the item anew for another host while the screen was open.
-  account.secrets.get("API_KEY").sites = ["other.example.com"];
+  account.secrets.get("SHOP_PIN").sites = ["other.example.com"];
   assert.equal(await failureOf(act(device, "save", { value: "sk-secret-value" })), "binding_changed");
   assert.notEqual(device.screen, null);
   assert.deepEqual(screen.values.sites, ["other.example.com"]);
-  assert.equal(account.secrets.get("API_KEY").record, null);
+  assert.equal(account.secrets.get("SHOP_PIN").record, null);
   await act(device, "save", { value: "sk-secret-value" });
-  assert.deepEqual(await item.ended, { name: "API_KEY", state: "ready", deleted: false });
-  const put = world.sent("/api/secure/v4/vault/secret/API_KEY", "PUT").pop().body;
-  assert.deepEqual(Object.keys(put).sort(), ["record", "sites", "slots"]);
+  assert.deepEqual(await item.ended, { name: "SHOP_PIN", state: "ready", deleted: false });
+  const put = world.sent("/api/secure/v4/vault/secret/SHOP_PIN", "PUT").pop().body;
+  assert.deepEqual(Object.keys(put).sort(), ["record", "sites"]);
   assert.deepEqual(put.sites, ["other.example.com"]);
   const plain = c.openRecord(keys, put.record);
-  assert.deepEqual([plain.value, plain.name, plain.sites, plain.slots, plain.source],
-    ["sk-secret-value", "API_KEY", ["other.example.com"], ["header:authorization"], "device"]);
+  assert.deepEqual(Object.keys(plain), ["value", "name", "sites", "source", "pad"]);
+  assert.deepEqual([plain.value, plain.name, plain.sites, plain.source],
+    ["sk-secret-value", "SHOP_PIN", ["other.example.com"], "device"]);
   assert.match(plain.pad, /^\.+$/);
   assert.ok(PAD_STEPS.indexOf(Buffer.byteLength(JSON.stringify(plain))) >= 0);
   assert.equal(put.record.kind, "vault_secret");
   assert.equal(outside(world, device).indexOf("sk-secret-value"), -1);
-  // A value for an input of a web page has no shortest length.
-  account.secrets.set("SHOP_PIN", secret("SHOP_PIN", { sites: ["shop.example"], slots: ["field"] }));
-  const pin = await open(device, "open_secret", { name: "SHOP_PIN" });
-  assert.equal(device.screen.values.use, "page");
+  // A value of one character is stored: no place asks for a shortest value.
+  account.secrets.set("SHORT", secret("SHORT"));
+  const short = await open(device, "open_secret", { name: "SHORT" });
   await arm(device);
   await act(device, "save", { value: "1" });
-  assert.equal((await pin.ended).state, "ready");
-  assert.equal(Buffer.byteLength(JSON.stringify(c.openRecord(keys, account.secrets.get("SHOP_PIN").record))), 256);
+  assert.equal((await short.ended).state, "ready");
+  assert.equal(Buffer.byteLength(JSON.stringify(c.openRecord(keys, account.secrets.get("SHORT").record))), 256);
 });
 
 test("an item whose places are no places of a value opens no screen", async () => {
   const world = new World();
   const { device, account } = await keyed(world);
-  account.secrets.set("EVERY_REQUEST", secret("EVERY_REQUEST", { sites: "any", slots: ["header:authorization"] }));
-  account.secrets.set("BOTH", secret("BOTH", { slots: ["field", "header:authorization"] }));
-  assert.equal(await openFails(device, "open_secret", { name: "EVERY_REQUEST" }), "invalid_state");
-  assert.equal(await openFails(device, "open_secret", { name: "BOTH" }), "invalid_state");
+  account.secrets.set("NO_PLACE", secret("NO_PLACE", { sites: [] }));
+  account.secrets.set("NO_HOST", secret("NO_HOST", { sites: ["Shop.example"] }));
+  assert.equal(await openFails(device, "open_secret", { name: "NO_PLACE" }), "invalid_state");
+  assert.equal(await openFails(device, "open_secret", { name: "NO_HOST" }), "invalid_state");
   assert.equal(await openFails(device, "open_secret", { name: "lower" }), "invalid_input");
   assert.equal(device.screens.length, 0);
   // An item the backend does not have is shown as absent.
@@ -236,64 +233,68 @@ test("an item whose places are no places of a value opens no screen", async () =
 test("a value of every place is stored, narrowed to a place and set to every place again", async () => {
   const world = new World();
   const { device, keys, account } = await keyed(world);
-  account.secrets.set("EVERYWHERE", secret("EVERYWHERE", { sites: "any", slots: ["field", "keypad"] }));
+  account.secrets.set("EVERYWHERE", secret("EVERYWHERE", { sites: "any" }));
   const item = await open(device, "open_secret", { name: "EVERYWHERE" });
-  assert.deepEqual([device.screen.values.use, device.screen.values.any_site, device.screen.values.sites], ["page", true, []]);
+  assert.deepEqual([device.screen.values.any_site, device.screen.values.sites, device.screen.values.site_items], [true, [], []]);
   await arm(device);
   await act(device, "save", { value: "482913" });
   assert.deepEqual(await item.ended, { name: "EVERYWHERE", state: "ready", deleted: false });
   const stored = c.openRecord(keys, account.secrets.get("EVERYWHERE").record);
-  assert.deepEqual([stored.value, stored.sites, stored.slots, stored.source], ["482913", "any", ["field", "keypad"], "device"]);
-  // The stored value on its screen: a place makes it a value of that place alone, with the slot
-  // of that place, and use_anywhere makes it a value of every place again.
+  assert.deepEqual([stored.value, stored.sites, stored.source], ["482913", "any", "device"]);
+  // The stored value on its screen: a place makes it a value of that place alone, and use_anywhere
+  // makes it a value of every place again.
   await open(device, "open_secret", { name: "EVERYWHERE" });
   const screen = device.screen;
-  assert.deepEqual([screen.values.any_site, screen.values.page, screen.values.call], [true, true, true]);
+  assert.equal(screen.values.any_site, true);
   await arm(device);
   assert.equal(await failureOf(act(device, "remove_site", { host: "shop.example" })), "invalid_state");
   await act(device, "add_site", { host: "shop.example" });
-  assert.deepEqual([screen.values.any_site, screen.values.sites, screen.values.page, screen.values.call], [false, ["shop.example"], true, false]);
+  assert.deepEqual([screen.values.any_site, screen.values.sites], [false, ["shop.example"]]);
   let bound = world.sent("/api/secure/v4/vault/secret/EVERYWHERE/binding", "POST").pop().body;
-  assert.deepEqual([bound.sites, bound.slots], [["shop.example"], ["field"]]);
+  assert.deepEqual(Object.keys(bound).sort(), ["record", "sites"]);
+  assert.deepEqual(bound.sites, ["shop.example"]);
   assert.deepEqual(c.openRecord(keys, bound.record).sites, ["shop.example"]);
   await act(device, "add_site", { host: "tel:+8215881234" });
-  assert.deepEqual([screen.values.sites, screen.values.page, screen.values.call], [["shop.example", "tel:+8215881234"], true, true]);
+  assert.deepEqual([screen.values.sites, screen.values.site_items.map((one) => one.kind)],
+    [["shop.example", "tel:+8215881234"], ["host", "phone"]]);
   await act(device, "use_anywhere");
-  assert.deepEqual([screen.values.any_site, screen.values.sites, screen.values.page, screen.values.call], [true, [], true, true]);
+  assert.deepEqual([screen.values.any_site, screen.values.sites], [true, []]);
   bound = world.sent("/api/secure/v4/vault/secret/EVERYWHERE/binding", "POST").pop().body;
-  assert.deepEqual([bound.sites, bound.slots], ["any", ["field", "keypad"]]);
+  assert.equal(bound.sites, "any");
   const again = c.openRecord(keys, bound.record);
-  assert.deepEqual([again.value, again.sites, again.slots, again.source], ["482913", "any", ["field", "keypad"], "device"]);
+  assert.deepEqual([again.value, again.sites, again.source], ["482913", "any", "device"]);
   assert.equal(outside(world, device).indexOf("482913"), -1);
   device.closeScreen("dismissed");
-  // A value that is put into requests goes to the hosts it names, and to no other place.
-  account.secrets.set("API_KEY", secret("API_KEY", {
-    record: c.sealRecord(keys, "user-1", "vault_secret", { value: "key-12345678", name: "API_KEY", sites: ["api.example.com"], slots: ["header:authorization"], source: "device" }),
+  // A record made before this grammar holds a member slots. The screen reads its places, and the
+  // record it seals anew holds no such member.
+  account.secrets.set("EARLIER", secret("EARLIER", {
+    record: c.sealRecord(keys, "user-1", "vault_secret", {
+      value: "key-12345678", name: "EARLIER", sites: ["api.example.com"], slots: ["header:authorization"], source: "device",
+    }),
   }));
-  await open(device, "open_secret", { name: "API_KEY" });
+  await open(device, "open_secret", { name: "EARLIER" });
+  assert.deepEqual([device.screen.values.openable, device.screen.values.sites], [true, ["api.example.com"]]);
   await arm(device);
-  assert.equal(await failureOf(act(device, "use_anywhere")), "invalid_input");
-  assert.equal(await failureOf(act(device, "add_site", { host: "tel:+8215881234" })), "invalid_input");
+  await act(device, "use_anywhere");
+  const anew = c.openRecord(keys, world.sent("/api/secure/v4/vault/secret/EARLIER/binding", "POST").pop().body.record);
+  assert.deepEqual(Object.keys(anew), ["value", "name", "sites", "source", "pad"]);
+  assert.deepEqual([anew.value, anew.sites], ["key-12345678", "any"]);
 });
 
-test("a saved value is shown and its hosts are changed on its screen", async () => {
+test("a saved value is shown and its places are changed on its screen", async () => {
   const world = new World();
   const { device, keys, account } = await keyed(world);
   const record = c.sealRecord(keys, "user-1", "vault_secret", {
-    value: "value-of-node", name: "FROM_NODE", sites: ["a.example.com"], slots: ["header:x-api-key", "query:key"], source: "operator",
+    value: "value-of-node", name: "FROM_NODE", sites: ["a.example.com"], source: "operator",
   });
   // The copy of the backend names another host: the screen shows the places bound to the value.
-  account.secrets.set("FROM_NODE", secret("FROM_NODE", { sites: ["wrong.example.com"], slots: ["field"], record: record, source: "operator" }));
+  account.secrets.set("FROM_NODE", secret("FROM_NODE", { sites: ["wrong.example.com"], record: record, source: "operator" }));
   const item = await open(device, "open_secret", { name: "FROM_NODE" });
   const screen = device.screen;
   assert.equal(screen.values.state, "ready");
   assert.equal(screen.values.openable, true);
   assert.equal(screen.values.source, "operator");
-  assert.equal(screen.values.use, "request");
   assert.deepEqual(screen.values.sites, ["a.example.com"]);
-  assert.deepEqual(screen.values.places, [
-    { slot: "header:x-api-key", kind: "header", name: "x-api-key" }, { slot: "query:key", kind: "query", name: "key" },
-  ]);
   device.ownerAuth = false;
   assert.equal(await failureOf(act(device, "show")), "auth_failed");
   assert.equal(screen.updates.length, 0);
@@ -302,7 +303,7 @@ test("a saved value is shown and its hosts are changed on its screen", async () 
   assert.equal(screen.values.revealed, "value-of-node");
   await world.clock.advance(60000);
   assert.equal(screen.values.revealed, null);
-  // The hosts: a host is not mended, and the record that goes out keeps everything else.
+  // The places: a host is not mended, and the record that goes out keeps everything else.
   assert.equal(await failureOf(act(device, "add_site", { host: "B.example.com" })), "invalid_input");
   assert.equal(await failureOf(act(device, "add_site", { host: "a.example.com" })), "invalid_input");
   assert.equal(await failureOf(act(device, "remove_site", { host: "a.example.com" })), "invalid_input");
@@ -310,12 +311,11 @@ test("a saved value is shown and its hosts are changed on its screen", async () 
   assert.deepEqual(screen.values.sites, ["a.example.com", "b.example.com"]);
   const bound = world.sent("/api/secure/v4/vault/secret/FROM_NODE/binding", "POST")[0].body;
   assert.deepEqual(bound.sites, ["a.example.com", "b.example.com"]);
-  assert.deepEqual(bound.slots, ["header:x-api-key", "query:key"]);
   assert.notEqual(bound.record.id, record.id);
   assert.notEqual(bound.record.nonce, record.nonce);
   const plain = c.openRecord(keys, bound.record);
-  assert.deepEqual([plain.value, plain.name, plain.slots, plain.source, plain.sites],
-    ["value-of-node", "FROM_NODE", ["header:x-api-key", "query:key"], "operator", ["a.example.com", "b.example.com"]]);
+  assert.deepEqual([plain.value, plain.name, plain.source, plain.sites],
+    ["value-of-node", "FROM_NODE", "operator", ["a.example.com", "b.example.com"]]);
   await act(device, "remove_site", { host: "a.example.com" });
   assert.deepEqual(screen.values.sites, ["b.example.com"]);
   assert.deepEqual(c.openRecord(keys, account.secrets.get("FROM_NODE").record).sites, ["b.example.com"]);
@@ -327,36 +327,36 @@ test("a saved value is shown and its hosts are changed on its screen", async () 
   // A record of a key this device does not hold.
   account.secrets.set("OTHER_KEY", secret("OTHER_KEY", {
     record: c.sealRecord(c.deriveKeys(crypto.randomBytes(32)), "user-1", "vault_secret", {
-      value: "v", name: "OTHER_KEY", sites: ["a.example.com"], slots: ["field"], source: "device",
+      value: "v", name: "OTHER_KEY", sites: ["a.example.com"], source: "device",
     }),
   }));
   const other = await open(device, "open_secret", { name: "OTHER_KEY" });
   assert.deepEqual([device.screen.values.state, device.screen.values.openable, device.screen.values.source], ["ready", false, ""]);
-  assert.deepEqual([device.screen.values.sites, device.screen.values.places], [[], []]);
+  assert.deepEqual([device.screen.values.sites, device.screen.values.any_site], [[], false]);
   await arm(device);
   assert.equal(await failureOf(act(device, "show")), "record_invalid");
   assert.equal(await failureOf(act(device, "add_site", { host: "b.example.com" })), "invalid_state");
   device.closeScreen("dismissed");
   assert.deepEqual(await other.ended, { name: "OTHER_KEY", state: "ready", deleted: false });
-  // A value bound to eight hosts takes no ninth.
+  // A value bound to eight places takes no ninth.
   const hosts = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => "h" + n + ".example.com");
   account.secrets.set("FULL", secret("FULL", {
-    record: c.sealRecord(keys, "user-1", "vault_secret", { value: "v", name: "FULL", sites: hosts, slots: ["field"], source: "device" }),
+    record: c.sealRecord(keys, "user-1", "vault_secret", { value: "v", name: "FULL", sites: hosts, source: "device" }),
   }));
   await open(device, "open_secret", { name: "FULL" });
   await arm(device);
   assert.equal(await failureOf(act(device, "add_site", { host: "h9.example.com" })), "invalid_input");
 });
 
-test("a value for the keypad of a call is deposited with the phone number its screen showed", async () => {
+test("a value for the calls to a phone number is deposited with the number its screen showed", async () => {
   const world = new World();
   const { device, account } = await keyed(world);
-  account.secrets.set("RESIDENT_NUMBER", secret("RESIDENT_NUMBER", { sites: ["tel:+8215881234"], slots: ["keypad"], one_time: true }));
+  account.secrets.set("RESIDENT_NUMBER", secret("RESIDENT_NUMBER", { sites: ["tel:+8215881234"], one_time: true }));
   const item = await open(device, "open_secret", { name: "RESIDENT_NUMBER" });
   const screen = device.screen;
   assert.deepEqual(
-    [screen.values.use, screen.values.page, screen.values.call, screen.values.any_site, screen.values.sites, screen.values.site_items],
-    ["call", false, true, false, ["tel:+8215881234"], [{ site: "tel:+8215881234", kind: "phone", text: "+8215881234" }]]);
+    [screen.values.any_site, screen.values.sites, screen.values.site_items],
+    [false, ["tel:+8215881234"], [{ site: "tel:+8215881234", kind: "phone", text: "+8215881234" }]]);
   await arm(device);
   await act(device, "save", { value: "9001011234567" });
   assert.deepEqual(await item.ended, { name: "RESIDENT_NUMBER", state: "ready", deleted: false });
@@ -364,23 +364,23 @@ test("a value for the keypad of a call is deposited with the phone number its sc
   assert.equal(deposits.length, 3);
   const id = deposits[0].command.one_time.id;
   assert.deepEqual(deposits[0].command.one_time,
-    { id: id, name: "RESIDENT_NUMBER", sites: ["tel:+8215881234"], slots: ["keypad"], value: "9001011234567" });
-  // A value of both slots shows a place of each kind, and places that do not fit the slots open no screen.
-  account.secrets.set("BOTH", secret("BOTH", { sites: ["shop.example", "tel:+8215881234"], slots: ["field", "keypad"], one_time: true }));
+    { id: id, name: "RESIDENT_NUMBER", sites: ["tel:+8215881234"], value: "9001011234567" });
+  // A value of a site and of a number shows a place of each kind.
+  account.secrets.set("BOTH", secret("BOTH", { sites: ["shop.example", "tel:+8215881234"], one_time: true }));
   await open(device, "open_secret", { name: "BOTH" });
-  assert.deepEqual([device.screen.values.use, device.screen.values.page, device.screen.values.call, device.screen.values.site_items], ["page", true, true, [
+  assert.deepEqual(device.screen.values.site_items, [
     { site: "shop.example", kind: "host", text: "shop.example" }, { site: "tel:+8215881234", kind: "phone", text: "+8215881234" },
-  ]]);
+  ]);
 });
 
 test("a one-time value is deposited with the nodes and kept nowhere on the device", async () => {
   const world = new World();
   const { device, keys, account } = await keyed(world);
-  account.secrets.set("ONE_TIME", secret("ONE_TIME", { sites: "any", slots: ["field"], one_time: true }));
+  account.secrets.set("ONE_TIME", secret("ONE_TIME", { sites: "any", one_time: true }));
   const item = await open(device, "open_secret", { name: "ONE_TIME" });
   const screen = device.screen;
-  assert.deepEqual([screen.values.state, screen.values.one_time, screen.values.use, screen.values.any_site, screen.values.sites],
-    ["empty", true, "page", true, []]);
+  assert.deepEqual([screen.values.state, screen.values.one_time, screen.values.any_site, screen.values.sites],
+    ["empty", true, true, []]);
   await arm(device);
   assert.equal(await failureOf(act(device, "save", { value: "line\nbreak" })), "invalid_input");
   assert.equal(await failureOf(act(device, "save", { value: "x".repeat(1025) })), "too_large");
@@ -390,9 +390,9 @@ test("a one-time value is deposited with the nodes and kept nowhere on the devic
   const deposits = world.received("deposit");
   assert.equal(deposits.length, 3);
   const id = deposits[0].command.one_time.id;
-  assert.deepEqual(deposits[0].command.one_time, { id: id, name: "ONE_TIME", sites: "any", slots: ["field"], value: "123456" });
+  assert.deepEqual(deposits[0].command.one_time, { id: id, name: "ONE_TIME", sites: "any", value: "123456" });
   assert.ok(deposits.every((entry) => entry.command.user_key === undefined && entry.command.one_time.id === id));
-  assert.deepEqual(world.sent("/api/secure/v4/vault/secret/ONE_TIME", "PUT")[0].body, { one_time_id: id, sites: "any", slots: ["field"] });
+  assert.deepEqual(world.sent("/api/secure/v4/vault/secret/ONE_TIME", "PUT")[0].body, { one_time_id: id, sites: "any" });
   assert.equal(world.nodes.filter((node) => node.delegations.get(keys.keyId).oneTimes.size === 1).length, 3);
   // Neither the value nor its id is kept or published, and the value is in no request as it is.
   const kept = JSON.stringify([device.state, Array.from(device.store.values()), device.logs]);
@@ -401,25 +401,18 @@ test("a one-time value is deposited with the nodes and kept nowhere on the devic
   assert.equal(JSON.stringify(world.requests).indexOf("123456"), -1);
   // A value that was deposited is shown nowhere and takes no other value.
   await open(device, "open_secret", { name: "ONE_TIME" });
-  assert.deepEqual([device.screen.values.state, device.screen.values.openable, device.screen.values.sites, device.screen.values.places],
-    ["ready", false, [], []]);
+  assert.deepEqual([device.screen.values.state, device.screen.values.openable, device.screen.values.sites, device.screen.values.any_site],
+    ["ready", false, [], false]);
   await arm(device);
   assert.equal(await failureOf(act(device, "show")), "record_invalid");
   assert.equal(await failureOf(act(device, "save", { value: "654321" })), "invalid_state");
   await act(device, "close");
-  // A one-time value for requests has the shortest length of a value for requests.
-  account.secrets.set("ONE_TOKEN", secret("ONE_TOKEN", { one_time: true }));
-  await open(device, "open_secret", { name: "ONE_TOKEN" });
-  assert.equal(device.screen.values.use, "request");
-  await arm(device);
-  assert.equal(await failureOf(act(device, "save", { value: "1234567" })), "invalid_input");
-  assert.equal(world.received("deposit").length, 3);
 });
 
 test("a deposit to nodes without a delegation sends the renew command once and deposits again", async () => {
   const world = new World();
   const { device, keys, account } = await keyed(world);
-  account.secrets.set("ONE_TIME", secret("ONE_TIME", { sites: ["shop.example"], slots: ["field"], one_time: true }));
+  account.secrets.set("ONE_TIME", secret("ONE_TIME", { one_time: true }));
   const renewed = world.received("renew").length;
   for (const node of world.nodes) node.delegations.delete(keys.keyId);
   const item = await open(device, "open_secret", { name: "ONE_TIME" });
@@ -444,7 +437,7 @@ test("a deposit to nodes without a delegation sends the renew command once and d
 test("a delegation that is off is told before the screen of a one-time value opens", async () => {
   const world = new World();
   const { device, account } = await keyed(world, "off");
-  account.secrets.set("ONE_TIME", secret("ONE_TIME", { sites: "any", slots: ["field"], one_time: true }));
+  account.secrets.set("ONE_TIME", secret("ONE_TIME", { sites: "any", one_time: true }));
   account.secrets.set("STORED", secret("STORED"));
   assert.equal(await openFails(device, "open_secret", { name: "ONE_TIME" }), "delegation_off");
   assert.equal(device.screens.length, 0);
@@ -462,8 +455,8 @@ test("a delegation that is off is told before the screen of a one-time value ope
 test("a named secret is made on its screen for every place, or for the place the user set there", async () => {
   const world = new World();
   const { device, keys, account } = await keyed(world);
-  const added = await open(device, "open_secret_add", { character_name: "Pickle", character_name_subject: "피클이" });
-  assert.deepEqual(device.screen.values, { character_name: "Pickle", character_name_subject: "피클이" });
+  const added = await open(device, "open_secret_add", {});
+  assert.deepEqual(device.screen.values, {});
   await arm(device);
   const entered = { label: " Shop key ", host: "", value: "482913" };
   for (const wrong of [{ host: "not a host" }, { host: "Shop.example" }, { label: "  " }, { label: "x".repeat(81) }, { value: "" }]) {
@@ -480,24 +473,21 @@ test("a named secret is made on its screen for every place, or for the place the
   assert.notEqual(device.screen, null);
   await act(device, "save", entered);
   assert.deepEqual(await added.ended, { name: "SHOP_KEY", state: "ready" });
-  // Without a place the value is used at every place: typed into pages and pressed on keypads.
+  // Without a place the value is used at every place.
   const made = world.sent("/api/secure/v4/vault/secret", "POST").pop().body;
-  assert.deepEqual(made, { label: "Shop key", sites: "any", slots: ["field", "keypad"] });
+  assert.deepEqual(made, { label: "Shop key", sites: "any" });
   const item = account.secrets.get("SHOP_KEY");
   assert.equal(item.source, "device");
   const plain = c.openRecord(keys, item.record);
-  assert.deepEqual([plain.value, plain.name, plain.sites, plain.slots, plain.source],
-    ["482913", "SHOP_KEY", "any", ["field", "keypad"], "device"]);
+  assert.deepEqual([plain.value, plain.name, plain.sites, plain.source], ["482913", "SHOP_KEY", "any", "device"]);
   assert.equal(outside(world, device).indexOf("482913"), -1);
-  // With a place the value is used at that place alone: a host for pages, a phone number for the
-  // keypad of a call.
-  for (const [host, slot] of [["shop.example", "field"], ["tel:+8215881234", "keypad"]]) {
+  // With a place the value is used at that place alone: a host, or a phone number.
+  for (const [label, host] of [["Item site", "shop.example"], ["Item phone", "tel:+8215881234"]]) {
     const next = await open(device, "open_secret_add", {});
     await arm(device);
-    await act(device, "save", { label: "Item " + slot, host: host, value: "1" });
+    await act(device, "save", { label: label, host: host, value: "1" });
     const name = (await next.ended).name;
-    const opened = c.openRecord(keys, account.secrets.get(name).record);
-    assert.deepEqual([opened.sites, opened.slots], [[host], [slot]]);
+    assert.deepEqual(c.openRecord(keys, account.secrets.get(name).record).sites, [host]);
   }
   // Closing without saving makes nothing.
   const size = account.secrets.size;

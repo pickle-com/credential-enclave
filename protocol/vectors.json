@@ -987,7 +987,7 @@
         "time_ms": 1794555525999,
         "kinds": [
           [
-            "secret_request",
+            "secret_release",
             128
           ]
         ],
@@ -996,14 +996,14 @@
         "body_hash": "Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU",
         "read_kinds": [
           [
-            "secret_request",
+            "secret_release",
             128
           ]
         ],
-        "front": "28bdf776427b93df873984a6eaf647e6/e/8205444474000.secret_request-128.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU",
-        "tag": "ZW3egFYI3CxBjbkdyjxuyG004-z1FWccdFIO4JG8U4s",
-        "tail": "8205444474000.secret_request-128.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.ZW3egFYI3CxBjbkdyjxuyG004-z1FWccdFIO4JG8U4s",
-        "name": "28bdf776427b93df873984a6eaf647e6/e/8205444474000.secret_request-128.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.ZW3egFYI3CxBjbkdyjxuyG004-z1FWccdFIO4JG8U4s"
+        "front": "28bdf776427b93df873984a6eaf647e6/e/8205444474000.secret_release-128.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU",
+        "tag": "Mir4wbw3duLr802JQk7EGX_6YPHDq5VDtdq8NZrzYJM",
+        "tail": "8205444474000.secret_release-128.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.Mir4wbw3duLr802JQk7EGX_6YPHDq5VDtdq8NZrzYJM",
+        "name": "28bdf776427b93df873984a6eaf647e6/e/8205444474000.secret_release-128.Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU.Mir4wbw3duLr802JQk7EGX_6YPHDq5VDtdq8NZrzYJM"
       }
     ],
     "refused_names": [

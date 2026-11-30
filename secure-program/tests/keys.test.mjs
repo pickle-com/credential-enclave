@@ -154,7 +154,7 @@ test("in an env that is not local a node receives the user key only after it ver
     world.addNode({ role: "call", log: Object.assign({}, LOG_STORES.dev, { name: "another-log-store" }) }),
     world.addNode({ role: "call", format: 5 }),
     world.addNode({ role: "call", env: "alpha" }),
-    world.addNode({ role: "send" }),
+    world.addNode({ role: "other" }),
     world.addNode({ role: "call", document: { pcrs: new Map([[0, Buffer.alloc(48)], [1, crypto.randomBytes(48)], [2, crypto.randomBytes(48)]]) } }),
     world.addNode({ role: "call", document: { signer: party.ecKeyPair("secp384r1") } }),
     world.addNode({ role: "call", proof: { identity: { 14: "refs/heads/main" } } }),

@@ -340,10 +340,9 @@ async function compatCancelMailSetup(args, turn) {
 
 // ---- The vault ----
 
-// What separates the names of a list an action of the UI definition gives as one text: commas and
-// white space between hosts, white space alone between slots (a json slot may hold a comma).
+// What separates the places of a list an action of the UI definition gives as one text: commas
+// and white space.
 const COMPAT_HOST_SEPARATOR = /[\s,]+/;
-const COMPAT_SLOT_SEPARATOR = /\s+/;
 
 const COMPAT_OWNER_AUTH = {
   en: { reveal: "Show the saved value", change: "Change where the saved value can be used", remove: "Delete the saved value" },
@@ -392,8 +391,8 @@ function compatSavedState(saved) {
  *  operator), and a one-time value is deposited with the nodes instead of being made a record.
  *  With a name the places of the item come from the backend and must be the ones the screen
  *  showed (binding_changed otherwise). Without a name an item is made from the label and the
- *  sites given, and removed again when the value could not be stored in it: such a value is handed
- *  out, at every place when sites is "any" and at the places given otherwise (reachOfPlaces). */
+ *  sites given, and removed again when the value could not be stored in it: such a value is used
+ *  at every place when sites is "any" and at the places given otherwise. */
 async function compatStoreSecret(args, turn) {
   const given = textOf(args.name);
   const name = given.trim();
@@ -401,24 +400,20 @@ async function compatStoreSecret(args, turn) {
   const judged = await presentKey(turn);
   if (name === "") return compatStoreNewSecret(args, judged, turn);
   const item = await api("GET", VAULT_PATH + "/secret/" + name, null, null, null, turn);
-  const reach = readReach(item.sites, item.slots);
-  if (item.name !== name || reach === null) throw fail("unavailable", "secret");
-  for (const part of ["sites", "slots"]) {
-    if (!compatListGiven(args[part])) continue;
-    const shown = compatList(args[part], part === "sites" ? COMPAT_HOST_SEPARATOR : COMPAT_SLOT_SEPARATOR);
-    if (shown === null) throw fail("invalid_input", part);
-    if (!sameMembers(shown, reach[part])) throw fail("binding_changed", part);
+  const sites = readSites(item.sites);
+  if (item.name !== name || sites === null) throw fail("unavailable", "secret");
+  if (compatListGiven(args.sites)) {
+    const shown = compatList(args.sites, COMPAT_HOST_SEPARATOR);
+    if (shown === null) throw fail("invalid_input", "sites");
+    if (!sameMembers(shown, sites)) throw fail("binding_changed", "sites");
   }
   if (item.one_time === true) {
-    checkRequestValue(args.value, reach);
-    const kept = await depositOneTime(judged, { name: name, sites: reach.sites, slots: reach.slots, value: args.value },
-      turn, true);
+    const kept = await depositOneTime(judged, { name: name, sites: sites, value: args.value }, turn, true);
     return { name: name, state: compatSavedState(kept) };
   }
-  const plaintext = secretPlaintext(args.value, name, reach, "operator");
-  checkRequestValue(args.value, reach);
+  const plaintext = secretPlaintext(args.value, name, sites, "operator");
   const saved = await api("PUT", VAULT_PATH + "/secret/" + name, {
-    record: sealVaultRecord(judged, "vault_secret", plaintext), sites: reach.sites, slots: reach.slots, source: "operator",
+    record: sealVaultRecord(judged, "vault_secret", plaintext), sites: sites, source: "operator",
   }, null, null, turn);
   return { name: name, state: compatSavedState(saved) };
 }
@@ -426,24 +421,20 @@ async function compatStoreSecret(args, turn) {
 async function compatStoreNewSecret(args, judged, turn) {
   const label = textOf(args.label).trim();
   if (label === "" || Array.from(label).length > 80 || hasControl(label)) throw fail("invalid_input", "label");
-  const places = compatList(args.sites, COMPAT_HOST_SEPARATOR);
-  const wanted = places === null ? null : reachOfPlaces(["field"], places);
+  const wanted = readSites(compatList(args.sites, COMPAT_HOST_SEPARATOR));
   if (wanted === null) throw fail("invalid_input", "sites");
   // The value is checked before the item is made, whatever name the item gets.
   secretPlaintext(args.value, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", wanted, "operator");
-  const made = await api("POST", VAULT_PATH + "/secret", { label: label, sites: wanted.sites, slots: wanted.slots },
-    null, null, turn);
+  const made = await api("POST", VAULT_PATH + "/secret", { label: label, sites: wanted }, null, null, turn);
   const name = textOf(made.name);
   const named = SECRET_NAME.test(name);
   try {
     if (!named) throw fail("unavailable", "name");
-    const reach = readReach(made.sites, made.slots);
-    if (reach === null || !sameMembers(wanted.sites, reach.sites) || !sameMembers(wanted.slots, reach.slots)) {
-      throw fail("binding_changed", "secret");
-    }
+    const sites = readSites(made.sites);
+    if (sites === null || !sameMembers(wanted, sites)) throw fail("binding_changed", "secret");
     const record = sealVaultRecord(judged, "vault_secret", secretPlaintext(args.value, name, wanted, "operator"));
     const saved = await api("PUT", VAULT_PATH + "/secret/" + name, {
-      record: record, sites: wanted.sites, slots: wanted.slots, source: "operator",
+      record: record, sites: wanted, source: "operator",
     }, null, null, turn);
     return { name: name, state: compatSavedState(saved) };
   } catch (failure) {
@@ -472,11 +463,11 @@ async function compatRevealSecret(args, turn) {
   const item = await api("GET", VAULT_PATH + "/secret/" + name, null, null, null, turn);
   const plain = compatOpenSecret(judged, item, name);
   await compatOwnerAuth(turn, "reveal");
-  return { name: name, value: plain.value, sites: plain.sites, slots: plain.slots, source: plain.source };
+  return { name: name, value: plain.value, sites: plain.sites, source: plain.source };
 }
 
 /** update_secret: changes the places the value of an item may be used at: sites is the text "any"
- *  or the places, and the slots follow them (reachOfPlaces). An item with a record has it opened
+ *  or the places. An item with a record has it opened
  *  and a new record with the new places made; the value, the name and where the value came from
  *  stay. An item without a value has the places of its copy changed only. A one-time value that
  *  was deposited is held by the nodes with the places it was deposited for, and the device cannot
@@ -490,19 +481,13 @@ async function compatUpdateSecret(args, turn) {
   const filled = item.record !== undefined && item.record !== null;
   if (item.one_time === true && item.state === "ready") throw fail("invalid_state", "one-time value");
   const plain = filled ? compatOpenSecret(judged, item, name) : null;
-  const slots = plain !== null ? plain.slots : item.slots;
-  const reach = Array.isArray(slots) ? reachOfPlaces(slots, sites) : null;
-  if (reach === null) throw fail("invalid_input", "sites");
   await compatOwnerAuth(turn, "change");
-  const body = { sites: reach.sites, slots: reach.slots };
+  const body = { sites: sites };
   if (plain !== null) {
-    body.record = sealVaultRecord(judged, "vault_secret", secretPlaintext(plain.value, name, reach, plain.source));
+    body.record = sealVaultRecord(judged, "vault_secret", secretPlaintext(plain.value, name, sites, plain.source));
   }
   const saved = await api("POST", VAULT_PATH + "/secret/" + name + "/binding", body, null, null, turn);
-  return {
-    name: name, sites: Array.isArray(saved.sites) ? saved.sites : reach.sites,
-    slots: Array.isArray(saved.slots) ? saved.slots : reach.slots,
-  };
+  return { name: name, sites: Array.isArray(saved.sites) ? saved.sites : sites };
 }
 
 /** delete_secret: removes an item after the device owner authentication. An item the backend has

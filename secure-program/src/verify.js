@@ -61,7 +61,7 @@ function readBinding(bytes, local) {
   const seal = b64uOfLength(member(binding, "seal"), 32);
   if (!isObject(binding) || binding.v !== 4 || sign === null || seal === null) throw unverified("binding");
   const envs = local ? ["prod", "dev", "alpha", "local"] : ["prod", "dev", "alpha"];
-  if (envs.indexOf(binding.env) < 0 || ["call", "reserve", "send"].indexOf(binding.role) < 0) throw unverified("binding");
+  if (envs.indexOf(binding.env) < 0 || ["call", "reserve"].indexOf(binding.role) < 0) throw unverified("binding");
   if (!local && (!isLogStore(binding.log) || !Number.isSafeInteger(binding.format))) throw unverified("binding");
   return { sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format };
 }
@@ -395,13 +395,14 @@ function verifyOperatorSignature(signature, statement, env) {
 const verifiedDocuments = new Map();
 
 /** Verifies a node from its verification material {document, proof, operator_signature} for a
- *  verifier {env, log, format, roles} and returns {node, sign_pk, seal_pk, role} read from the
+ *  verifier {env, log, format} and returns {node, sign_pk, seal_pk, role} read from the
  *  binding of its document. The conditions, in this order: attestation (the attestation document
  *  verifies), proof (the proof is the record of a node release in the public ledger whose
  *  measurement is the one of the document), operator_signature (the operator signature approves
  *  that release for the env of the verifier), placement (the env, the log store and the log
- *  format of the binding are those of the verifier), role (the role of the binding is one the
- *  verifier looks for). A verifier whose env is local takes the document of a development node
+ *  format of the binding are those of the verifier). The role of a node is no condition: a node
+ *  of either role (call, reserve) takes user keys, and a binding that states another role is no
+ *  binding. A verifier whose env is local takes the document of a development node
  *  instead of the first three conditions. A verifier whose log is null compares no log store.
  *  Throws node_unverified whose message names the first condition that does not hold. */
 function verifyNodeFor(material, verifier) {
@@ -443,12 +444,11 @@ function verifyNodeFor(material, verifier) {
       binding.format !== verifier.format)) {
     throw failed("placement");
   }
-  if (verifier.roles.indexOf(binding.role) < 0) throw failed("role");
   return { node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role };
 }
 
 /** Verifies a node for this device: the env is the env of the device, the log store the value of
- *  that env in LOG_STORES, the log format LOG_FORMAT, and the roles call and reserve. A device
+ *  that env in LOG_STORES, and the log format LOG_FORMAT. A device
  *  whose env is local gives the user key to development nodes only, and compares no log store.
  *  A document that verified once in this runtime is not verified again. Throws node_unverified. */
 function verifyNode(material) {
@@ -461,7 +461,7 @@ function verifyNode(material) {
   const store = LOG_STORES[env];
   if (env !== "local" && store === undefined) throw fail("node_unverified", "placement");
   const verified = verifyNodeFor(material, {
-    env: env, log: env === "local" ? null : store, format: LOG_FORMAT, roles: ["call", "reserve"],
+    env: env, log: env === "local" ? null : store, format: LOG_FORMAT,
   });
   verifiedDocuments.set(digest, verified);
   return verified;

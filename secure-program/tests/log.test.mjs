@@ -76,17 +76,17 @@ test("the vault events are rows with the name and the place of the value", async
   world.putEvents(node, [{ t: "secret_release", time_ms: now - 900, record_id: "r", kind: "vault_secret", field: "value", origin: "https://pay.shop.example/checkout", name: "SHOP_KEY" }], now - 900);
   world.putEvents(node, [{ t: "secret_release", time_ms: now - 950, one_time_id: "two", kind: "one_time", field: "value", origin: "tel:+8215881234", name: "RESIDENT_NUMBER", context: "phone:keypad" }], now - 950);
   world.putEvents(node, [{ t: "totp_code", time_ms: now - 800, record_id: "r", origin: "https://login.example" }], now - 800);
-  world.putEvents(node, [{ t: "secret_request", time_ms: now - 700, record_id: "r", name: "API_KEY", method: "POST", host: "api.example.com", path: "/v1/run", query: "", slot: "header:authorization", body_bytes: 2, body_sha256: "" }], now - 700);
+  world.putEvents(node, [{ t: "secret_release", time_ms: now - 700, record_id: "r", kind: "vault_secret", field: "value", origin: "shell", name: "API_KEY", context: "shell:command" }], now - 700);
   world.putEvents(node, [{ t: "secret_store", time_ms: now - 600, record_id: "r", kind: "vault_password", provider: "vault" }], now - 600);
-  world.putEvents(node, [{ t: "one_time_deposit", time_ms: now - 500, one_time_id: "one", name: "OTP_VALUE", sites: "any", slots: ["field"] }], now - 500);
-  world.putEvents(node, [{ t: "one_time_deposit", time_ms: now - 480, one_time_id: "one", name: "OTP_VALUE", sites: "any", slots: ["field"] }], now - 480);
-  world.putEvents(node, [{ t: "one_time_deposit", time_ms: now - 490, one_time_id: "one", name: "OTP_VALUE", sites: "any", slots: ["field"] }], now - 490);
+  world.putEvents(node, [{ t: "one_time_deposit", time_ms: now - 500, one_time_id: "one", name: "OTP_VALUE", sites: "any" }], now - 500);
+  world.putEvents(node, [{ t: "one_time_deposit", time_ms: now - 480, one_time_id: "one", name: "OTP_VALUE", sites: "any" }], now - 480);
+  world.putEvents(node, [{ t: "one_time_deposit", time_ms: now - 490, one_time_id: "one", name: "OTP_VALUE", sites: "any" }], now - 490);
   world.putEvents(node, [{ t: "one_time_discard", time_ms: now - 300, one_time_id: "one", name: "OTP_VALUE" }], now - 300);
   world.putEvents(node, [{ t: "one_time_discard", time_ms: now - 400, one_time_id: "one", name: "OTP_VALUE" }], now - 400);
   const log = await device.run("read_log", { limit: 50 });
   const groups = groupsOf(log);
   assert.deepEqual(groups.map((group) => group.kind),
-    ["one_time_discarded", "one_time_kept", "secret_saved", "secret_sent", "code", "filled", "pressed"]);
+    ["one_time_discarded", "one_time_kept", "secret_saved", "handed", "code", "filled", "pressed"]);
   // A value that was handed out for the keypad of a call names the number of the call.
   assert.deepEqual([groups[6].name, groups[6].detail], ["RESIDENT_NUMBER", "+8215881234"]);
   // The text the caller declared for that use is not shown as it is: the row says it by its kind.
@@ -94,9 +94,9 @@ test("the vault events are rows with the name and the place of the value", async
   assert.equal(groups[0].time_ms, now - 400);
   // The three nodes of the account each recorded the deposit: one row, at the earliest time.
   assert.equal(groups[1].time_ms, now - 500);
-  assert.equal(groups[3].name, "API_KEY");
-  assert.equal(groups[3].detail, "api.example.com");
-  assert.equal(groups[3].requests[0].target, "api.example.com/v1/run");
+  // A value that was handed to a command of the shell names no place, and the text its caller
+  // declared is not shown as it is.
+  assert.deepEqual([groups[3].name, groups[3].detail, groups[3].context_kind], ["API_KEY", "", ""]);
   assert.equal(groups[2].field, "vault_password");
   assert.equal(groups[5].name, "SHOP_KEY");
   assert.equal(groups[5].detail, "pay.shop.example");

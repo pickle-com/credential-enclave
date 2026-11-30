@@ -13,9 +13,9 @@ const PROBED = [
   "isLogStore", "readLocalDocument", "logPrefix", "parseName", "openBody", "currentSetting", "renewCommand",
   "setCommand", "offCommand", "depositCommand", "sealCommand", "readReply", "openSigned", "listRequest",
   "signedAuthorization", "operatorApprovalBytes", "readReleaseStatement", "verifyProof", "verifyOperatorSignature",
-  "verifyNodeFor", "isSiteHost", "isSitePhone", "isSlot", "readReach", "readSecretPlaintext", "secretPlaintext",
+  "verifyNodeFor", "isSiteHost", "isSitePhone", "readSites", "readSecretPlaintext", "secretPlaintext",
   "readOneTime", "originPhone",
-  "SECRET_NAME", "VAULT_PADDED_BYTES", "VAULT_VALUE_BYTES", "ONE_TIME_VALUE_BYTES", "REQUEST_VALUE_BYTES_MIN",
+  "SECRET_NAME", "VAULT_PADDED_BYTES", "VAULT_VALUE_BYTES", "ONE_TIME_VALUE_BYTES",
   "originHost",
 ];
 
@@ -236,7 +236,7 @@ export function compareVectors(file) {
     let verified = null;
     try {
       verified = verifier.verifyNodeFor(item.material, {
-        env: item.verifier.env, log: item.verifier.log, format: item.verifier.format, roles: item.roles,
+        env: item.verifier.env, log: item.verifier.log, format: item.verifier.format,
       });
     } catch (error) {
       condition = String(error.message);
@@ -250,18 +250,15 @@ export function compareVectors(file) {
   for (const item of secrets.names) expect("secret name " + JSON.stringify(item.text), probe.SECRET_NAME.test(item.text) === item.valid);
   for (const item of secrets.hosts) expect("host " + JSON.stringify(item.text), probe.isSiteHost(item.text) === item.valid);
   for (const item of secrets.phones) expect("phone " + JSON.stringify(item.text), probe.isSitePhone(item.text) === item.valid);
-  for (const item of secrets.slots) expect("slot " + JSON.stringify(item.text), probe.isSlot(item.text) === item.valid);
   for (const item of secrets.reaches) {
-    const reach = probe.readReach(item.sites, item.slots);
-    expect("reach " + JSON.stringify([item.sites, item.slots]), (reach !== null) === item.valid);
+    expect("places " + JSON.stringify(item.sites), (probe.readSites(item.sites) !== null) === item.valid);
   }
   for (const item of secrets.plaintexts) {
     const taken = probe.readSecretPlaintext(JSON.parse(item.plaintext_text));
-    expect("secret plaintext: " + item.name, item.valid ? same(taken, { value: item.read.value, name: item.read.name, sites: item.read.sites, slots: item.read.slots, source: item.read.source }) : taken === null);
+    expect("secret plaintext: " + item.name, item.valid ? same(taken, { value: item.read.value, name: item.read.name, sites: item.read.sites, source: item.read.source }) : taken === null);
   }
   expect("pad steps", same(probe.VAULT_PADDED_BYTES, secrets.pad_steps) && probe.VAULT_VALUE_BYTES === secrets.limits.stored_value_bytes &&
     probe.ONE_TIME_VALUE_BYTES === secrets.limits.one_time_value_bytes);
-  expect("shortest value of a request", probe.REQUEST_VALUE_BYTES_MIN === secrets.limits.request_value_bytes_min);
   // The host a row shows of an origin a node took is the host the node compares with the hosts of
   // a value. An origin without such a host (an empty one in the file) has no host to compare.
   for (const item of vectors.vault_reach.origins) {
@@ -272,22 +269,22 @@ export function compareVectors(file) {
         probe.originPhone(item.text) === (item.phone === null ? null : item.phone.slice(4)));
     }
   }
-  // The places of the cases of a value that is pressed on a keypad are places this program reads.
-  for (const item of vectors.vault_reach.keypad) {
-    expect("reach of the keypad case " + JSON.stringify([item.sites, item.slots]), probe.readReach(item.sites, item.slots) !== null);
+  // The places of the cases a node judges are places this program reads.
+  for (const item of vectors.vault_reach.admits) {
+    expect("places of the case " + JSON.stringify([item.sites, item.origin]), probe.readSites(item.sites) !== null);
   }
   for (const item of secrets.padding) {
     let length = null;
     try {
-      length = probe.secretPlaintext("v".repeat(item.value_bytes), item.name, { sites: item.sites, slots: item.slots }, "device").length;
+      length = probe.secretPlaintext("v".repeat(item.value_bytes), item.name, item.sites, "device").length;
     } catch (error) {
       length = String(error.code);
     }
     expect("padding of a value of " + item.value_bytes + " bytes", length === item.padded_bytes);
   }
   for (const item of secrets.values) {
-    const stored = !throws(() => probe.secretPlaintext(item.value, "SHOP_PIN", { sites: ["shop.example"], slots: ["field"] }, "device"));
-    const oneTime = probe.readOneTime({ id: "n9Z5QwhOttmGGPA8PDR4Hg", name: "SHOP_PIN", sites: ["shop.example"], slots: ["field"], value: item.value }) !== null;
+    const stored = !throws(() => probe.secretPlaintext(item.value, "SHOP_PIN", ["shop.example"], "device"));
+    const oneTime = probe.readOneTime({ id: "n9Z5QwhOttmGGPA8PDR4Hg", name: "SHOP_PIN", sites: ["shop.example"], value: item.value }) !== null;
     expect("value " + JSON.stringify(item.value), stored === item.stored && oneTime === item.one_time);
   }
   expect("operator plaintext", probe.readSecretPlaintext(JSON.parse(secrets.operator_plaintexts.vault_secret)) !== null);

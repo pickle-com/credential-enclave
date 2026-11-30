@@ -1256,7 +1256,7 @@
     const seal = b64uOfLength(member(binding, "seal"), 32);
     if (!isObject(binding) || binding.v !== 4 || sign === null || seal === null) throw unverified("binding");
     const envs = local ? ["prod", "dev", "alpha", "local"] : ["prod", "dev", "alpha"];
-    if (envs.indexOf(binding.env) < 0 || ["call", "reserve", "send"].indexOf(binding.role) < 0) throw unverified("binding");
+    if (envs.indexOf(binding.env) < 0 || ["call", "reserve"].indexOf(binding.role) < 0) throw unverified("binding");
     if (!local && (!isLogStore(binding.log) || !Number.isSafeInteger(binding.format))) throw unverified("binding");
     return { sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format };
   }
@@ -1590,13 +1590,14 @@
   const verifiedDocuments = new Map();
 
   /** Verifies a node from its verification material {document, proof, operator_signature} for a
-   *  verifier {env, log, format, roles} and returns {node, sign_pk, seal_pk, role} read from the
+   *  verifier {env, log, format} and returns {node, sign_pk, seal_pk, role} read from the
    *  binding of its document. The conditions, in this order: attestation (the attestation document
    *  verifies), proof (the proof is the record of a node release in the public ledger whose
    *  measurement is the one of the document), operator_signature (the operator signature approves
    *  that release for the env of the verifier), placement (the env, the log store and the log
-   *  format of the binding are those of the verifier), role (the role of the binding is one the
-   *  verifier looks for). A verifier whose env is local takes the document of a development node
+   *  format of the binding are those of the verifier). The role of a node is no condition: a node
+   *  of either role (call, reserve) takes user keys, and a binding that states another role is no
+   *  binding. A verifier whose env is local takes the document of a development node
    *  instead of the first three conditions. A verifier whose log is null compares no log store.
    *  Throws node_unverified whose message names the first condition that does not hold. */
   function verifyNodeFor(material, verifier) {
@@ -1638,12 +1639,11 @@
         binding.format !== verifier.format)) {
       throw failed("placement");
     }
-    if (verifier.roles.indexOf(binding.role) < 0) throw failed("role");
     return { node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role };
   }
 
   /** Verifies a node for this device: the env is the env of the device, the log store the value of
-   *  that env in LOG_STORES, the log format LOG_FORMAT, and the roles call and reserve. A device
+   *  that env in LOG_STORES, and the log format LOG_FORMAT. A device
    *  whose env is local gives the user key to development nodes only, and compares no log store.
    *  A document that verified once in this runtime is not verified again. Throws node_unverified. */
   function verifyNode(material) {
@@ -1656,7 +1656,7 @@
     const store = LOG_STORES[env];
     if (env !== "local" && store === undefined) throw fail("node_unverified", "placement");
     const verified = verifyNodeFor(material, {
-      env: env, log: env === "local" ? null : store, format: LOG_FORMAT, roles: ["call", "reserve"],
+      env: env, log: env === "local" ? null : store, format: LOG_FORMAT,
     });
     verifiedDocuments.set(digest, verified);
     return verified;
@@ -2196,7 +2196,7 @@
   const RTIME_TOP = 9999999999999;
   // The kinds of events that count as a use of a credential: the requests to a provider and to a
   // mail service, and the uses of a vault value.
-  const USE_KINDS = ["mail_request", "provider_request", "secret_release", "secret_request", "totp_code"];
+  const USE_KINDS = ["mail_request", "provider_request", "secret_release", "totp_code"];
 
   /** The request for a list of record names of a key, signed with its account signing key: {body,
    *  sig}. nonce is the random value of the device the list must state. sift asks a node that holds
@@ -2728,18 +2728,19 @@
     ["refresh", "signed_in"], ["refresh:auth_failure", "signed_in"], ["refresh:scheduled", "signed_in"],
     ["disconnect", "disconnect"], ["account:delete", "account_delete"],
     ["operator:connection_smoke", "smoke"],
-    ["browser:scrub_rebuild", "web_fill"], ["shell:request", "task"], ["tool:naver-mail-setup", "connect"],
+    ["browser:scrub_rebuild", "web_fill"], ["tool:naver-mail-setup", "connect"],
   ]);
 
-  /** The kind of a declared text: the value of the table; a text that begins with vault: or
-   *  phone: has none (the row of such a use says what was done by its own kind: a value shown in
-   *  the vault, a value pressed on the keypad of a call); cli:* is task; everything else is memo
-   *  (the definition shows the text as it is). An absent text has no kind. */
+  /** The kind of a declared text: the value of the table; a text that begins with vault:, phone:
+   *  or shell: has none (the row of such a use says what was done by its own kind: a value shown
+   *  in the vault, a value pressed on the keypad of a call, a value handed to a command); cli:* is
+   *  task; everything else is memo (the definition shows the text as it is). An absent text has no
+   *  kind. */
   function contextKind(context) {
     if (typeof context !== "string" || context === "") return "";
     const kind = CONTEXT_KINDS.get(context);
     if (kind !== undefined) return kind;
-    if (context.indexOf("vault:") === 0 || context.indexOf("phone:") === 0) return "";
+    if (context.indexOf("vault:") === 0 || context.indexOf("phone:") === 0 || context.indexOf("shell:") === 0) return "";
     return context.indexOf("cli:") === 0 ? "task" : "memo";
   }
 
@@ -2817,7 +2818,7 @@
   const ROW_KINDS = new Map([
     ["provider_request", "request"], ["mail_request", "request"], ["token_exchange", "connected"],
     ["token_revoke", "disconnected"], ["token_refresh", "signed_in"], ["token_merge", "signed_in"],
-    ["secret_release", "filled"], ["totp_code", "code"], ["secret_request", "secret_sent"],
+    ["secret_release", "filled"], ["totp_code", "code"],
     ["secret_store", "secret_saved"], ["one_time_deposit", "one_time_kept"],
     ["one_time_discard", "one_time_discarded"],
   ]);
@@ -2890,22 +2891,17 @@
     } else if (kind === "token_refresh" || kind === "token_merge") {
       item.kind = "signed_in";
     } else if (kind === "secret_release") {
-      // A value that was handed out for the keypad of a call names the number of the call.
+      // A value that was handed out for the keypad of a call names the number of the call, and one
+      // that was handed to a command of the user's shell names no place.
       const phone = originPhone(event.origin);
-      item.kind = phone === null ? "filled" : "pressed";
+      const shell = event.origin === "shell";
+      item.kind = shell ? "handed" : phone === null ? "filled" : "pressed";
       item.name = textOf(event.name);
       item.field = textOf(event.field);
-      item.detail = phone === null ? originHost(event.origin) : phone;
+      item.detail = shell ? "" : phone === null ? originHost(event.origin) : phone;
     } else if (kind === "totp_code") {
       item.kind = "code";
       item.detail = originHost(event.origin);
-    } else if (kind === "secret_request") {
-      item.kind = "secret_sent";
-      item.name = textOf(event.name);
-      item.detail = textOf(event.host);
-      item.method = textOf(event.method);
-      item.target = textOf(event.host) + textOf(event.path);
-      item.request = true;
     } else if (kind === "secret_store") {
       item.kind = "secret_saved";
       item.name = textOf(event.name);
@@ -3751,7 +3747,7 @@
   // released with, or null for a program released without one. The definition is no part of this
   // source: an app binary draws the definition whose bytes have this SHA-256, and no other. The
   // assembly puts the value into the line below from secure-program/SCREENS_SHA256.
-  const SCREENS_DIGEST = "0fd15545302e9ef6fa966bd0c41caed2b64d3e08ae902fecb24c3f6f7572a680";
+  const SCREENS_DIGEST = "090c1b5220252e6776e15c703c8923eab5fc048f10ea90affd904411344c3ea1";
 
   // The protected screen this runtime opened and did not close (a session of showScreen), or null.
   let openScreen = null;
@@ -4308,23 +4304,10 @@
   const VAULT_PADDED_BYTES = [256, 512, 1024, 2048, 4096, 8192, 12272];
   const VAULT_VALUE_BYTES = 12000;
   const ONE_TIME_VALUE_BYTES = 1024;
-  const REQUEST_VALUE_BYTES_MIN = 8;
   // How often the id of a one-time value the nodes took is registered at the backend before the
   // deposit ends with the failure of the registration.
   const ONE_TIME_REGISTER_TRIES = 3;
   const VAULT_SITES_MAX = 8;
-  const VAULT_SLOTS_MAX = 4;
-  const VAULT_SLOT_NAME_BYTES = 64;
-  // The request headers no slot names: the headers a node of the send role leaves out, and the
-  // headers it refuses a call for.
-  const VAULT_RESERVED_HEADERS = [
-    "host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection",
-    "upgrade", "te", "trailer", "expect", "accept-encoding", "proxy-authorization", "range",
-    "if-range", "accept-charset",
-    "x-http-method-override", "x-http-method", "x-method-override", "forwarded", "x-forwarded-host",
-    "x-forwarded-server", "x-forwarded-uri", "x-forwarded-prefix", "x-original-url",
-    "x-original-uri", "x-original-host", "x-rewrite-url", "x-host", "x-http-host-override",
-  ];
 
   // ---- The form of a named secret ----
 
@@ -4349,50 +4332,11 @@
     return typeof text === "string" && /^tel:\+[1-9][0-9]{6,14}$/.test(text);
   }
 
-  /** Whether a slot is one of a value a node hands out to the process that asked for it: field (an
-   *  input of a web page) and keypad (the keypad of a phone call). Every other slot is a slot of a
-   *  request. */
-  function isHandedOutSlot(slot) {
-    return slot === "field" || slot === "keypad";
-  }
-
-  /** Whether a code point is a control character or a white space character. */
-  function isBlank(code) {
-    return code <= 0x20 || (code >= 0x7f && code <= 0xa0) || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) ||
-      code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000;
-  }
-
-  /** Whether a name holds neither a control character nor a white space character. */
-  function plainName(name) {
-    for (const symbol of name) {
-      if (isBlank(symbol.codePointAt(0))) return false;
-    }
-    return true;
-  }
-
-  /** Whether a text is a slot: field (an input of a web page), keypad (the keypad of a phone call),
-   *  path, basic:user, basic:password, header:<name> (1 to 64 characters of a to z, 0 to 9 and "-",
-   *  and no reserved header), query:<name> and form:<name> (1 to 64 unreserved characters), or
-   *  json:<name> (1 to 64 bytes without a control or white space character: object keys joined by
-   *  "."). */
-  function isSlot(slot) {
-    if (typeof slot !== "string") return false;
-    if (isHandedOutSlot(slot) || slot === "path" || slot === "basic:user" || slot === "basic:password") return true;
-    const colon = slot.indexOf(":");
-    if (colon < 0) return false;
-    const kind = slot.slice(0, colon);
-    const name = slot.slice(colon + 1);
-    const size = utf8(name).length;
-    if (size < 1 || size > VAULT_SLOT_NAME_BYTES) return false;
-    if (kind === "header") return /^[a-z0-9-]+$/.test(name) && VAULT_RESERVED_HEADERS.indexOf(name) < 0;
-    if (kind === "query" || kind === "form") return /^[A-Za-z0-9._~-]+$/.test(name);
-    if (kind === "json") return plainName(name) && name.split(".").every(function (key) { return key !== ""; });
-    return false;
-  }
-
-  /** Reads the places a value may go to: the text "any" (every place), or 1 to VAULT_SITES_MAX
-   *  places, none twice. A place is a host or a phone number. Returns "any", the places, or null for
-   *  any other form. */
+  /** Reads the places a value may be used at: the text "any" (every place: every web page, every
+   *  phone call and every command of the user's shell), or 1 to VAULT_SITES_MAX places, none twice.
+   *  A place is a host or a phone number. A value that names its places is typed into the pages of
+   *  its hosts and of the hosts below them and pressed on the keypad of the calls to its numbers,
+   *  and it is handed to no command. Returns "any", the places, or null for any other form. */
   function readSites(sites) {
     if (sites === "any") return "any";
     if (!Array.isArray(sites) || sites.length < 1 || sites.length > VAULT_SITES_MAX) return null;
@@ -4404,69 +4348,26 @@
     return places;
   }
 
-  /** Reads where a value may be used: sites (readSites) and slots, 1 to VAULT_SLOTS_MAX slots, none
-   *  twice, that are slots of a value that is handed out (field, keypad) or slots of a request, and
-   *  never some of both. The places and the slots belong together: a value with slots of a request
-   *  names hosts only and not "any"; a value that is handed out and names its places names a host
-   *  exactly when it has the slot field and a phone number exactly when it has the slot keypad; a
-   *  value of every place is handed out. Returns {sites, slots}, or null for any other form. */
-  function readReach(sites, slots) {
-    const places = readSites(sites);
-    if (places === null) return null;
-    if (!Array.isArray(slots) || slots.length < 1 || slots.length > VAULT_SLOTS_MAX) return null;
-    const read = [];
-    for (const slot of slots) {
-      if (!isSlot(slot) || read.indexOf(slot) >= 0) return null;
-      read.push(slot);
-    }
-    const handedOut = read.every(isHandedOutSlot);
-    if (!handedOut && read.some(isHandedOutSlot)) return null;
-    if (places === "any") return handedOut ? { sites: places, slots: read } : null;
-    const phones = places.some(isSitePhone);
-    const hosts = places.some(function (place) { return !isSitePhone(place); });
-    if (handedOut) {
-      if (hosts !== (read.indexOf("field") >= 0) || phones !== (read.indexOf("keypad") >= 0)) return null;
-    } else if (phones) {
-      return null;
-    }
-    return { sites: places, slots: read };
-  }
-
-  /** Where a value may be used once its places are places: the text "any", or a list of places. A
-   *  value that is handed out (slots holds field, keypad or both) has the slots its places use:
-   *  field and keypad at every place, and of listed places field when a host is among them and
-   *  keypad when a phone number is. A value that is put into requests names hosts and keeps its
-   *  slots. Returns {sites, slots}, or null when the value cannot have these places. */
-  function reachOfPlaces(slots, places) {
-    if (!slots.every(isHandedOutSlot)) return Array.isArray(places) ? readReach(places, slots) : null;
-    if (places === "any") return readReach("any", ["field", "keypad"]);
-    if (!Array.isArray(places)) return null;
-    const used = [];
-    if (places.some(function (place) { return !isSitePhone(place); })) used.push("field");
-    if (places.some(isSitePhone)) used.push("keypad");
-    return readReach(places, used);
-  }
-
-  /** Whether two lists of hosts or of slots name the same members in whatever order; the text "any"
-   *  equals itself alone. */
+  /** Whether two lists of places name the same members in whatever order; the text "any" equals
+   *  itself alone. */
   function sameMembers(one, other) {
     if (!Array.isArray(one) || !Array.isArray(other)) return one === "any" && other === "any";
     return one.every(function (item) { return other.indexOf(item) >= 0; }) &&
       other.every(function (item) { return one.indexOf(item) >= 0; });
   }
 
-  /** The plaintext of a record of kind vault_secret: value, name, sites, slots, source and pad, in
-   *  this order. pad is a text of "." that brings the plaintext to the shortest step of
-   *  VAULT_PADDED_BYTES it fits. reach is the places of the value: a list, or "any". A value that
+  /** The plaintext of a record of kind vault_secret: value, name, sites, source and pad, in this
+   *  order. pad is a text of "." that brings the plaintext to the shortest step of
+   *  VAULT_PADDED_BYTES it fits. sites is the places of the value: a list, or "any". A value that
    *  is empty or holds U+0000 is invalid_input; one beyond the limit of a value, and a plaintext
    *  beyond the longest step, is too_large. */
-  function secretPlaintext(value, name, reach, source) {
+  function secretPlaintext(value, name, sites, source) {
     if (typeof value !== "string" || value === "" || value.indexOf(String.fromCharCode(0)) >= 0) {
       throw fail("invalid_input", "value");
     }
     if (utf8(value).length > VAULT_VALUE_BYTES) throw fail("too_large", "value");
     const written = function (pad) {
-      return jsonBytes({ value: value, name: name, sites: reach.sites, slots: reach.slots, source: source, pad: pad });
+      return jsonBytes({ value: value, name: name, sites: sites, source: source, pad: pad });
     };
     const bare = written("").length;
     let padded = -1;
@@ -4477,25 +4378,6 @@
     let pad = "";
     for (let i = bare; i < padded; i += 1) pad += ".";
     return written(pad);
-  }
-
-  /** Refuses a value the user entered for places of requests when no node would send it: fewer than
-   *  REQUEST_VALUE_BYTES_MIN bytes are left of it without the white space characters, the control
-   *  characters and U+FEFF at its ends. A node searches the response of a request for the value it
-   *  put in, and it looks for no shorter form. A value that is handed out (for an input of a web
-   *  page, for the keypad of a call) has no such limit. */
-  function checkRequestValue(value, reach) {
-    if (typeof value !== "string" || reach.slots.every(isHandedOutSlot)) return;
-    const symbols = Array.from(value);
-    const stripped = function (symbol) {
-      const code = symbol.codePointAt(0);
-      return isBlank(code) || code === 0xfeff;
-    };
-    let from = 0;
-    let to = symbols.length;
-    while (from < to && stripped(symbols[from])) from += 1;
-    while (to > from && stripped(symbols[to - 1])) to -= 1;
-    if (utf8(symbols.slice(from, to).join("")).length < REQUEST_VALUE_BYTES_MIN) throw fail("invalid_input", "value");
   }
 
   // ---- The records ----
@@ -4523,49 +4405,50 @@
     return read;
   }
 
-  /** Reads the plaintext object of a record of kind vault_secret: {value, name, sites, slots,
-   *  source}, or null when it has not the form of a named secret: a value that is a text, a name,
-   *  places and slots a value may be used at (sites is a list, or "any"), and where the value came
-   *  from (device or operator). Members this program does not know are passed over. */
+  /** Reads the plaintext object of a record of kind vault_secret: {value, name, sites, source}, or
+   *  null when it has not the form of a named secret: a value that is a text, a name, the places
+   *  the value may be used at (a list, or "any"), and where the value came from (device or
+   *  operator). Members this program does not know are passed over: a record made before this
+   *  grammar holds a member slots, which is not read. */
   function readSecretPlaintext(plain) {
     if (!isObject(plain)) return null;
-    const reach = readReach(plain.sites, plain.slots);
+    const sites = readSites(plain.sites);
     if (typeof plain.value !== "string" || typeof plain.name !== "string" || !SECRET_NAME.test(plain.name) ||
-        reach === null || (plain.source !== "device" && plain.source !== "operator")) {
+        sites === null || (plain.source !== "device" && plain.source !== "operator")) {
       return null;
     }
-    return { value: plain.value, name: plain.name, sites: reach.sites, slots: reach.slots, source: plain.source };
+    return { value: plain.value, name: plain.name, sites: sites, source: plain.source };
   }
 
   // ---- The one-time values ----
 
-  /** Reads a one-time value {id, name, sites, slots, value} as a deposit command carries it: an id
-   *  of 16 bytes, a name, the places it may be used (every host with the one slot field, or hosts
-   *  with their slots) and a value of 1 to ONE_TIME_VALUE_BYTES bytes without a control character.
-   *  Returns the value with its places as they are written, or null. */
+  /** Reads a one-time value {id, name, sites, value} as a deposit command carries it: an id of 16
+   *  bytes, a name, the places it may be used at (a list, or "any") and a value of 1 to
+   *  ONE_TIME_VALUE_BYTES bytes without a control character. Returns the value with its places as
+   *  they are written, or null. */
   function readOneTime(oneTime) {
     if (!isObject(oneTime) || b64uOfLength(oneTime.id, 16) === null || typeof oneTime.name !== "string" ||
         !SECRET_NAME.test(oneTime.name)) {
       return null;
     }
-    const reach = readReach(oneTime.sites, oneTime.slots);
+    const sites = readSites(oneTime.sites);
     const value = oneTime.value;
-    if (reach === null || typeof value !== "string" || value === "" || hasControl(value) ||
+    if (sites === null || typeof value !== "string" || value === "" || hasControl(value) ||
         utf8(value).length > ONE_TIME_VALUE_BYTES) {
       return null;
     }
-    return { id: oneTime.id, name: oneTime.name, sites: reach.sites, slots: reach.slots, value: value };
+    return { id: oneTime.id, name: oneTime.name, sites: sites, value: value };
   }
 
   /** The deposit command of a one-time value for one node. It carries no user key. */
   function depositCommand(key, base, one) {
     const command = commandHead("deposit", base, key);
-    command.one_time = { id: one.id, name: one.name, sites: one.sites, slots: one.slots, value: one.value };
+    command.one_time = { id: one.id, name: one.name, sites: one.sites, value: one.value };
     return command;
   }
 
   /** Deposits a one-time value with the nodes of the assignment of the account that verify, and
-   *  registers its id on the item. oneTime is {name, sites, slots, value}: the name and the places
+   *  registers its id on the item. oneTime is {name, sites, value}: the name and the places
    *  are what the screen showed the user. The value is sealed to the nodes as a command signed with
    *  the account signing key, and is taken by a node only while it holds a delegation of the key.
    *  When no node took it and one answered that it holds no delegation, the renew command goes out
@@ -4577,12 +4460,11 @@
   async function depositOneTime(judged, oneTime, turn, operator) {
     const key = judged.key;
     const id = native.randomBytes(16);
-    const one = readOneTime({ id: id, name: oneTime.name, sites: oneTime.sites, slots: oneTime.slots, value: oneTime.value });
+    const one = readOneTime({ id: id, name: oneTime.name, sites: oneTime.sites, value: oneTime.value });
     if (one === null) {
       const long = typeof oneTime.value === "string" && utf8(oneTime.value).length > ONE_TIME_VALUE_BYTES;
       throw fail(long ? "too_large" : "invalid_input", "one-time value");
     }
-    const reach = { sites: one.sites, slots: one.slots };
     await ensureOn(key, turn);
     const make = function (base) { return depositCommand(key, base, one); };
     const taken = function (sent) { return sent.replies.some(function (reply) { return reply.ok === true; }); };
@@ -4594,7 +4476,7 @@
       if (!taken(sent)) throw fail("grant_required");
     }
     if (!taken(sent)) throw fail(sent.failure === null ? "unavailable" : sent.failure);
-    const body = { one_time_id: id, sites: reach.sites, slots: reach.slots };
+    const body = { one_time_id: id, sites: one.sites };
     if (operator === true) body.source = "operator";
     // The value is with the nodes now. A value whose id did not reach the backend could not be used,
     // and would hold one of the places of the account at the nodes until they erase it. The backend
@@ -4792,43 +4674,18 @@
     return session;
   }
 
-  /** The places of a value as a screen shows them: [{slot, kind, name}]. kind is field, path,
-   *  basic_user, basic_password, or header, query, form, json with the name of the place. */
-  function shownPlaces(slots) {
-    return slots.map(function (slot) {
-      if (slot === "basic:user") return { slot: slot, kind: "basic_user", name: "" };
-      if (slot === "basic:password") return { slot: slot, kind: "basic_password", name: "" };
-      const colon = slot.indexOf(":");
-      if (colon < 0) return { slot: slot, kind: slot, name: "" };
-      return { slot: slot, kind: slot.slice(0, colon), name: slot.slice(colon + 1) };
-    });
-  }
-
-  /** The places a value may go to as a screen shows them: [{site, kind, text}]. kind is host or
-   *  phone, and text what a screen writes of the place: the host, or the phone number without
-   *  "tel:". */
+  /** The places a value may be used at as a screen shows them: {sites, site_items, any_site}.
+   *  any_site says that the value is used at every place. sites is the list of the places, empty
+   *  for a value of every place and for a value whose places the device does not know. site_items
+   *  [{site, kind, text}] names the same places with what a screen writes of each: kind is host or
+   *  phone, and text the host, or the phone number without "tel:". */
   function shownSites(sites) {
-    return sites.map(function (site) {
-      return isSitePhone(site) ? { site: site, kind: "phone", text: site.slice(4) } : { site: site, kind: "host", text: site };
-    });
-  }
-
-  /** What the screen of a named secret shows of where its value may be used. use is request for a
-   *  value that is put into requests, call for one that is pressed on the keypad of a call and
-   *  typed into no page, and page for every other; page and call say each for itself whether the
-   *  value is typed into pages and whether it is pressed on a keypad. reach is null for a value
-   *  whose places the device does not know. */
-  function shownReach(reach) {
-    if (reach === null) {
-      return { use: "page", page: true, call: false, sites: [], site_items: [], any_site: false, places: [] };
-    }
-    const handedOut = reach.slots.every(isHandedOutSlot);
-    const page = reach.slots.indexOf("field") >= 0;
-    const call = reach.slots.indexOf("keypad") >= 0;
-    const sites = Array.isArray(reach.sites) ? reach.sites : [];
+    const places = Array.isArray(sites) ? sites : [];
     return {
-      use: !handedOut ? "request" : call && !page ? "call" : "page", page: page, call: call,
-      sites: sites, site_items: shownSites(sites), any_site: reach.sites === "any", places: shownPlaces(reach.slots),
+      sites: places, any_site: sites === "any",
+      site_items: places.map(function (site) {
+        return isSitePhone(site) ? { site: site, kind: "phone", text: site.slice(4) } : { site: site, kind: "host", text: site };
+      }),
     };
   }
 
@@ -4837,8 +4694,8 @@
     return error !== null && typeof error === "object" && error.status === 404;
   }
 
-  /** Reads the item of a named secret for its screen: {state, one_time, label, reach, plain}. state
-   *  is absent when the backend has no such item. reach is the places the screen shows, or null:
+  /** Reads the item of a named secret for its screen: {state, one_time, label, sites, plain}. state
+   *  is absent when the backend has no such item. sites is the places the screen shows, or null:
    *  those of the opened record for an item that holds a record (plain is its plaintext, and null
    *  when the record does not open with the key of this device), those the backend names for an
    *  item without a value (null when they have not the form of places), and none for a one-time
@@ -4847,16 +4704,15 @@
     const answered = await settled(api("GET", VAULT_PATH + "/secret/" + name, null, null, null, turn));
     if (!answered.ok) {
       if (!isNotFound(answered.error)) throw answered.error;
-      return { state: "absent", one_time: false, label: "", reach: null, plain: null };
+      return { state: "absent", one_time: false, label: "", sites: null, plain: null };
     }
     const item = answered.value;
     const read = {
       state: item.state === "ready" ? "ready" : "empty", one_time: item.one_time === true,
-      label: declaredText(item.label, 80), reach: null, plain: null,
+      label: declaredText(item.label, 80), sites: null, plain: null,
     };
     if (read.state === "empty") {
-      const reach = readReach(item.sites, item.slots);
-      if (reach !== null) read.reach = reach;
+      read.sites = readSites(item.sites);
     } else if (!read.one_time && isObject(item.record)) {
       try {
         const plain = openVaultRecord(judged.key, item.record, "vault_secret");
@@ -4864,22 +4720,22 @@
       } catch (error) {
         read.plain = null;
       }
-      if (read.plain !== null) read.reach = { sites: read.plain.sites, slots: read.plain.slots };
+      if (read.plain !== null) read.sites = read.plain.sites;
     }
     return read;
   }
 
   /** open_secret: the screen of one named secret. An item without a value takes one there; an item
-   *  with a value shows it and the places it may be used, and has those places changed: a place is
-   *  added (add_site), a place is removed (remove_site), and a value that is handed out is set to be
-   *  used at every place (use_anywhere). The procedure ends when the screen closed, with
-   *  {name, state, deleted}: state is the state of the item then. */
+   *  with a value shows it and the places it may be used at, and has those places changed: a place
+   *  is added (add_site), a place is removed (remove_site), and the value is set to be used at every
+   *  place (use_anywhere). The procedure ends when the screen closed, with {name, state, deleted}:
+   *  state is the state of the item then. */
   async function openSecretProcedure(args, turn) {
     const judged = await presentKey(turn);
     const name = textOf(args.name);
     if (!SECRET_NAME.test(name)) throw fail("invalid_input", "name");
     let read = await readSecretItem(judged, name, turn);
-    if (read.state === "empty" && read.reach === null) throw fail("invalid_state", "places");
+    if (read.state === "empty" && read.sites === null) throw fail("invalid_state", "places");
     // A one-time value is deposited with nodes that hold a delegation. The user learns that the
     // delegation is off before entering a value, not after.
     if (read.one_time && read.state === "empty") await ensureOn(judged.key, turn);
@@ -4888,39 +4744,35 @@
       return Object.assign({
         label: read.label === "" ? name : read.label, state: read.state, one_time: read.one_time,
         source: read.plain === null ? "" : read.plain.source, openable: read.plain !== null,
-      }, shownReach(read.reach));
+      }, shownSites(read.sites));
     };
     const closed = function (deleted) {
       return { name: name, state: deleted ? "absent" : read.state, deleted: deleted };
     };
-    // Seals the value of the item anew with other places (reachOfPlaces). The value, the name and
-    // where the value came from stay; the record gets a new id and a new nonce.
+    // Seals the value of the item anew with other places. The value, the name and where the value
+    // came from stay; the record gets a new id and a new nonce.
     const rebind = async function (places, actionTurn) {
       const plain = read.plain;
-      const reach = reachOfPlaces(plain.slots, places);
-      if (reach === null) throw fail("invalid_input", "place");
-      const record = sealVaultRecord(judged, "vault_secret", secretPlaintext(plain.value, name, reach, plain.source));
-      await api("POST", VAULT_PATH + "/secret/" + name + "/binding", { record: record, sites: reach.sites, slots: reach.slots },
-        null, null, actionTurn);
-      read.plain = { value: plain.value, name: name, sites: reach.sites, slots: reach.slots, source: plain.source };
-      read.reach = reach;
-      updateScreen(session, shownReach(reach));
+      const sites = readSites(places);
+      if (sites === null) throw fail("invalid_input", "place");
+      const record = sealVaultRecord(judged, "vault_secret", secretPlaintext(plain.value, name, sites, plain.source));
+      await api("POST", VAULT_PATH + "/secret/" + name + "/binding", { record: record, sites: sites }, null, null, actionTurn);
+      read.plain = { value: plain.value, name: name, sites: sites, source: plain.source };
+      read.sites = sites;
+      updateScreen(session, shownSites(sites));
       return {};
     };
     const actions = {
       save: { confirm: true, run: async function (given, actionTurn) {
-        const reach = read.reach;
-        if (read.state !== "empty" || reach === null) throw fail("invalid_state", read.state);
+        const sites = read.sites;
+        if (read.state !== "empty" || sites === null) throw fail("invalid_state", read.state);
         // The name and the places bound to the value are the ones this screen showed.
         try {
           if (read.one_time) {
-            checkRequestValue(given.value, reach);
-            await depositOneTime(judged, { name: name, sites: reach.sites, slots: reach.slots, value: given.value }, actionTurn, false);
+            await depositOneTime(judged, { name: name, sites: sites, value: given.value }, actionTurn, false);
           } else {
-            const plaintext = secretPlaintext(given.value, name, reach, "device");
-            checkRequestValue(given.value, reach);
             await api("PUT", VAULT_PATH + "/secret/" + name, {
-              record: sealVaultRecord(judged, "vault_secret", plaintext), sites: reach.sites, slots: reach.slots,
+              record: sealVaultRecord(judged, "vault_secret", secretPlaintext(given.value, name, sites, "device")), sites: sites,
             }, null, null, actionTurn);
           }
         } catch (error) {
@@ -4969,8 +4821,6 @@
       } },
       use_anywhere: { confirm: true, run: async function (given, actionTurn) {
         if (read.plain === null) throw fail("invalid_state", "no record of this device");
-        // Only a value that is handed out is used at every place. A value that is put into requests
-        // goes to the hosts it names.
         return rebind("any", actionTurn);
       } },
       delete: { confirm: true, run: async function (given, actionTurn) {
@@ -4990,9 +4840,8 @@
   }
 
   /** open_secret_add: the screen on which the user makes a named secret: its label and its value,
-   *  and a place when the user wants the value used at that place alone. It ends with {name, state}
-   *  once it saved. A value made here is handed out: without a place it is used at every place, and
-   *  with one at that place. */
+   *  and a site when the user wants the value used at that site alone. It ends with {name, state}
+   *  once it saved. Without a site the value is used at every place, and with one at that site. */
   async function openSecretAddProcedure(args, turn) {
     const judged = await presentKey(turn);
     let session = null;
@@ -5000,21 +4849,19 @@
       save: { confirm: true, run: async function (given, actionTurn) {
         const label = textOf(given.label).trim();
         const host = textOf(given.host);
-        const reach = reachOfPlaces(["field"], host === "" ? "any" : [host]);
-        if (label === "" || Array.from(label).length > 80 || hasControl(label) || reach === null) {
+        const sites = host === "" ? "any" : readSites([host]);
+        if (label === "" || Array.from(label).length > 80 || hasControl(label) || sites === null) {
           throw fail("invalid_input", "secret");
         }
         // The value is checked before the item is made, whatever name the item gets.
-        secretPlaintext(given.value, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", reach, "device");
-        const made = await api("POST", VAULT_PATH + "/secret", { label: label, sites: reach.sites, slots: reach.slots },
-          null, null, actionTurn);
+        secretPlaintext(given.value, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", sites, "device");
+        const made = await api("POST", VAULT_PATH + "/secret", { label: label, sites: sites }, null, null, actionTurn);
         const name = textOf(made.name);
         const named = SECRET_NAME.test(name);
         try {
           if (!named) throw fail("unavailable", "name");
           await api("PUT", VAULT_PATH + "/secret/" + name, {
-            record: sealVaultRecord(judged, "vault_secret", secretPlaintext(given.value, name, reach, "device")),
-            sites: reach.sites, slots: reach.slots,
+            record: sealVaultRecord(judged, "vault_secret", secretPlaintext(given.value, name, sites, "device")), sites: sites,
           }, null, null, actionTurn);
         } catch (failure) {
           // The item this action made holds no value: it is removed again.
@@ -5025,9 +4872,7 @@
         return {};
       } },
     };
-    session = await showScreen("vault_secret_add", {
-      character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
-    }, Object.assign(actions, closingActions(function () { cancelScreen(session); })));
+    session = await showScreen("vault_secret_add", {}, Object.assign(actions, closingActions(function () { cancelScreen(session); })));
     return session;
   }
   // ---- compat_bridge.js ----
@@ -5991,10 +5836,9 @@
 
   // ---- The vault ----
 
-  // What separates the names of a list an action of the UI definition gives as one text: commas and
-  // white space between hosts, white space alone between slots (a json slot may hold a comma).
+  // What separates the places of a list an action of the UI definition gives as one text: commas
+  // and white space.
   const COMPAT_HOST_SEPARATOR = /[\s,]+/;
-  const COMPAT_SLOT_SEPARATOR = /\s+/;
 
   const COMPAT_OWNER_AUTH = {
     en: { reveal: "Show the saved value", change: "Change where the saved value can be used", remove: "Delete the saved value" },
@@ -6043,8 +5887,8 @@
    *  operator), and a one-time value is deposited with the nodes instead of being made a record.
    *  With a name the places of the item come from the backend and must be the ones the screen
    *  showed (binding_changed otherwise). Without a name an item is made from the label and the
-   *  sites given, and removed again when the value could not be stored in it: such a value is handed
-   *  out, at every place when sites is "any" and at the places given otherwise (reachOfPlaces). */
+   *  sites given, and removed again when the value could not be stored in it: such a value is used
+   *  at every place when sites is "any" and at the places given otherwise. */
   async function compatStoreSecret(args, turn) {
     const given = textOf(args.name);
     const name = given.trim();
@@ -6052,24 +5896,20 @@
     const judged = await presentKey(turn);
     if (name === "") return compatStoreNewSecret(args, judged, turn);
     const item = await api("GET", VAULT_PATH + "/secret/" + name, null, null, null, turn);
-    const reach = readReach(item.sites, item.slots);
-    if (item.name !== name || reach === null) throw fail("unavailable", "secret");
-    for (const part of ["sites", "slots"]) {
-      if (!compatListGiven(args[part])) continue;
-      const shown = compatList(args[part], part === "sites" ? COMPAT_HOST_SEPARATOR : COMPAT_SLOT_SEPARATOR);
-      if (shown === null) throw fail("invalid_input", part);
-      if (!sameMembers(shown, reach[part])) throw fail("binding_changed", part);
+    const sites = readSites(item.sites);
+    if (item.name !== name || sites === null) throw fail("unavailable", "secret");
+    if (compatListGiven(args.sites)) {
+      const shown = compatList(args.sites, COMPAT_HOST_SEPARATOR);
+      if (shown === null) throw fail("invalid_input", "sites");
+      if (!sameMembers(shown, sites)) throw fail("binding_changed", "sites");
     }
     if (item.one_time === true) {
-      checkRequestValue(args.value, reach);
-      const kept = await depositOneTime(judged, { name: name, sites: reach.sites, slots: reach.slots, value: args.value },
-        turn, true);
+      const kept = await depositOneTime(judged, { name: name, sites: sites, value: args.value }, turn, true);
       return { name: name, state: compatSavedState(kept) };
     }
-    const plaintext = secretPlaintext(args.value, name, reach, "operator");
-    checkRequestValue(args.value, reach);
+    const plaintext = secretPlaintext(args.value, name, sites, "operator");
     const saved = await api("PUT", VAULT_PATH + "/secret/" + name, {
-      record: sealVaultRecord(judged, "vault_secret", plaintext), sites: reach.sites, slots: reach.slots, source: "operator",
+      record: sealVaultRecord(judged, "vault_secret", plaintext), sites: sites, source: "operator",
     }, null, null, turn);
     return { name: name, state: compatSavedState(saved) };
   }
@@ -6077,24 +5917,20 @@
   async function compatStoreNewSecret(args, judged, turn) {
     const label = textOf(args.label).trim();
     if (label === "" || Array.from(label).length > 80 || hasControl(label)) throw fail("invalid_input", "label");
-    const places = compatList(args.sites, COMPAT_HOST_SEPARATOR);
-    const wanted = places === null ? null : reachOfPlaces(["field"], places);
+    const wanted = readSites(compatList(args.sites, COMPAT_HOST_SEPARATOR));
     if (wanted === null) throw fail("invalid_input", "sites");
     // The value is checked before the item is made, whatever name the item gets.
     secretPlaintext(args.value, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", wanted, "operator");
-    const made = await api("POST", VAULT_PATH + "/secret", { label: label, sites: wanted.sites, slots: wanted.slots },
-      null, null, turn);
+    const made = await api("POST", VAULT_PATH + "/secret", { label: label, sites: wanted }, null, null, turn);
     const name = textOf(made.name);
     const named = SECRET_NAME.test(name);
     try {
       if (!named) throw fail("unavailable", "name");
-      const reach = readReach(made.sites, made.slots);
-      if (reach === null || !sameMembers(wanted.sites, reach.sites) || !sameMembers(wanted.slots, reach.slots)) {
-        throw fail("binding_changed", "secret");
-      }
+      const sites = readSites(made.sites);
+      if (sites === null || !sameMembers(wanted, sites)) throw fail("binding_changed", "secret");
       const record = sealVaultRecord(judged, "vault_secret", secretPlaintext(args.value, name, wanted, "operator"));
       const saved = await api("PUT", VAULT_PATH + "/secret/" + name, {
-        record: record, sites: wanted.sites, slots: wanted.slots, source: "operator",
+        record: record, sites: wanted, source: "operator",
       }, null, null, turn);
       return { name: name, state: compatSavedState(saved) };
     } catch (failure) {
@@ -6123,11 +5959,11 @@
     const item = await api("GET", VAULT_PATH + "/secret/" + name, null, null, null, turn);
     const plain = compatOpenSecret(judged, item, name);
     await compatOwnerAuth(turn, "reveal");
-    return { name: name, value: plain.value, sites: plain.sites, slots: plain.slots, source: plain.source };
+    return { name: name, value: plain.value, sites: plain.sites, source: plain.source };
   }
 
   /** update_secret: changes the places the value of an item may be used at: sites is the text "any"
-   *  or the places, and the slots follow them (reachOfPlaces). An item with a record has it opened
+   *  or the places. An item with a record has it opened
    *  and a new record with the new places made; the value, the name and where the value came from
    *  stay. An item without a value has the places of its copy changed only. A one-time value that
    *  was deposited is held by the nodes with the places it was deposited for, and the device cannot
@@ -6141,19 +5977,13 @@
     const filled = item.record !== undefined && item.record !== null;
     if (item.one_time === true && item.state === "ready") throw fail("invalid_state", "one-time value");
     const plain = filled ? compatOpenSecret(judged, item, name) : null;
-    const slots = plain !== null ? plain.slots : item.slots;
-    const reach = Array.isArray(slots) ? reachOfPlaces(slots, sites) : null;
-    if (reach === null) throw fail("invalid_input", "sites");
     await compatOwnerAuth(turn, "change");
-    const body = { sites: reach.sites, slots: reach.slots };
+    const body = { sites: sites };
     if (plain !== null) {
-      body.record = sealVaultRecord(judged, "vault_secret", secretPlaintext(plain.value, name, reach, plain.source));
+      body.record = sealVaultRecord(judged, "vault_secret", secretPlaintext(plain.value, name, sites, plain.source));
     }
     const saved = await api("POST", VAULT_PATH + "/secret/" + name + "/binding", body, null, null, turn);
-    return {
-      name: name, sites: Array.isArray(saved.sites) ? saved.sites : reach.sites,
-      slots: Array.isArray(saved.slots) ? saved.slots : reach.slots,
-    };
+    return { name: name, sites: Array.isArray(saved.sites) ? saved.sites : sites };
   }
 
   /** delete_secret: removes an item after the device owner authentication. An item the backend has

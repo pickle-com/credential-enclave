@@ -348,7 +348,7 @@ class NodeModel {
       const reading = { keyId: keyId, logPk: c.bytes(held.logPk), nameKey: c.nameKeyOf(c.bytes(held.userKey)) };
       if (this.writeDown) return refused("log_store_unavailable");
       this.world.putEvents(reading, [{
-        t: "one_time_deposit", time_ms: this.now(), one_time_id: one.id, name: one.name, sites: one.sites, slots: one.slots,
+        t: "one_time_deposit", time_ms: this.now(), one_time_id: one.id, name: one.name, sites: one.sites,
       }], this.now());
       const read = this.world.currentSetting(reading, this.now(), this);
       if (read === null || read.state !== "on") {
@@ -666,7 +666,7 @@ export class World {
 
     // The nodes and the commands.
     if (key === "POST /api/secure/v4/nodes") {
-      const nodes = this.nodes.filter((node) => node.assigned && node.role !== "send" && !node.down);
+      const nodes = this.nodes.filter((node) => node.assigned && !node.down);
       return ok({
         user_id: account.userId,
         nodes: nodes.map((node) => ({ route: node.route, material: node.material(), challenge: node.challenge() })),
@@ -694,7 +694,7 @@ export class World {
 
     // The log.
     if (key === "POST /api/secure/v4/log/list") {
-      const node = this.nodes.find((one) => one.assigned && !one.down && one.role !== "send");
+      const node = this.nodes.find((one) => one.assigned && !one.down);
       if (node === undefined) return failed(503, "unavailable");
       const listed = (this.listNode || node).list(body.request);
       if (listed.statement === undefined) return failed(listed.code === "log_store_unavailable" ? 503 : 400, listed.code === "log_store_unavailable" ? "unavailable" : "invalid_input");
@@ -895,8 +895,8 @@ export class World {
     }
     if (key === "POST /api/secure/v4/vault/secret") {
       const name = (body.label.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^[^A-Z]+/, "") || "SECRET").slice(0, 64);
-      account.secrets.set(name, { name: name, label: body.label, sites: body.sites, slots: body.slots, record: null, one_time: false, source: "" });
-      return ok({ name: name, sites: body.sites, slots: body.slots });
+      account.secrets.set(name, { name: name, label: body.label, sites: body.sites, record: null, one_time: false, source: "" });
+      return ok({ name: name, sites: body.sites });
     }
     match = /^\/api\/secure\/v4\/vault\/secret\/([A-Z0-9_]+)(\/binding)?$/.exec(request.path);
     if (match !== null) {
@@ -904,12 +904,12 @@ export class World {
       if (item === undefined) return failed(404, "not_found");
       const held = item.one_time ? account.oneTimes.has(item.name) : item.record !== null;
       if (request.method === "GET" && match[2] === undefined) {
-        const shown = { name: item.name, label: item.label, sites: item.sites, slots: item.slots, state: held ? "ready" : "empty", one_time: item.one_time };
+        const shown = { name: item.name, label: item.label, sites: item.sites, state: held ? "ready" : "empty", one_time: item.one_time };
         if (!item.one_time && item.record !== null) shown.record = item.record;
         return ok(shown);
       }
       if (request.method === "PUT" && match[2] === undefined) {
-        if (!sameList(body.sites, item.sites) || !sameList(body.slots, item.slots)) return failed(409, "binding_changed");
+        if (!sameList(body.sites, item.sites)) return failed(409, "binding_changed");
         if (body.one_time_id !== undefined) {
           if (!item.one_time) return failed(400, "invalid_input");
           account.oneTimes.set(item.name, { id: body.one_time_id, source: body.source });
@@ -926,8 +926,7 @@ export class World {
         if (body.record === undefined && item.record !== null) return failed(400, "invalid_input");
         if (body.record !== undefined) item.record = body.record;
         item.sites = body.sites;
-        item.slots = body.slots;
-        return ok({ name: item.name, sites: item.sites, slots: item.slots });
+        return ok({ name: item.name, sites: item.sites });
       }
       if (request.method === "DELETE" && match[2] === undefined) {
         account.secrets.delete(item.name);
