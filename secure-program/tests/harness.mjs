@@ -48,7 +48,8 @@ export const CONTRACT = JSON.parse(fs.readFileSync(
 // The SHA-256 of the definition of the protected screens the device of the tests holds. That
 // definition draws every screen contract.json names: the tests of the program look at what the
 // program hands a screen and takes from it, not at what a screen looks like.
-export const HELD_SCREENS = crypto.createHash("sha256").update("the definition the device of the tests holds").digest("hex");
+export const HELD_DEFINITION = "the definition the device of the tests holds";
+export const HELD_SCREENS = crypto.createHash("sha256").update(HELD_DEFINITION).digest("hex");
 
 /** The SHA-256 a program names to have every protected screen of contract.json to open. */
 export function bareScreens() {
@@ -642,7 +643,10 @@ export class World {
     if (request.method === "GET" && match !== null) {
       const served = this.programs.find((item) => String(item.version) === match[1]);
       if (served === undefined) return failed(404, "not_found");
-      return ok({ version: served.version, source: served.source, proof: served.proof, operator_signature: served.operator_signature });
+      const answer = { version: served.version, source: served.source, proof: served.proof, operator_signature: served.operator_signature };
+      // The definition of the protected screens of the release, when the backend has it.
+      if (served.screens !== undefined) answer.screens = served.screens;
+      return ok(answer);
     }
 
     // The key of the account.

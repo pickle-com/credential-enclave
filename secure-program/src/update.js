@@ -28,18 +28,33 @@ function servedSourceVerifies(served, listed, runningVersion, env) {
   }
 }
 
+/** The SHA-256 a source names for the definition of its protected screens: 64 hexadecimal
+ *  digits, null when the source names no definition, and undefined when the source does not state
+ *  it on the line the assembly writes. */
+function namedScreens(source) {
+  const found = /\n {2}const SCREENS_DIGEST = (?:null|"([0-9a-f]{64})");\n/.exec(source);
+  if (found === null) return undefined;
+  return found[1] === undefined ? null : found[1];
+}
+
 /** Looks whether the backend serves a program of a higher version and hands the first source that
  *  verifies to the app binary. The releases are looked at from the highest version down, and at
  *  most PROGRAM_CANDIDATES sources are received. A list, a source or a verification that fails
  *  ends the check without a hand-over, and the running program runs on: no answer of the backend
  *  stops it. A device whose env is local hands over the last release listed without verification
  *  whenever its SHA-256, or the SHA-256 of the definition of the protected screens the backend
- *  serves with it, differs from what the app runs and holds, at every check. An app build that
- *  receives and replaces the program by itself has no hand-over, and the check does nothing.
+ *  serves with it, differs from what the app runs and holds, at every check. A developer edits a
+ *  source without raising its version, so such a device takes a release of the running version,
+ *  and it takes none of a lower version. An app build that receives and replaces the program by
+ *  itself has no hand-over, and the check does nothing.
  *
- *  The backend serves the definition of the protected screens of a release beside its source. The
- *  program hands it over as it came: the app binary draws it only when its bytes have the SHA-256
- *  the source names. */
+ *  The backend serves the definition of the protected screens of a release beside its source. A
+ *  source that names a definition is handed over only together with the definition whose bytes
+ *  have the SHA-256 it names. A version is handed over once, so a device that took the source
+ *  without its definition would run that version without the screens of that version until the
+ *  next release. Such a release is passed over as one that does not verify, and the next check
+ *  receives it again. The app binary draws a definition only when its bytes have the SHA-256 the
+ *  running source names. */
 async function checkProgram() {
   if (!has("programAccept")) return;
   const env = deviceEnv();
@@ -60,7 +75,10 @@ async function checkProgram() {
   if (env === "local") {
     const last = releases.length > 0 ? releases[releases.length - 1] : null;
     const held = isHex(running.screens_sha256, 64) ? running.screens_sha256 : null;
-    if (last !== null && (last.sha256 !== running.sha256 || (last.screens !== null && last.screens !== held))) candidates = [last];
+    if (last !== null && last.version >= running.version &&
+        (last.sha256 !== running.sha256 || (last.screens !== null && last.screens !== held))) {
+      candidates = [last];
+    }
   } else {
     candidates = releases
       .filter(function (release) { return release.version > running.version; })
@@ -76,8 +94,12 @@ async function checkProgram() {
     const source = served.value.source;
     if (typeof source !== "string" || source === "") continue;
     if (env !== "local" && !servedSourceVerifies(served.value, candidate, running.version, env)) continue;
-    const screens = served.value.screens;
-    await native.programAccept(typeof screens === "string" && screens !== ""
+    const screens = typeof served.value.screens === "string" && served.value.screens !== "" ? served.value.screens : null;
+    if (env !== "local") {
+      const named = namedScreens(source);
+      if (typeof named === "string" && (screens === null || hex(sha256(utf8(screens))) !== named)) continue;
+    }
+    await native.programAccept(screens !== null
       ? { version: candidate.version, source: source, screens: screens }
       : { version: candidate.version, source: source });
     return;

@@ -15,8 +15,8 @@
 //! | `app_password` | `username`, `password` | provider `naver_mail`, `{"username","password","source":"operator"}` |
 //!
 //! The operator domain already knew such a value: the node proves nothing about who read it
-//! before. From its record on it is handled like a value its user entered. A value that may
-//! go to every host is not stored by this call: `sites` has to be a list of hosts.
+//! before. From its record on it is handled like a value its user entered. `sites` is read as
+//! for such a value: the string `"any"`, or a list of places.
 
 use std::sync::Arc;
 

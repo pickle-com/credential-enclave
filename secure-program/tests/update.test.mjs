@@ -4,21 +4,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import * as c from "./crypto.mjs";
-import { Device, PARTIES, World, buildSource, withVersion } from "./harness.mjs";
+import { Device, HELD_DEFINITION, HELD_SCREENS, PARTIES, World, buildSource, withVersion } from "./harness.mjs";
 import { EarlierDevice } from "./earlier.mjs";
 import * as party from "./parties.mjs";
 
-const SOURCE = buildSource();
+// The program of these tests names the definition the backend of the tests serves beside it.
+const SOURCE = buildSource({ screens: HELD_SCREENS });
 // The version of the assembly of this work tree: the program the devices of these tests run.
 const RUNNING = Number(/\n {2}const VERSION = ([0-9]+);\n/.exec(SOURCE)[1]);
 
 /** A release the backend serves: the source of a version with its proof and the operator signature
- *  for an env. edit changes the served values. */
-function release(version, env, edit) {
-  const source = withVersion(SOURCE, version);
+ *  for an env, and the definition of the protected screens the source names. edit changes the
+ *  served values. base is the source the release is a version of (SOURCE without it). */
+function release(version, env, edit, base) {
+  const source = withVersion(base === undefined ? SOURCE : base, version);
   const statement = party.programStatement(version, source);
   const served = {
-    version: version, sha256: c.sha256(c.utf8(source)).toString("hex"), source: source,
+    version: version, sha256: c.sha256(c.utf8(source)).toString("hex"), source: source, screens: HELD_DEFINITION,
     proof: party.proofOf(PARTIES, statement), operator_signature: party.operatorSignature(PARTIES, statement, env),
   };
   if (edit) edit(served, statement);
@@ -130,6 +132,47 @@ test("a device whose env is local hands over a source with another SHA-256 witho
   same.programs = [{ version: RUNNING, sha256: c.sha256(c.utf8(SOURCE)).toString("hex"), source: SOURCE, proof: null, operator_signature: null }];
   const unchanged = await started(same, "local");
   assert.equal(unchanged.accepted.length, 0);
+});
+
+test("a device whose env is local takes no release of a lower version", async () => {
+  const world = new World({ env: "local" });
+  const lower = withVersion(SOURCE, RUNNING - 1);
+  world.programs = [{ version: RUNNING - 1, sha256: c.sha256(c.utf8(lower)).toString("hex"), source: lower, proof: null, operator_signature: null }];
+  const device = await started(world, "local");
+  assert.equal(device.accepted.length, 0);
+  assert.equal(world.sent("/api/secure/v4/program/").length, 0);
+});
+
+test("a source that names a definition is handed over only with that definition", async () => {
+  const cases = {
+    "the definition it names": [() => {}, 1],
+    "no definition": [(served) => { delete served.screens; }, 0],
+    "an empty definition": [(served) => { served.screens = ""; }, 0],
+    "another definition": [(served) => { served.screens = HELD_DEFINITION + " "; }, 0],
+  };
+  for (const name of Object.keys(cases)) {
+    const world = new World({ env: "dev" });
+    world.programs = [release(RUNNING + 3, "dev", cases[name][0])];
+    const device = await started(world, "dev");
+    assert.equal(device.accepted.length, cases[name][1], name);
+    if (cases[name][1] === 1) assert.equal(device.accepted[0].screens, HELD_DEFINITION, name);
+  }
+  // A release without its definition is passed over, and a lower one that verifies is taken. The
+  // release passed over is received again when the backend serves its definition.
+  const world = new World({ env: "dev" });
+  world.programs = [release(RUNNING + 1, "dev"), release(RUNNING + 3, "dev", (served) => { delete served.screens; })];
+  const device = await started(world, "dev");
+  assert.deepEqual(device.accepted.map((entry) => entry.version), [RUNNING + 1]);
+  world.programs[1].screens = HELD_DEFINITION;
+  await world.clock.advance(11 * 60000);
+  await device.event("foreground");
+  assert.deepEqual(device.accepted.map((entry) => entry.version), [RUNNING + 1, RUNNING + 3]);
+  // A source that names no definition is handed over as it came.
+  const bare = new World({ env: "dev" });
+  bare.programs = [release(RUNNING + 3, "dev", (served) => { delete served.screens; }, buildSource({ screens: null }))];
+  const other = await started(bare, "dev");
+  assert.equal(other.accepted.length, 1);
+  assert.equal(other.accepted[0].screens, undefined);
 });
 
 test("an app build that replaces the program by itself is asked nothing", async () => {
