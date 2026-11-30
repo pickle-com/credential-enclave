@@ -532,9 +532,10 @@ names the definitions it is to be handled by with `definitions_sha256`.
 ## Vault values (`vault.rs`)
 
 A **named secret** is one secret value under a name. Its value is bound to where it may be
-used: the hosts it may go to (`sites`) and the places it is put into (`slots`). Both are part
-of the plaintext of its record, so whoever cannot encrypt under the user key cannot change
-them. The plaintext of a record of kind `vault_secret` is:
+used: the places it may go to (`sites`) and the slots it is put into (`slots`). A place is a
+host, or a phone number written as `tel:+` and the 7 to 15 digits of its international form.
+Both are part of the plaintext of its record, so whoever cannot encrypt under the user key
+cannot change them. The plaintext of a record of kind `vault_secret` is:
 
 ```text
 {"value":"...","name":"OPENAI_API_KEY","sites":["api.openai.com"],"slots":["header:authorization"],"source":"device","pad":"..."}
@@ -543,11 +544,13 @@ them. The plaintext of a record of kind `vault_secret` is:
 `source` is `device` for a record the secure program made of a value the user entered, and
 `operator` for a record a node made of a value the operator domain handed it. `pad` is a text
 the secure program adds so that the length of the plaintext is one of a few steps. A node does
-not read it. `sites` holds 1 to 8 hosts and `slots` 1 to 4 slots.
+not read it. `sites` is a list of 1 to 8 places, or the string `"any"` for every place, and
+`slots` holds 1 to 4 slots.
 
 | Slot | Where the value goes |
 | --- | --- |
 | `field` | an input field of a web page. The process that received the value types it there |
+| `keypad` | the keypad of a phone call. The process that received the value presses it there |
 | `header:<name>` | inside the value of the request header `<name>`: 1 to 64 characters of `a` to `z`, `0` to `9` and `-`, and no header a node of the role `send` drops or refuses |
 | `query:<name>` | the whole value of the query parameter `<name>`: 1 to 64 characters of ASCII letters, digits, `-`, `.`, `_` and `~` |
 | `form:<name>` | the whole value of the field `<name>` of an `application/x-www-form-urlencoded` body |
@@ -555,17 +558,30 @@ not read it. `sites` holds 1 to 8 hosts and `slots` 1 to 4 slots.
 | `path` | inside the path of the request |
 | `basic:user`, `basic:password` | the whole user-id, or the whole password, of the HTTP Basic credentials of the `Authorization` header |
 
-A value has either the one slot `field` or slots of a request, never both, so which of the two
-kinds of use a value has does not depend on the call that asks for it.
+A value has one of two kinds of use, never both, so which of the two a value has does not
+depend on the call that asks for it.
 
-The grammar of names, hosts and slots is implemented in three places that give the same
+- **A value that is handed out** has the slot `field`, the slot `keypad`, or both. A node
+  hands it to the process that asked for it, and that process types it into a web page or
+  presses it on the keypad of a phone call. When its `sites` is a list, the list names a host
+  exactly when the value has the slot `field`, and a phone number exactly when it has the slot
+  `keypad`. A host in that list stands for itself and for the hosts below it. When its `sites`
+  is `"any"`, the value may be typed into a page of every host if it has the slot `field`, and
+  pressed on a call to every number if it has the slot `keypad`.
+- **A value a request carries** has slots of a request. Its `sites` is a list of hosts, never
+  `"any"` and never a phone number, and a host in that list stands for itself only.
+
+A value that is stored in a record and a one-time value have the same grammar. Either names
+its places or has `"any"`.
+
+The grammar of names, places and slots is implemented in three places that give the same
 verdict on the same input: the `protocol` crate, the secure program and the backend. The
 verdict of a node decides the use of a value. The other two tell a user and the agent of a
 wrong form before a node is reached.
 
-- **A value typed into a web page**, and a code computed from a TOTP seed, leave a node sealed
-  to a key the caller named for that one call: HPKE with the info
-  `pickle.secure.v4.vault-release` and the AAD
+- **A value typed into a web page or pressed on the keypad of a phone call**, and a code
+  computed from a TOTP seed, leave a node sealed to a key the caller named for that one call:
+  HPKE with the info `pickle.secure.v4.vault-release` and the AAD
   `UTF-8(user_id + "\n" + id + "\n" + field + "\n" + origin)`. The seal changes where the
   value is in the clear on its way. It does not change who can read it: the caller is the
   operator domain.

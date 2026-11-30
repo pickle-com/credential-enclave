@@ -29,7 +29,7 @@ use credential_enclave_protocol::record::{Kind, Record, MAIL_PROVIDER, VAULT_PRO
 use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::vault::{
     is_name, is_stored_value, operator_app_password_plaintext, operator_password_plaintext,
-    operator_secret_plaintext, Reach, Sites,
+    operator_secret_plaintext, Reach,
 };
 use credential_enclave_protocol::ProtocolError;
 use serde_json::{json, Value};
@@ -88,8 +88,7 @@ async fn stored(node: &Node, request: Request) -> Result<Response, ApiError> {
                 _ => None,
             }
             .ok_or_else(invalid)?;
-            // A value that may go to every host is no record.
-            if !is_name(name) || *reach.sites() == Sites::Any {
+            if !is_name(name) {
                 return Err(invalid());
             }
             let plaintext = operator_secret_plaintext(&value, name, &reach).ok_or_else(invalid)?;

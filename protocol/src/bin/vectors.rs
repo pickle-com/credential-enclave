@@ -54,7 +54,7 @@ use credential_enclave_protocol::vault::{
     open_send, operator_app_password_plaintext, operator_password_plaintext,
     operator_secret_plaintext, outgoing_request, padded_length, released_aad, seal_released,
     seal_send, BoundRequest, HeldOneTime, NamedSecret, OneTime, Origin, Reach, Receiver, SealTo,
-    Sites, Slot, DROPPED_HEADERS, REFUSED_HEADERS, REFUSED_SCHEMES,
+    Slot, DROPPED_HEADERS, REFUSED_HEADERS, REFUSED_SCHEMES,
 };
 use credential_enclave_protocol::verification::{verify_node, Verifier};
 use credential_enclave_protocol::{limits, purpose, ProtocolError, FORMAT, VERSION};
@@ -2068,7 +2068,6 @@ fn vault_secret_section() -> Value {
             "sites": sites,
             "slots": slots,
             "valid": reach.is_some(),
-            "stored": reach.is_some_and(|reach| reach.sites() != &Sites::Any),
         })
     })
     .collect();
@@ -2122,8 +2121,12 @@ fn vault_secret_section() -> Value {
             changed(&|plaintext| plaintext["slots"] = json!(["field", "path"])),
         ),
         (
-            "refused: sites that are no list",
+            "a value of every place",
             changed(&|plaintext| plaintext["sites"] = json!("any")),
+        ),
+        (
+            "refused: sites that are neither a list nor any",
+            changed(&|plaintext| plaintext["sites"] = json!("all")),
         ),
         (
             "refused: a source that is none",

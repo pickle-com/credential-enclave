@@ -798,13 +798,27 @@ async fn a_value_of_the_operator_domain_is_stored_under_the_user_key_of_a_delega
     );
     assert_eq!(device.open(&record)["source"], "operator");
 
-    // A value that may go to every host is not stored, and a value above the limit is not
-    // read.
+    // A value that may go to every place is stored like a value of listed places.
+    let answer = harness
+        .post(
+            "/v4/store",
+            store(json!({"kind": "vault_secret", "name": "ANY", "sites": "any", "slots": ["field", "keypad"], "value": VALUE})),
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    assert_eq!(
+        device.open(&answer.json()["record"]),
+        json!({"value": VALUE, "name": "ANY", "sites": "any",
+               "slots": ["field", "keypad"], "source": "operator"})
+    );
+    assert_eq!(device.last_event(&harness)["sites"], json!("any"));
+
+    // A reach that is none is not stored, and a value above the limit is not read.
     let stored = harness.log.written().len();
     let answer = harness
         .post(
             "/v4/store",
-            store(json!({"kind": "vault_secret", "name": "ANY", "sites": "any", "slots": ["field"], "value": VALUE})),
+            store(json!({"kind": "vault_secret", "name": "ANY", "sites": "any", "slots": ["path"], "value": VALUE})),
         )
         .await;
     assert_eq!(

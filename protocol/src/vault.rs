@@ -52,7 +52,8 @@ use crate::{is_valid_name, limits, purpose, ProtocolError, VERSION};
 pub const FIELD: &str = "value";
 
 /// The value of `sites` that names every place: every host for a value with the slot `field`,
-/// every phone number for a value with the slot `keypad`. Only a one-time value has it.
+/// every phone number for a value with the slot `keypad`. A stored value and a one-time value
+/// may both have it.
 const ANY: &str = "any";
 
 /// What a phone number begins with in `sites` and in the origin of a call.
@@ -323,7 +324,8 @@ impl fmt::Display for Slot {
 /// ([`is_phone`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sites {
-    /// The string `"any"`: every place. Only a one-time value has it.
+    /// The string `"any"`: every place of the slots the value has. Only a value that is handed
+    /// out has it.
     Any,
     /// 1 to 8 places, no two of them equal, in the order they were read in.
     Places(Vec<String>),
@@ -504,7 +506,7 @@ pub fn is_one_time_value(value: &str) -> bool {
 /// | --- | --- |
 /// | `value` | a text: the value. A node uses the whole of it |
 /// | `name` | the name of the named secret ([`is_name`]) |
-/// | `sites` | a list of places (hosts and phone numbers): 1 to 8, none twice. A value that may go to every place is no record |
+/// | `sites` | a list of places (hosts and phone numbers): 1 to 8, none twice, or the string `"any"` for every place |
 /// | `slots` | a list of slots: 1 to 4, no slot twice, slots of a value that is handed out (`field`, `keypad`) or slots of a request |
 /// | `source` | `device` for a record the secure program made of a value the user entered, `operator` for a record a node made of a value the operator domain handed it |
 /// | `pad` | only in a record the secure program made: a text of `.` that brings the plaintext to a step of length. A node does not read it |
@@ -533,9 +535,6 @@ impl NamedSecret {
             let text = |key: &str| value.get(key).and_then(Value::as_str);
             let name = text("name").filter(|name| is_name(name))?;
             let reach = Reach::from_values(value.get("sites")?, value.get("slots")?)?;
-            if reach.sites == Sites::Any {
-                return None;
-            }
             Some(NamedSecret {
                 name: name.to_string(),
                 reach,
@@ -615,13 +614,13 @@ pub fn padded_length(length: usize) -> Option<usize> {
 
 /// The plaintext of a record of kind `vault_secret` as the secure program writes it: `value`,
 /// `name`, `sites`, `slots`, the source `device` and `pad`, in this order. `None` for a name
-/// that is no name, a value that is not stored ([`is_stored_value`]), a reach of every host
-/// and a plaintext above the longest step.
+/// that is no name, a value that is not stored ([`is_stored_value`]) and a plaintext above the
+/// longest step.
 ///
 /// A node does not call this function: it writes no record that says a device made it. The
 /// generator of the test vectors and the tests use it in the place of the secure program.
 pub fn device_plaintext(value: &str, name: &str, reach: &Reach) -> Option<Vec<u8>> {
-    if !is_name(name) || !is_stored_value(value) || reach.sites == Sites::Any {
+    if !is_name(name) || !is_stored_value(value) {
         return None;
     }
     let written = |pad: usize| {
@@ -649,14 +648,13 @@ fn plaintext_of(mut object: Value) -> Secret<Vec<u8>> {
 
 /// The plaintext of a record of kind `vault_secret` a node makes of a value the operator
 /// domain handed it: `{"value","name","sites","slots","source":"operator"}`. `None` for a name
-/// that is no name, a value that is not stored and a reach of every host: the operator domain
-/// stores no value that may go to every host.
+/// that is no name and a value that is not stored.
 pub fn operator_secret_plaintext(
     value: &Secret<String>,
     name: &str,
     reach: &Reach,
 ) -> Option<Secret<Vec<u8>>> {
-    if !is_name(name) || !is_stored_value(value.expose_secret()) || reach.sites == Sites::Any {
+    if !is_name(name) || !is_stored_value(value.expose_secret()) {
         return None;
     }
     Some(plaintext_of(serde_json::json!({
@@ -2282,7 +2280,8 @@ mod tests {
         let good = json!({"value": "v", "name": "NAME", "sites": ["a.example"], "slots": ["field"], "source": "device"});
         assert!(NamedSecret::read(&Secret::new(to_json(&good))).is_ok());
         for change in [
-            (|plaintext: &mut Value| plaintext["sites"] = json!("any")) as fn(&mut Value),
+            (|plaintext: &mut Value| plaintext["sites"] = json!("all")) as fn(&mut Value),
+            |plaintext| plaintext["sites"] = json!([]),
             |plaintext| plaintext["source"] = json!("backend"),
             |plaintext| {
                 plaintext.as_object_mut().unwrap().remove("source");
@@ -2296,10 +2295,19 @@ mod tests {
             assert_eq!(invalid(changed), ProtocolError::RecordInvalid);
         }
         assert_eq!(NamedSecret::name_of(&Secret::new(b"{}".to_vec())), "");
-        // A value of every host is stored by neither side.
-        let any = reach(json!("any"), json!(["field"])).unwrap();
-        assert!(device_plaintext("value", "NAME", &any).is_none());
-        assert!(operator_secret_plaintext(&Secret::new("v".to_string()), "NAME", &any).is_none());
+        // A value of every place is stored like a value of listed places: the record says
+        // `"sites":"any"`, and a node reads it back.
+        let any = reach(json!("any"), json!(["field", "keypad"])).unwrap();
+        let device = device_plaintext("value", "NAME", &any).unwrap();
+        let read = NamedSecret::read(&Secret::new(device)).unwrap();
+        assert_eq!(read.reach.sites(), &Sites::Any);
+        assert!(read.reach.is_handed_out());
+        let operator =
+            operator_secret_plaintext(&Secret::new("v".to_string()), "NAME", &any).unwrap();
+        assert_eq!(
+            NamedSecret::read(&operator).unwrap().reach.sites(),
+            &Sites::Any
+        );
     }
 
     #[test]

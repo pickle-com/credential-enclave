@@ -5428,8 +5428,7 @@
         "slots": [
           "field"
         ],
-        "valid": true,
-        "stored": true
+        "valid": true
       },
       {
         "sites": [
@@ -5438,8 +5437,7 @@
         "slots": [
           "header:authorization"
         ],
-        "valid": true,
-        "stored": true
+        "valid": true
       },
       {
         "sites": [
@@ -5452,8 +5450,7 @@
           "form:token",
           "json:auth.token"
         ],
-        "valid": true,
-        "stored": true
+        "valid": true
       },
       {
         "sites": [
@@ -5464,16 +5461,14 @@
           "basic:password",
           "path"
         ],
-        "valid": true,
-        "stored": true
+        "valid": true
       },
       {
         "sites": "any",
         "slots": [
           "field"
         ],
-        "valid": true,
-        "stored": false
+        "valid": true
       },
       {
         "sites": [
@@ -5482,8 +5477,7 @@
         "slots": [
           "keypad"
         ],
-        "valid": true,
-        "stored": true
+        "valid": true
       },
       {
         "sites": [
@@ -5494,8 +5488,7 @@
           "field",
           "keypad"
         ],
-        "valid": true,
-        "stored": true
+        "valid": true
       },
       {
         "sites": [
@@ -5506,16 +5499,14 @@
           "keypad",
           "field"
         ],
-        "valid": true,
-        "stored": true
+        "valid": true
       },
       {
         "sites": "any",
         "slots": [
           "keypad"
         ],
-        "valid": true,
-        "stored": false
+        "valid": true
       },
       {
         "sites": "any",
@@ -5523,8 +5514,7 @@
           "field",
           "keypad"
         ],
-        "valid": true,
-        "stored": false
+        "valid": true
       },
       {
         "sites": [
@@ -5533,8 +5523,7 @@
         "slots": [
           "keypad"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5543,8 +5532,7 @@
         "slots": [
           "field"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5554,8 +5542,7 @@
           "field",
           "keypad"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5565,8 +5552,7 @@
           "field",
           "keypad"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5576,8 +5562,7 @@
         "slots": [
           "field"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5587,8 +5572,7 @@
         "slots": [
           "keypad"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5597,8 +5581,7 @@
         "slots": [
           "path"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5608,8 +5591,7 @@
         "slots": [
           "header:x-api-key"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5619,8 +5601,7 @@
           "keypad",
           "path"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": "any",
@@ -5628,8 +5609,7 @@
           "keypad",
           "path"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5639,8 +5619,7 @@
         "slots": [
           "keypad"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5649,8 +5628,7 @@
         "slots": [
           "keypad"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5660,8 +5638,7 @@
           "field",
           "path"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5671,48 +5648,42 @@
           "path",
           "field"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": "any",
         "slots": [
           "path"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": "any",
         "slots": [
           "header:authorization"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": "all",
         "slots": [
           "field"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": "shop.example",
         "slots": [
           "field"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [],
         "slots": [
           "field"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5722,8 +5693,7 @@
         "slots": [
           "field"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5732,8 +5702,7 @@
         "slots": [
           "field"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5750,16 +5719,14 @@
         "slots": [
           "field"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
           "shop.example"
         ],
         "slots": [],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5769,16 +5736,14 @@
           "path",
           "path"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
           "shop.example"
         ],
         "slots": "field",
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5787,8 +5752,7 @@
         "slots": [
           "cookie:session"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       },
       {
         "sites": [
@@ -5801,8 +5765,7 @@
           "json:c",
           "header:d"
         ],
-        "valid": false,
-        "stored": false
+        "valid": false
       }
     ],
     "plaintexts": [
@@ -5877,8 +5840,22 @@
         "read": null
       },
       {
-        "name": "refused: sites that are no list",
+        "name": "a value of every place",
         "plaintext_text": "{\"value\":\"correct horse battery staple\",\"name\":\"SHOP_PIN\",\"sites\":\"any\",\"slots\":[\"field\"],\"source\":\"device\"}",
+        "valid": true,
+        "read": {
+          "name": "SHOP_PIN",
+          "sites": "any",
+          "slots": [
+            "field"
+          ],
+          "source": "device",
+          "value": "correct horse battery staple"
+        }
+      },
+      {
+        "name": "refused: sites that are neither a list nor any",
+        "plaintext_text": "{\"value\":\"correct horse battery staple\",\"name\":\"SHOP_PIN\",\"sites\":\"all\",\"slots\":[\"field\"],\"source\":\"device\"}",
         "valid": false,
         "read": null
       },

@@ -253,8 +253,7 @@ export function compareVectors(file) {
   for (const item of secrets.slots) expect("slot " + JSON.stringify(item.text), probe.isSlot(item.text) === item.valid);
   for (const item of secrets.reaches) {
     const reach = probe.readReach(item.sites, item.slots);
-    expect("reach " + JSON.stringify([item.sites, item.slots]), (reach !== null) === item.valid &&
-      (reach !== null && Array.isArray(reach.sites)) === item.stored);
+    expect("reach " + JSON.stringify([item.sites, item.slots]), (reach !== null) === item.valid);
   }
   for (const item of secrets.plaintexts) {
     const taken = probe.readSecretPlaintext(JSON.parse(item.plaintext_text));
