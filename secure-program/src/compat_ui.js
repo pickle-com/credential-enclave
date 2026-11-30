@@ -391,8 +391,9 @@ function compatSavedState(saved) {
  *  operator domain, so the plaintext of the record says that the value came through it (source
  *  operator), and a one-time value is deposited with the nodes instead of being made a record.
  *  With a name the places of the item come from the backend and must be the ones the screen
- *  showed (binding_changed otherwise). Without a name an item is made from the label, the sites
- *  and the slots given, and removed again when the value could not be stored in it. */
+ *  showed (binding_changed otherwise). Without a name an item is made from the label and the
+ *  sites given, and removed again when the value could not be stored in it: such a value is handed
+ *  out, at every place when sites is "any" and at the places given otherwise (reachOfPlaces). */
 async function compatStoreSecret(args, turn) {
   const given = textOf(args.name);
   const name = given.trim();
@@ -425,11 +426,11 @@ async function compatStoreSecret(args, turn) {
 async function compatStoreNewSecret(args, judged, turn) {
   const label = textOf(args.label).trim();
   if (label === "" || Array.from(label).length > 80 || hasControl(label)) throw fail("invalid_input", "label");
-  const wanted = readReach(compatList(args.sites, COMPAT_HOST_SEPARATOR), compatList(args.slots, COMPAT_SLOT_SEPARATOR));
-  if (wanted === null || !Array.isArray(wanted.sites)) throw fail("invalid_input", "sites and slots");
+  const places = compatList(args.sites, COMPAT_HOST_SEPARATOR);
+  const wanted = places === null ? null : reachOfPlaces(["field"], places);
+  if (wanted === null) throw fail("invalid_input", "sites");
   // The value is checked before the item is made, whatever name the item gets.
   secretPlaintext(args.value, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", wanted, "operator");
-  checkRequestValue(args.value, wanted);
   const made = await api("POST", VAULT_PATH + "/secret", { label: label, sites: wanted.sites, slots: wanted.slots },
     null, null, turn);
   const name = textOf(made.name);
@@ -474,27 +475,24 @@ async function compatRevealSecret(args, turn) {
   return { name: name, value: plain.value, sites: plain.sites, slots: plain.slots, source: plain.source };
 }
 
-/** update_secret: changes the hosts the value of an item may go to. An item with a record has it
- *  opened and a new record with the new hosts made; the value, the name, the slots and where the
- *  value came from stay. An item without a value has the hosts of its copy changed only. A
- *  one-time value that was deposited is held by the nodes with the places it was deposited for,
- *  and the device cannot change them: invalid_state. */
+/** update_secret: changes the places the value of an item may be used at: sites is the text "any"
+ *  or the places, and the slots follow them (reachOfPlaces). An item with a record has it opened
+ *  and a new record with the new places made; the value, the name and where the value came from
+ *  stay. An item without a value has the places of its copy changed only. A one-time value that
+ *  was deposited is held by the nodes with the places it was deposited for, and the device cannot
+ *  change them: invalid_state. */
 async function compatUpdateSecret(args, turn) {
   const name = compatSecretName(args);
   const sites = readSites(compatList(args.sites, COMPAT_HOST_SEPARATOR));
-  if (sites === null || !Array.isArray(sites)) throw fail("invalid_input", "sites");
+  if (sites === null) throw fail("invalid_input", "sites");
   const judged = await presentKey(turn);
   const item = await api("GET", VAULT_PATH + "/secret/" + name, null, null, null, turn);
   const filled = item.record !== undefined && item.record !== null;
   if (item.one_time === true && item.state === "ready") throw fail("invalid_state", "one-time value");
   const plain = filled ? compatOpenSecret(judged, item, name) : null;
   const slots = plain !== null ? plain.slots : item.slots;
-  const given = compatListGiven(args.slots) ? compatList(args.slots, COMPAT_SLOT_SEPARATOR) : null;
-  if (compatListGiven(args.slots) && (given === null || (plain !== null && !sameMembers(given, slots)))) {
-    throw fail("invalid_input", "slots");
-  }
-  const reach = readReach(sites, plain === null && given !== null ? given : slots);
-  if (reach === null) throw fail("invalid_input", "sites and slots");
+  const reach = Array.isArray(slots) ? reachOfPlaces(slots, sites) : null;
+  if (reach === null) throw fail("invalid_input", "sites");
   await compatOwnerAuth(turn, "change");
   const body = { sites: reach.sites, slots: reach.slots };
   if (plain !== null) {

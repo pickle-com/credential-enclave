@@ -894,7 +894,6 @@ export class World {
       return account.cards.delete(decodeURIComponent(match[1])) ? ok({}) : failed(404, "not_found");
     }
     if (key === "POST /api/secure/v4/vault/secret") {
-      if (body.sites === "any") return failed(400, "invalid_input");
       const name = (body.label.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^[^A-Z]+/, "") || "SECRET").slice(0, 64);
       account.secrets.set(name, { name: name, label: body.label, sites: body.sites, slots: body.slots, record: null, one_time: false, source: "" });
       return ok({ name: name, sites: body.sites, slots: body.slots });

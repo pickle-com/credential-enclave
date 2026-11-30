@@ -37,7 +37,7 @@
       "name", "label", "state", "one_time", "use", "page", "call", "sites", "site_items", "any_site", "places", "source", "openable", "revealed",
       "character_name", "character_name_subject"
     ],
-    "actions": ["save", "show", "hide", "add_site", "remove_site", "delete", "close", "back"]
+    "actions": ["save", "show", "hide", "add_site", "remove_site", "use_anywhere", "delete", "close", "back"]
   },
   "vault_secret_add": {
     "values": ["character_name", "character_name_subject"],

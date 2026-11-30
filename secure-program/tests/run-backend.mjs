@@ -16,9 +16,9 @@
 //                          master key item of the earlier programs by it). Read from the backend
 //                          without it
 //   --source FILE          the source to run. Without it the assembly of this work tree. On the
-//                          bridge screens, while screens/ of this work tree holds no component,
-//                          the assembly takes one bare component per screen of contract.json, so
-//                          the program has its screens to open
+//                          bridge screens that assembly names the definition the model of the
+//                          device holds (every screen of screens/contract.json), so the program
+//                          has its screens to open
 //   --action NAME[:JSON]   an action to send to the protected screen a procedure opens, in the
 //                          order given (bridge screens). Repeatable. The first goes out 700 ms
 //                          after the screen opened; a screen that is still open after the last
@@ -37,9 +37,8 @@
 import fs from "node:fs";
 import process from "node:process";
 import readline from "node:readline";
-import { fileURLToPath } from "node:url";
 
-import { assemble, readScreenFiles } from "../build.mjs";
+import { assemble } from "../build.mjs";
 import { Device, SecureError, bareScreens } from "./harness.mjs";
 import { EarlierDevice } from "./earlier.mjs";
 
@@ -174,9 +173,8 @@ async function main() {
   };
   let source = null;
   if (options.source !== null) source = fs.readFileSync(options.source, "utf8");
-  else if (options.bridge === "screens" && Object.keys(readScreenFiles(fileURLToPath(new URL("../screens", import.meta.url))).components).length === 0) {
-    source = assemble({ screensDigest: bareScreens() });
-  } else source = assemble();
+  else if (options.bridge === "screens") source = assemble({ screensDigest: bareScreens() });
+  else source = assemble();
   device.load(source);
   console.error("program version " + device.program.version + " on the bridge " + options.bridge + ", env " + options.env);
 

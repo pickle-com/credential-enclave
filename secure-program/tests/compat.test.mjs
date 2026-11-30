@@ -276,7 +276,12 @@ test("store_secret without a name makes the item and removes it when the value i
   assert.equal(item.source, "operator");
   assert.deepEqual(openRecord(keys, item.record).slots, ["field"]);
   assert.equal(await failureOf(device.run("store_secret", { name: "", label: "x", sites: "not a host", slots: "field", value: "v" })), "invalid_input");
-  assert.equal(await failureOf(device.run("store_secret", { name: "", label: "x", sites: "any", slots: "field", value: "v" })), "invalid_input");
+  // A value for every place: typed into pages and pressed on keypads, whatever slots a screen names.
+  const anywhere = await device.run("store_secret", { name: "", label: "Pin", sites: "any", value: "482913" });
+  assert.deepEqual(anywhere, { name: "PIN", state: "ready" });
+  const everywhere = openRecord(keys, world.account("user-1").secrets.get("PIN").record);
+  assert.deepEqual([everywhere.sites, everywhere.slots, everywhere.source], ["any", ["field", "keypad"], "operator"]);
+  assert.equal(await failureOf(device.run("store_secret", { name: "", label: "x", value: "v" })), "invalid_input");
   world.fault({ method: "PUT", path: "/api/secure/v4/vault/secret/" }, { status: 503, detail: "unavailable" }, 1);
   assert.equal(await failureOf(device.run("store_secret", { name: "", label: "Other", sites: "a.example.com", slots: "field", value: "v" })), "unavailable");
   assert.equal(world.account("user-1").secrets.has("OTHER"), false);
@@ -371,6 +376,12 @@ test("reveal_secret and update_secret leave a value of a protected screen alone"
   assert.deepEqual(openRecord(keys, after).sites, ["a.example.com", "b.example.com"]);
   assert.equal(openRecord(keys, after).source, "operator");
   assert.equal(openRecord(keys, after).value, "value-FROM_NODE");
+  // The places become every place, and listed places again: the slots follow the places.
+  const widened = await device.run("update_secret", { name: "FROM_NODE", sites: "any" });
+  assert.deepEqual(widened, { name: "FROM_NODE", sites: "any", slots: ["field", "keypad"] });
+  assert.deepEqual(openRecord(keys, account.secrets.get("FROM_NODE").record).sites, "any");
+  const narrowed = await device.run("update_secret", { name: "FROM_NODE", sites: ",,,b.example.com" });
+  assert.deepEqual(narrowed, { name: "FROM_NODE", sites: ["b.example.com"], slots: ["field"] });
   // An item without a value has the hosts of its copy changed only.
   await device.run("update_secret", { name: "EMPTY", sites: "c.example.com" });
   assert.deepEqual(world.sent("/api/secure/v4/vault/secret/EMPTY/binding")[0].body, { sites: ["c.example.com"], slots: ["field"] });
