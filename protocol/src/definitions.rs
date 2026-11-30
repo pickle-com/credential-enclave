@@ -969,6 +969,8 @@ mod tests {
         assert_eq!(
             definitions.names(),
             vec![
+                "dontaxi",
+                "dontaxi_test",
                 "github",
                 "google_workspace",
                 "granola",
