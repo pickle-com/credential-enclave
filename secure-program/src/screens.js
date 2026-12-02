@@ -169,6 +169,14 @@ function updateScreen(session, values) {
   Promise.resolve(native.screenUpdate({ id: session.id, values: values })).then(noop, noop);
 }
 
+/** Changes the values of a screen so that what a confirmation on it means is no more what it was
+ *  (the places a value is bound to). An action marked confirm waits SCREEN_ARM_MS from this
+ *  moment: the user confirms what the screen shows now, not what it showed at the press. */
+function reshowScreen(session, values) {
+  updateScreen(session, values);
+  if (session.armedAt !== null) session.armedAt = native.nowMs();
+}
+
 /** Closes the screen of a session and ends the procedure that opened it with result. */
 function endScreen(session, result) {
   closeSession(session, { result: result, failure: null });

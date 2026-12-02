@@ -334,6 +334,9 @@ test("a value panel binds the value to the places it showed, ends its procedure 
   assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "sk-secret-value" })), "binding_changed");
   assert.deepEqual(panel.values.site_items, [{ site: "other.example.com", kind: "host", text: "other.example.com" }]);
   assert.equal(account.secrets.get("SHOP_PIN").record, null);
+  // The panel shows another place than at the press: a confirmation waits anew.
+  assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "sk-secret-value" })), "too_early");
+  await arm(device);
   await actOn(device, "secret-7", "save", { value: "sk-secret-value" });
   assert.deepEqual(await item.ended, { name: "SHOP_PIN", state: "ready" });
   // The procedure ended, and the panel shows what was entered as saved.
@@ -369,6 +372,8 @@ test("a value panel deposits a one-time value with the nodes, and a card of an i
   assert.equal(await failureOf(actOn(device, "secret-1", "save", { value: "123456" })), "binding_changed");
   assert.equal(panel.values.one_time, true);
   assert.equal(world.received("deposit").length, 0);
+  assert.equal(await failureOf(actOn(device, "secret-1", "save", { value: "123456" })), "too_early");
+  await arm(device);
   await actOn(device, "secret-1", "save", { value: "123456" });
   assert.deepEqual(await item.ended, { name: "ONE_TIME", state: "ready" });
   const deposits = world.received("deposit");
@@ -461,6 +466,9 @@ test("a value entered for an item is bound to the places its screen showed", asy
   assert.notEqual(device.screen, null);
   assert.deepEqual(screen.values.sites, ["other.example.com"]);
   assert.equal(account.secrets.get("SHOP_PIN").record, null);
+  // The screen shows another place than at the press: a confirmation waits anew.
+  assert.equal(await failureOf(act(device, "save", { value: "sk-secret-value" })), "too_early");
+  await arm(device);
   await act(device, "save", { value: "sk-secret-value" });
   assert.deepEqual(await item.ended, { name: "SHOP_PIN", state: "ready", deleted: false });
   const put = world.sent("/api/secure/v4/vault/secret/SHOP_PIN", "PUT").pop().body;

@@ -3780,7 +3780,7 @@
   // released with, or null for a program released without one. The definition is no part of this
   // source: an app binary draws the definition whose bytes have this SHA-256, and no other. The
   // assembly puts the value into the line below from secure-program/SCREENS_SHA256.
-  const SCREENS_DIGEST = "cd8703da35ea36ab6df8f15d51c3243181f0d2f5516ae769c82fbe6e2d436e56";
+  const SCREENS_DIGEST = "b6412b74868e5717f534dc3728b70737208b3085b4e8abd712a5b1235afcc372";
 
   // The protected screen this runtime opened and did not close (a session of showScreen), or null.
   let openScreen = null;
@@ -3942,6 +3942,14 @@
     if (session.ended || session.id === null) return;
     Object.keys(values).forEach(function (key) { session.values[key] = values[key]; });
     Promise.resolve(native.screenUpdate({ id: session.id, values: values })).then(noop, noop);
+  }
+
+  /** Changes the values of a screen so that what a confirmation on it means is no more what it was
+   *  (the places a value is bound to). An action marked confirm waits SCREEN_ARM_MS from this
+   *  moment: the user confirms what the screen shows now, not what it showed at the press. */
+  function reshowScreen(session, values) {
+    updateScreen(session, values);
+    if (session.armedAt !== null) session.armedAt = native.nowMs();
   }
 
   /** Closes the screen of a session and ends the procedure that opened it with result. */
@@ -4950,7 +4958,7 @@
         if (!sameMembers(read.sites, sites) || read.one_time !== oneTime) {
           sites = read.sites;
           oneTime = read.one_time;
-          updateScreen(session, Object.assign({ one_time: oneTime }, panelSites(sites)));
+          reshowScreen(session, Object.assign({ one_time: oneTime }, panelSites(sites)));
           throw fail("binding_changed", "secret");
         }
         // The name and the places bound to the value are the ones this panel showed.
@@ -5032,7 +5040,7 @@
             const anew = await settled(readSecretItem(judged, name, actionTurn));
             if (anew.ok) {
               read = anew.value;
-              updateScreen(session, shownItem());
+              reshowScreen(session, shownItem());
             }
           }
           throw error;

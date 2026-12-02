@@ -538,7 +538,7 @@ async function openSecretPanel(anchor, args, name) {
       if (!sameMembers(read.sites, sites) || read.one_time !== oneTime) {
         sites = read.sites;
         oneTime = read.one_time;
-        updateScreen(session, Object.assign({ one_time: oneTime }, panelSites(sites)));
+        reshowScreen(session, Object.assign({ one_time: oneTime }, panelSites(sites)));
         throw fail("binding_changed", "secret");
       }
       // The name and the places bound to the value are the ones this panel showed.
@@ -620,7 +620,7 @@ async function openSecretProcedure(args, turn) {
           const anew = await settled(readSecretItem(judged, name, actionTurn));
           if (anew.ok) {
             read = anew.value;
-            updateScreen(session, shownItem());
+            reshowScreen(session, shownItem());
           }
         }
         throw error;
