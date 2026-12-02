@@ -3780,7 +3780,7 @@
   // released with, or null for a program released without one. The definition is no part of this
   // source: an app binary draws the definition whose bytes have this SHA-256, and no other. The
   // assembly puts the value into the line below from secure-program/SCREENS_SHA256.
-  const SCREENS_DIGEST = "8fc28f52561bffd1bb1f195cbdfd6ac4886271e8cf5d77447cc17155e5691db4";
+  const SCREENS_DIGEST = "787719e07d20c36d3428268312f41d30bfbe43e38d5bace1af29a08722d311e9";
 
   // The protected screen this runtime opened and did not close (a session of showScreen), or null.
   let openScreen = null;
