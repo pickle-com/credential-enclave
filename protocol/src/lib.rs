@@ -87,6 +87,9 @@ pub mod purpose {
     pub const LOG_PREFIX: &str = "pickle.secure.v4.log-prefix\n";
     /// The head of the hash that gives the number of the bucket of a key.
     pub const LOG_BUCKET: &str = "pickle.secure.v4.log-bucket\n";
+    /// The head of the hash that gives the first eight characters of the name of a hashed
+    /// bucket.
+    pub const LOG_BUCKET_NAME: &str = "pickle.secure.v4.log-bucket-name\n";
     /// HPKE info of the content of a record.
     pub const LOG_BODY: &str = "pickle.secure.v4.log-body";
     /// HPKE info of the envelope of a command.

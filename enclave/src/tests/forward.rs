@@ -185,6 +185,75 @@ async fn no_request_leaves_before_the_log_store_confirmed_its_record() {
     assert_eq!(harness.stand_in.requests().len(), 1);
 }
 
+#[tokio::test]
+async fn the_record_of_a_call_is_written_to_the_hashed_bucket_of_its_key() {
+    let (harness, device, definitions, record) = google(profile).await;
+    let request = meta(&device, &definitions, &record, "GET", PROFILE);
+    assert_eq!(harness.frame("/v4/forward", request, b"").await.status, 200);
+    let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
+    let front = family_prefix(&device.key_id(), Family::Events);
+    let buckets: Vec<String> = harness
+        .log
+        .writes_of(&device.key_id())
+        .into_iter()
+        .filter(|write| write.name.starts_with(&front))
+        .map(|write| write.bucket)
+        .collect();
+    assert_eq!(buckets, vec![log.hashed_bucket_of(&device.key_id())]);
+}
+
+#[tokio::test]
+async fn a_call_whose_setting_could_not_be_read_says_that_its_record_was_not_used() {
+    let (harness, device, definitions, record) = google(profile).await;
+    let request = meta(&device, &definitions, &record, "GET", PROFILE);
+    let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
+    let key_id = device.key_id();
+    let front = family_prefix(&key_id, Family::Events);
+    let tails = |harness: &Harness| -> Vec<String> {
+        harness
+            .log
+            .written_of(&key_id)
+            .into_iter()
+            .filter_map(|written| written.name.strip_prefix(&front).map(str::to_string))
+            .collect()
+    };
+
+    // The setting of a key is read from its two buckets. One of them cannot be read: the
+    // record of the call is stored, the setting is not read, and nothing leaves. The record
+    // would stand in the access log as a use, so the call writes that it was not one.
+    for (round, bucket) in [
+        log.numbered_bucket_of(&key_id),
+        log.hashed_bucket_of(&key_id),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        harness.log.answer_reads_of(&bucket, Mode::Status(503));
+        let answer = harness.frame("/v4/forward", request.clone(), b"").await;
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (503, "log_store_unavailable")
+        );
+        assert_eq!(answer.json()["used"], false);
+        assert!(harness.stand_in.requests().is_empty());
+        harness.log.answer_reads_of(&bucket, Mode::Confirm);
+
+        let events = device.events(&harness);
+        assert_eq!(events.len(), 2 * (round + 1));
+        let names = tails(&harness);
+        let (stated, unused) = events.last().unwrap();
+        assert_eq!(stated.kinds, vec![("no_provider_request".to_string(), 1)]);
+        assert_eq!(unused[0]["t"], "no_provider_request");
+        assert_eq!(unused[0]["of"], names[names.len() - 2].as_str());
+        assert_eq!(unused[0]["record_id"], record["id"]);
+    }
+    // The delegation stays: the node read no setting that ends it. With both buckets read
+    // the same call passes.
+    assert_eq!(harness.health().await["delegations"], 1);
+    assert_eq!(harness.frame("/v4/forward", request, b"").await.status, 200);
+    assert_eq!(harness.stand_in.requests().len(), 1);
+}
+
 /// Puts a setting record of the key of `device` into the log store, as another node of the
 /// assignment of its account does when it takes a command.
 fn record_setting(harness: &Harness, device: &Device, setting: Setting) {
@@ -200,7 +269,7 @@ fn record_setting(harness: &Harness, device: &Device, setting: Setting) {
     .unwrap();
     harness
         .log
-        .plant(&log.bucket_of(&key_id), &name, b"content");
+        .plant(&log.numbered_bucket_of(&key_id), &name, b"content");
 }
 
 #[tokio::test]

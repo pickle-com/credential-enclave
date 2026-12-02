@@ -21,6 +21,14 @@
 //! The requests are signed with AWS Signature Version 4 by temporary credentials the host
 //! program gives ([`Credentials`]). They are values of the operator domain. Which bucket the
 //! node writes to follows from its binding and from the `key_id`, not from the credentials.
+//!
+//! A key has two buckets of one number: its numbered bucket and its hashed bucket
+//! ([`credential_enclave_protocol::binding::LogStore`]). The names of its records are the same
+//! in both. The record of the events of a call is written to the hashed bucket. A setting
+//! record is written to both buckets, as one object of one name and one content: a node of a
+//! release that reads the numbered bucket alone reads it there. The names of the records of
+//! a key are read from both buckets and taken together, so a record is read wherever a node
+//! wrote it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
@@ -978,11 +986,36 @@ fn parse_page(body: &[u8]) -> Option<Page> {
     Some(Page { keys, truncated })
 }
 
-/// What a node read of the setting of a key: every setting record of the key, and the node
-/// time of the reading.
+/// What a node read of the setting of a key: every setting record of the key, of its two
+/// buckets taken together, and the node time of the reading.
 pub struct SettingRead {
     pub records: Vec<SettingRecord>,
+    /// Those of the records the hashed bucket of the key holds.
+    pub hashed: Vec<SettingRecord>,
+    /// Those of the records the numbered bucket of the key holds.
+    pub numbered: Vec<SettingRecord>,
     pub now_ms: u64,
+}
+
+/// Buckets of a key: those a setting record is written to, or those that hold no record of a
+/// setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Buckets {
+    pub hashed: bool,
+    pub numbered: bool,
+}
+
+impl Buckets {
+    /// The two buckets of a key.
+    pub const BOTH: Buckets = Buckets {
+        hashed: true,
+        numbered: true,
+    };
+
+    /// True for neither of the two.
+    pub fn is_empty(&self) -> bool {
+        !self.hashed && !self.numbered
+    }
 }
 
 impl SettingRead {
@@ -998,6 +1031,69 @@ impl SettingRead {
             .filter(|current| current.setting.on)
             .map(|current| u64::from(current.setting.days))
     }
+
+    /// The buckets of the key that hold no record that states `setting`.
+    ///
+    /// A setting record is written to both buckets, and one of the two writes can fail: the
+    /// command that wrote it fails then, and the record stands in one bucket. A node that
+    /// reads the other bucket alone does not read it. So a command that finds the setting of
+    /// a key stated in one bucket only writes it to the other.
+    pub fn lacking(&self, setting: &Setting) -> Buckets {
+        let states =
+            |records: &[SettingRecord]| records.iter().any(|record| record.setting == *setting);
+        Buckets {
+            hashed: !states(&self.hashed),
+            numbered: !states(&self.numbered),
+        }
+    }
+}
+
+/// The names of one range of one key, read from its two buckets, as the names of one reading:
+/// in byte order, each once.
+///
+/// A reading that did not come to the end of the range read every name up to its `scanned`.
+/// So the names of both readings up to the earlier such name are every name of the range up
+/// to it, and the reading taken together goes on behind it. The bounds of names and bytes
+/// hold for the names taken together.
+fn merged(first: Names, second: Names, bounds: &Bounds<'_>) -> Names {
+    let limit: Option<String> = match (first.complete, second.complete) {
+        (true, true) => None,
+        (false, true) => Some(first.scanned.clone()),
+        (true, false) => Some(second.scanned.clone()),
+        (false, false) => Some(first.scanned.clone().min(second.scanned.clone())),
+    };
+    let mut all: Vec<&String> = first
+        .names
+        .iter()
+        .chain(second.names.iter())
+        .filter(|name| limit.as_ref().is_none_or(|limit| *name <= limit))
+        .collect();
+    all.sort();
+    all.dedup();
+    let mut names: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
+    for name in all {
+        if names.len() >= bounds.names || bytes > bounds.bytes {
+            if let Some(scanned) = names.last().cloned() {
+                return Names {
+                    names,
+                    complete: false,
+                    scanned,
+                };
+            }
+        }
+        bytes = bytes.saturating_add(name.len());
+        names.push(name.clone());
+    }
+    let scanned = match &limit {
+        Some(limit) => limit.clone(),
+        None => first.scanned.max(second.scanned),
+    };
+    Names {
+        names,
+        complete: limit.is_none(),
+        scanned,
+    }
 }
 
 fn link(node: &Node) -> Link<'_> {
@@ -1009,9 +1105,10 @@ fn link(node: &Node) -> Link<'_> {
 }
 
 /// Reads the setting of the delegation of `key_id` from the log store: the names of its
-/// setting records, up to four pages, of which the node takes those of the form of such a
-/// name whose tag matches under `name_key`. `None` when the names could not be read to their
-/// end: a node that could not read the setting uses no credential.
+/// setting records in its two buckets, up to four pages of each, of which the node takes those
+/// of the form of such a name whose tag matches under `name_key`. `None` when the names of one
+/// of the buckets could not be read to their end: a node that could not read the setting uses
+/// no credential.
 ///
 /// The node reads the setting before every use of a delegation and keeps no reading between
 /// two calls: a node that did not receive the command that turned a delegation off would use
@@ -1022,7 +1119,8 @@ pub async fn read_setting(
     key_id: &str,
     name_key: &Secret<[u8; 32]>,
 ) -> Option<SettingRead> {
-    let bucket = boot.binding.log.bucket_of(key_id);
+    let hashed_bucket = boot.binding.log.hashed_bucket_of(key_id);
+    let numbered_bucket = boot.binding.log.numbered_bucket_of(key_id);
     let front = family_prefix(key_id, Family::Settings);
     let bounds = Bounds {
         pages: SETTING_PAGES,
@@ -1031,26 +1129,36 @@ pub async fn read_setting(
         outside: &|_| false,
         keep: &|_| true,
     };
-    let read = node
-        .store
-        .names(&link(node), &bucket, &front, "", &bounds)
-        .await?;
-    if !read.complete {
+    let link = link(node);
+    let (hashed, numbered) = tokio::join!(
+        node.store.names(&link, &hashed_bucket, &front, "", &bounds),
+        node.store
+            .names(&link, &numbered_bucket, &front, "", &bounds),
+    );
+    let (hashed, numbered) = (hashed?, numbered?);
+    if !hashed.complete || !numbered.complete {
         return None;
     }
-    let names: Vec<String> = read
-        .names
-        .iter()
-        .map(|back| format!("{front}{back}"))
-        .collect();
+    let whole = |read: &Names| -> Vec<String> {
+        read.names
+            .iter()
+            .map(|back| format!("{front}{back}"))
+            .collect()
+    };
+    let hashed = whole(&hashed);
+    let numbered = whole(&numbered);
+    let both = hashed.iter().chain(numbered.iter()).map(String::as_str);
     Some(SettingRead {
-        records: setting_records(key_id, name_key, names.iter().map(String::as_str)),
+        records: setting_records(key_id, name_key, both),
+        hashed: setting_records(key_id, name_key, hashed.iter().map(String::as_str)),
+        numbered: setting_records(key_id, name_key, numbered.iter().map(String::as_str)),
         now_ms: node.now_ms(),
     })
 }
 
 /// Reads the names of one family of the key `key_id` for a device, from behind the name with
-/// the back part `after`, within `bounds`. `None` when a page could not be read.
+/// the back part `after`, within `bounds`: the names of its two buckets, taken together.
+/// `None` when a page of one of the buckets could not be read.
 pub async fn read_names(
     node: &Node,
     boot: &Boot,
@@ -1059,17 +1167,23 @@ pub async fn read_names(
     after: &str,
     bounds: &Bounds<'_>,
 ) -> Option<Names> {
-    let bucket = boot.binding.log.bucket_of(key_id);
+    let hashed_bucket = boot.binding.log.hashed_bucket_of(key_id);
+    let numbered_bucket = boot.binding.log.numbered_bucket_of(key_id);
     let front = family_prefix(key_id, family);
-    node.store
-        .names(&link(node), &bucket, &front, after, bounds)
-        .await
+    let link = link(node);
+    let (hashed, numbered) = tokio::join!(
+        node.store
+            .names(&link, &hashed_bucket, &front, after, bounds),
+        node.store
+            .names(&link, &numbered_bucket, &front, after, bounds),
+    );
+    Some(merged(hashed?, numbered?, bounds))
 }
 
-/// Writes the record of `events` of one call to the log store and returns its name once the
-/// store confirmed it. The content is sealed to the log decryption public key of the key, and
-/// the name carries the tag only a holder of the log name key computes. `None` when the store
-/// did not confirm the write: the call does not act.
+/// Writes the record of `events` of one call to the hashed bucket of the key and returns its
+/// name once the store confirmed it. The content is sealed to the log decryption public key of
+/// the key, and the name carries the tag only a holder of the log name key computes. `None`
+/// when the store did not confirm the write: the call does not act.
 pub async fn write_events(
     node: &Node,
     boot: &Boot,
@@ -1088,24 +1202,23 @@ pub async fn write_events(
     }
     let body = seal_body(log_pk, events, &node.random().ok()?).ok()?;
     let name = event_name(key_id, name_key, node.now_ms(), &kinds, &body).ok()?;
-    let bucket = boot.binding.log.bucket_of(key_id);
+    let bucket = boot.binding.log.hashed_bucket_of(key_id);
     node.store
         .put(&link(node), &bucket, &name, Bytes::from(body))
         .await
         .then_some(name)
 }
 
-/// Writes the record that states `setting` for the key to the log store and returns whether
-/// the store confirmed it. `cause` is `set`, `off` or `renew`.
-pub async fn write_setting(
+/// The record that states `setting` for the key at the node time: its name and its content.
+/// `cause` is `set`, `off` or `renew`.
+fn setting_record(
     node: &Node,
-    boot: &Boot,
     key_id: &str,
     name_key: &Secret<[u8; 32]>,
     log_pk: &[u8; 32],
     setting: &Setting,
     cause: &str,
-) -> bool {
+) -> Option<(String, Bytes)> {
     let time_ms = node.now_ms();
     let event = serde_json::json!({
         "t": "setting",
@@ -1115,24 +1228,132 @@ pub async fn write_setting(
         "days": setting.days,
         "cause": cause,
     });
-    let Ok(random) = node.random() else {
+    let body = seal_body(log_pk, &[event], &node.random().ok()?).ok()?;
+    let name = setting_name(key_id, name_key, time_ms, setting, &body).ok()?;
+    Some((name, Bytes::from(body)))
+}
+
+/// Writes the record that states `setting` for the key to the buckets `to`, as one object of
+/// one name and one content, and returns whether the store confirmed every write. `cause` is
+/// `set`, `off` or `renew`.
+///
+/// A record a command makes is written to both buckets of the key: a node of a release that
+/// reads the numbered bucket alone reads it there, and a reader of the hashed bucket alone
+/// reads it there. The hashed bucket comes first, and the numbered bucket gets the record
+/// only once the hashed bucket confirmed it. So no record this function makes stands in the
+/// numbered bucket alone: whoever reads the hashed bucket alone misses none of them. A record
+/// one of the two buckets did not confirm is no record the command wrote: the command fails,
+/// and the device sends it again. A command that finds the setting of a key stated in one
+/// bucket only writes one more record of it to the other ([`SettingRead::lacking`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn write_setting(
+    node: &Node,
+    boot: &Boot,
+    key_id: &str,
+    name_key: &Secret<[u8; 32]>,
+    log_pk: &[u8; 32],
+    setting: &Setting,
+    cause: &str,
+    to: Buckets,
+) -> bool {
+    let Some((name, body)) = setting_record(node, key_id, name_key, log_pk, setting, cause) else {
         return false;
     };
-    let Ok(body) = seal_body(log_pk, &[event], &random) else {
-        return false;
-    };
-    let Ok(name) = setting_name(key_id, name_key, time_ms, setting, &body) else {
-        return false;
-    };
-    let bucket = boot.binding.log.bucket_of(key_id);
-    node.store
-        .put(&link(node), &bucket, &name, Bytes::from(body))
-        .await
+    let link = link(node);
+    if to.hashed {
+        let bucket = boot.binding.log.hashed_bucket_of(key_id);
+        if !node.store.put(&link, &bucket, &name, body.clone()).await {
+            return false;
+        }
+    }
+    if to.numbered {
+        let bucket = boot.binding.log.numbered_bucket_of(key_id);
+        if !node.store.put(&link, &bucket, &name, body).await {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(names: &[&str], complete: bool, scanned: &str) -> Names {
+        Names {
+            names: names.iter().map(|name| name.to_string()).collect(),
+            complete,
+            scanned: scanned.to_string(),
+        }
+    }
+
+    fn within(names: usize) -> Bounds<'static> {
+        Bounds {
+            pages: 8,
+            names,
+            bytes: usize::MAX,
+            outside: &|_| false,
+            keep: &|_| true,
+        }
+    }
+
+    #[test]
+    fn the_names_of_the_two_buckets_of_a_key_are_one_list() {
+        let all = within(usize::MAX);
+        // Both readings came to the end of the range: every name, in byte order, each once.
+        assert_eq!(
+            merged(
+                read(&["b", "d"], true, "d"),
+                read(&["a", "b", "c"], true, "c"),
+                &all
+            ),
+            read(&["a", "b", "c", "d"], true, "d")
+        );
+        // A bucket without a name of the range: the reading of the other.
+        assert_eq!(
+            merged(read(&[], true, ""), read(&["a"], true, "a"), &all),
+            read(&["a"], true, "a")
+        );
+        assert_eq!(
+            merged(read(&[], true, "k"), read(&[], true, "k"), &all),
+            read(&[], true, "k")
+        );
+        // One reading did not come to the end: it read every name up to the one it came to,
+        // so the list holds the names of both up to that name and goes on behind it.
+        assert_eq!(
+            merged(
+                read(&["b", "d"], false, "d"),
+                read(&["a", "c", "e", "f"], true, "f"),
+                &all
+            ),
+            read(&["a", "b", "c", "d"], false, "d")
+        );
+        // Neither came to the end: up to the earlier of the two names.
+        assert_eq!(
+            merged(
+                read(&["b", "d"], false, "d"),
+                read(&["a", "c"], false, "c"),
+                &all
+            ),
+            read(&["a", "b", "c"], false, "c")
+        );
+        // A reading that passed over every name it came to holds no name and still says how
+        // far it read.
+        assert_eq!(
+            merged(read(&[], false, "m"), read(&["a", "z"], true, "z"), &all),
+            read(&["a"], false, "m")
+        );
+        // The bound of names holds for the names taken together: the list ends at the last
+        // name it holds.
+        assert_eq!(
+            merged(
+                read(&["a", "c"], true, "c"),
+                read(&["b", "d"], true, "d"),
+                &within(3)
+            ),
+            read(&["a", "b", "c"], false, "c")
+        );
+    }
 
     #[test]
     fn dates_have_the_forms_of_the_two_headers() {

@@ -51,8 +51,23 @@ async fn a_set_command_records_the_setting_before_the_node_keeps_the_user_key() 
     // encrypted with a key of Amazon S3, in a bucket the account of the binding has to own.
     let written = harness.log.written_of(&device.key_id());
     assert_eq!(written.len(), 1);
+    // The record is one object of one name and one content in each of the two buckets of the
+    // key: a node that reads one of the two alone reads it there.
     let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
-    assert_eq!(written[0].bucket, log.bucket_of(&device.key_id()));
+    let writes = harness.log.writes_of(&device.key_id());
+    assert_eq!(writes.len(), 2);
+    assert_eq!(
+        (&writes[0].name, &writes[0].body),
+        (&writes[1].name, &writes[1].body)
+    );
+    let mut buckets: Vec<String> = writes.iter().map(|write| write.bucket.clone()).collect();
+    buckets.sort();
+    let mut both = vec![
+        log.hashed_bucket_of(&device.key_id()),
+        log.numbered_bucket_of(&device.key_id()),
+    ];
+    both.sort();
+    assert_eq!(buckets, both);
     let request = &written[0].request;
     assert_eq!(request.header("x-amz-object-lock-mode"), Some("COMPLIANCE"));
     assert_eq!(
@@ -298,7 +313,7 @@ async fn a_key_with_a_thousand_setting_records_gets_no_further_one_that_turns_it
         .unwrap();
         harness
             .log
-            .plant(&log.bucket_of(&key_id), &name, b"content");
+            .plant(&log.numbered_bucket_of(&key_id), &name, b"content");
     }
     // The change of a key with 999 records is recorded.
     let reply = device.set(&harness, Some(first), 10).await;
@@ -385,4 +400,200 @@ async fn a_node_that_began_to_end_takes_off_commands_and_no_new_user_key() {
     assert!(reply.ok, "{}", reply.code);
     assert_eq!(reply.deadline_ms, 0);
     assert_eq!(harness.health().await["delegations"], 0);
+}
+
+/// The log store of the tests, and the two buckets of the key of `device` in it: the hashed
+/// one and the numbered one.
+fn buckets_of(device: &Device) -> (String, String) {
+    let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
+    (
+        log.hashed_bucket_of(&device.key_id()),
+        log.numbered_bucket_of(&device.key_id()),
+    )
+}
+
+/// The setting records of the key of `device` that `bucket` holds, by the writes of the node.
+fn settings_in(harness: &Harness, device: &Device, bucket: &str) -> Vec<Setting> {
+    let key_id = device.key_id();
+    let names: Vec<String> = harness
+        .log
+        .writes_of(&key_id)
+        .into_iter()
+        .filter(|write| write.bucket == bucket)
+        .map(|write| write.name)
+        .collect();
+    credential_enclave_protocol::log::setting_records(
+        &key_id,
+        &device.keys.name_key(),
+        names.iter().map(String::as_str),
+    )
+    .into_iter()
+    .map(|record| record.setting)
+    .collect()
+}
+
+#[tokio::test]
+async fn a_setting_one_bucket_did_not_confirm_is_written_there_when_the_command_comes_again() {
+    let harness = Harness::start().await;
+    // The numbered bucket does not confirm the record of a set command: the command fails
+    // and the node keeps no user key. The record stands in the hashed bucket alone.
+    let device = Device::new("user-1", 1);
+    let (hashed, numbered) = buckets_of(&device);
+    harness.log.answer_writes_of(&numbered, Mode::Status(500));
+    let reply = device.set(&harness, None, 30).await;
+    assert_eq!(
+        (reply.ok, reply.code.as_str()),
+        (false, "log_store_unavailable")
+    );
+    assert_eq!(present(&harness, &device).await, (false, 0));
+    assert_eq!(
+        settings_in(&harness, &device, &hashed),
+        vec![Setting::on(7, 30)]
+    );
+    assert!(settings_in(&harness, &device, &numbered).is_empty());
+    // The device sends the command of the same act again. The node reads the setting the
+    // command sets, in one bucket only, and writes it to the other before it keeps the user
+    // key: a node that reads the numbered bucket alone reads the setting there.
+    harness.log.answer_writes_of(&numbered, Mode::Confirm);
+    let reply = device.set(&harness, None, 30).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(Setting::on(7, 30)));
+    assert!(present(&harness, &device).await.0);
+    assert_eq!(
+        settings_in(&harness, &device, &hashed),
+        vec![Setting::on(7, 30)]
+    );
+    assert_eq!(
+        settings_in(&harness, &device, &numbered),
+        vec![Setting::on(7, 30)]
+    );
+    // Both buckets state it: the command of the same act writes nothing more.
+    let writes = harness.log.writes_of(&device.key_id()).len();
+    let reply = device.set(&harness, None, 30).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(harness.log.writes_of(&device.key_id()).len(), writes);
+
+    // The hashed bucket does not confirm the record of an off command: the user key is
+    // erased and the command fails. The record goes to the numbered bucket only once the
+    // hashed bucket confirmed it, so nothing stands in the numbered bucket alone: a reader of
+    // the hashed bucket alone misses no record a node of this release wrote.
+    harness.log.answer_writes_of(&hashed, Mode::Status(500));
+    let reply = device.off(&harness).await;
+    assert_eq!(
+        (reply.ok, reply.code.as_str()),
+        (false, "log_store_unavailable")
+    );
+    assert!(!present(&harness, &device).await.0);
+    assert_eq!(
+        settings_in(&harness, &device, &hashed),
+        vec![Setting::on(7, 30)]
+    );
+    assert_eq!(
+        settings_in(&harness, &device, &numbered),
+        vec![Setting::on(7, 30)]
+    );
+    // The numbered bucket does not confirm it: the `off` stands in the hashed bucket alone,
+    // and the command fails.
+    harness.log.answer_writes_of(&hashed, Mode::Confirm);
+    harness.log.answer_writes_of(&numbered, Mode::Status(500));
+    let reply = device.off(&harness).await;
+    assert_eq!(
+        (reply.ok, reply.code.as_str()),
+        (false, "log_store_unavailable")
+    );
+    assert_eq!(
+        settings_in(&harness, &device, &hashed),
+        vec![Setting::on(7, 30), Setting::off(8)]
+    );
+    assert_eq!(
+        settings_in(&harness, &device, &numbered),
+        vec![Setting::on(7, 30)]
+    );
+    // The device sends the off command again: the setting that comes first is `off` already,
+    // and the bucket that holds no record of it gets one.
+    harness.log.answer_writes_of(&numbered, Mode::Confirm);
+    let reply = device.off(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(Setting::off(8)));
+    assert_eq!(
+        settings_in(&harness, &device, &numbered),
+        vec![Setting::on(7, 30), Setting::off(8)]
+    );
+    let writes = harness.log.writes_of(&device.key_id()).len();
+    assert!(device.off(&harness).await.ok);
+    assert_eq!(harness.log.writes_of(&device.key_id()).len(), writes);
+}
+
+#[tokio::test]
+async fn a_renew_command_writes_a_setting_the_hashed_bucket_does_not_state_there_once() {
+    let harness = Harness::start().await;
+    let device = Device::new("user-1", 1);
+    let (hashed, numbered) = buckets_of(&device);
+    let key_id = device.key_id();
+    // The setting of the key stands in the numbered bucket alone, as a node of a release
+    // that writes to no hashed bucket recorded it a day ago.
+    let name = setting_name(
+        &key_id,
+        &device.keys.name_key(),
+        harness.node.now_ms() - DAY_MS,
+        &Setting::on(7, 30),
+        b"content",
+    )
+    .unwrap();
+    harness.log.plant(&numbered, &name, b"content");
+
+    // The user opens the app: the node reads the setting from the numbered bucket, keeps
+    // the user key, and writes one more record of that setting to the hashed bucket.
+    let reply = device.renew(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(Setting::on(7, 30)));
+    assert!(present(&harness, &device).await.0);
+    for _ in 0..100 {
+        if !harness.log.writes_of(&key_id).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let writes = harness.log.writes_of(&key_id);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].bucket, hashed);
+    let events = open_body(device.keys.log_private(), &writes[0].body).unwrap();
+    assert_eq!(
+        (&events[0]["t"], &events[0]["cause"], &events[0]["gen"]),
+        (&json!("setting"), &json!("renew"), &json!(7))
+    );
+    assert_eq!(
+        settings_in(&harness, &device, &hashed),
+        vec![Setting::on(7, 30)]
+    );
+    // The hashed bucket states the setting now, and its latest record is not seven days
+    // old: the next renew command writes nothing.
+    let reply = device.renew(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(harness.log.writes_of(&key_id).len(), 1);
+}
+
+#[tokio::test]
+async fn an_off_in_the_numbered_bucket_alone_ends_the_delegation_of_a_renew_command() {
+    let harness = Harness::start().await;
+    let device = Device::new("user-1", 1);
+    let first = device.delegate(&harness).await;
+    let (_, numbered) = buckets_of(&device);
+    let key_id = device.key_id();
+    // A node of a release that writes to no hashed bucket took the off command of the user.
+    let name = setting_name(
+        &key_id,
+        &device.keys.name_key(),
+        harness.node.now_ms(),
+        &Setting::off(first.gen + 1),
+        b"content",
+    )
+    .unwrap();
+    harness.log.plant(&numbered, &name, b"content");
+    let reply = device.renew(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(Setting::off(first.gen + 1)));
+    assert_eq!(reply.deadline_ms, 0);
+    assert!(!present(&harness, &device).await.0);
 }

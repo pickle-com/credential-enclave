@@ -764,6 +764,7 @@
         "key_id": "7d611cd02ac17c7e",
         "index": 1,
         "bucket": "credential-log-example-0001",
+        "hashed_bucket": "3a280884-credential-log-example-0001",
         "host": "s3.us-west-2.amazonaws.com"
       },
       {
@@ -776,6 +777,7 @@
         "key_id": "7d611cd02ac17c7e",
         "index": 1,
         "bucket": "credential-log-example-0001",
+        "hashed_bucket": "3a280884-credential-log-example-0001",
         "host": "s3.us-west-2.amazonaws.com"
       },
       {
@@ -788,6 +790,7 @@
         "key_id": "7d611cd02ac17c7e",
         "index": 0,
         "bucket": "credential-log-example-0000",
+        "hashed_bucket": "52c4b8e9-credential-log-example-0000",
         "host": "s3.us-west-2.amazonaws.com"
       },
       {
@@ -800,6 +803,7 @@
         "key_id": "7d611cd02ac17c7e",
         "index": 1073,
         "bucket": "credential-log-example-1073",
+        "hashed_bucket": "96c946a8-credential-log-example-1073",
         "host": "s3.us-west-2.amazonaws.com"
       }
     ],

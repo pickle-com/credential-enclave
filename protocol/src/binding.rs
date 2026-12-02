@@ -14,7 +14,7 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::encoding::{b64u, b64u_decode_array, to_json};
+use crate::encoding::{b64u, b64u_decode_array, hex, to_json};
 use crate::keys::NodeKeys;
 use crate::{limits, purpose, FORMAT, VERSION};
 
@@ -105,6 +105,10 @@ pub struct LogStore {
 /// Most buckets of a log store.
 const BUCKETS_MAX: u64 = 10_000;
 
+/// Most characters of the name of a log store whose hashed bucket names Amazon S3 takes: the
+/// name of a hashed bucket is that name and 14 characters, and Amazon S3 allows 63.
+pub const HASHED_NAME_CHARS: usize = 49;
+
 impl LogStore {
     /// The log store of the four values. `None` when one of them does not have its form.
     pub fn new(name: &str, region: &str, account: &str, buckets: u64) -> Option<LogStore> {
@@ -187,18 +191,41 @@ impl LogStore {
         format!("s3.{}.amazonaws.com", self.region)
     }
 
-    /// The name of bucket number `index`: the name, `-` and the index in four decimal digits.
-    /// `None` for an index that is not below the number of buckets.
+    /// The name of the numbered bucket `index`: the name, `-` and the index in four decimal
+    /// digits. `None` for an index that is not below the number of buckets.
     ///
-    /// The name is at most 58 characters, so a bucket name is at most the 63 characters Amazon
-    /// S3 allows.
-    pub fn bucket(&self, index: u32) -> Option<String> {
+    /// The name is at most 58 characters, so the name of a numbered bucket is at most the 63
+    /// characters Amazon S3 allows.
+    pub fn numbered_bucket(&self, index: u32) -> Option<String> {
         (index < self.buckets).then(|| format!("{}-{index:04}", self.name))
     }
 
-    /// The number of the bucket that holds the records of a key: the first 4 bytes of
+    /// The name of the hashed bucket `index`: eight characters of a hash, `-` and the name of
+    /// the numbered bucket of that index. `None` for an index that is not below the number of
+    /// buckets.
+    ///
+    /// ```text
+    /// h8            = the first 8 characters of hex(SHA-256(UTF-8("pickle.secure.v4.log-bucket-name\n" + numbered bucket)))
+    /// hashed bucket = h8 + "-" + numbered bucket
+    /// ```
+    ///
+    /// Amazon S3 limits the requests of buckets whose names lie next to each other in the
+    /// order of names together: the numbered buckets of one log store differ in their last
+    /// characters only and share one such limit. The hash stands in front of the name, so
+    /// the hashed buckets of one log store lie apart from each other in that order, and each
+    /// takes its requests by itself.
+    ///
+    /// The name of a hashed bucket is 14 characters longer than the name of the log store:
+    /// Amazon S3 takes it for a name of at most [`HASHED_NAME_CHARS`] characters.
+    pub fn hashed_bucket(&self, index: u32) -> Option<String> {
+        self.numbered_bucket(index)
+            .map(|numbered| hashed(&numbered))
+    }
+
+    /// The number of the buckets that hold the records of a key: the first 4 bytes of
     /// `SHA-256(UTF-8("pickle.secure.v4.log-bucket\n" + key_id))` as a big-endian unsigned
-    /// integer, modulo the number of buckets. The id of the account is not part of it.
+    /// integer, modulo the number of buckets. The id of the account is not part of it. The
+    /// numbered bucket and the hashed bucket of a key have this one number.
     pub fn bucket_index(&self, key_id: &str) -> u32 {
         let mut hashed = Sha256::new();
         hashed.update(purpose::LOG_BUCKET.as_bytes());
@@ -211,10 +238,25 @@ impl LogStore {
         u32::from_be_bytes(first) % self.buckets
     }
 
-    /// The bucket that holds the records of a key.
-    pub fn bucket_of(&self, key_id: &str) -> String {
+    /// The numbered bucket of a key.
+    pub fn numbered_bucket_of(&self, key_id: &str) -> String {
         format!("{}-{:04}", self.name, self.bucket_index(key_id))
     }
+
+    /// The hashed bucket of a key.
+    pub fn hashed_bucket_of(&self, key_id: &str) -> String {
+        hashed(&self.numbered_bucket_of(key_id))
+    }
+}
+
+/// The name of the hashed bucket of the numbered bucket `numbered`.
+fn hashed(numbered: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(purpose::LOG_BUCKET_NAME.as_bytes());
+    digest.update(numbered.as_bytes());
+    let digest = digest.finalize();
+    let front = hex(digest.get(..4).unwrap_or_default());
+    format!("{front}-{numbered}")
 }
 
 /// What a binding states: the two public keys of a node, its env, its role, its log store and
@@ -351,21 +393,54 @@ mod tests {
     }
 
     #[test]
-    fn the_bucket_of_a_key_is_computed_from_its_key_id() {
+    fn the_buckets_of_a_key_are_computed_from_its_key_id() {
         // The value of the reference computation of the design for this key_id.
         assert_eq!(log().bucket_index("7d611cd02ac17c7e"), 1);
         assert_eq!(
-            log().bucket_of("7d611cd02ac17c7e"),
+            log().numbered_bucket_of("7d611cd02ac17c7e"),
             "character-credential-log-prod-0001"
         );
         assert_eq!(
-            log().bucket(1023).as_deref(),
+            log().numbered_bucket(1023).as_deref(),
             Some("character-credential-log-prod-1023")
         );
-        assert_eq!(log().bucket(1024), None);
+        assert_eq!(log().numbered_bucket(1024), None);
         assert_eq!(log().host(), "s3.us-west-2.amazonaws.com");
         let longest = LogStore::new(&"a".repeat(58), "us-west-2", "000000000000", 10_000).unwrap();
-        assert_eq!(longest.bucket(9_999).unwrap().len(), 63);
+        assert_eq!(longest.numbered_bucket(9_999).unwrap().len(), 63);
+    }
+
+    #[test]
+    fn the_name_of_a_hashed_bucket_begins_with_a_hash_of_the_numbered_name() {
+        // SHA-256("pickle.secure.v4.log-bucket-name\n" + the numbered name), computed apart
+        // from this source.
+        assert_eq!(
+            log().hashed_bucket_of("7d611cd02ac17c7e"),
+            "bb2f4bf7-character-credential-log-prod-0001"
+        );
+        assert_eq!(
+            log().hashed_bucket(1023).as_deref(),
+            Some("b15c3fa9-character-credential-log-prod-1023")
+        );
+        assert_eq!(log().hashed_bucket(1024), None);
+        // The hashed buckets of one log store do not begin alike: their names lie apart in
+        // the order of names.
+        let fronts: std::collections::BTreeSet<String> = (0..1024)
+            .filter_map(|index| log().hashed_bucket(index))
+            .filter_map(|name| name.get(..2).map(str::to_string))
+            .collect();
+        assert!(fronts.len() > 200, "{}", fronts.len());
+        // The longest name whose hashed buckets Amazon S3 takes.
+        let longest = LogStore::new(
+            &"a".repeat(HASHED_NAME_CHARS),
+            "us-west-2",
+            "000000000000",
+            10_000,
+        )
+        .unwrap();
+        let name = longest.hashed_bucket(9_999).unwrap();
+        assert_eq!(name.len(), 63);
+        assert!(name.starts_with("c5827936-"));
     }
 
     #[test]

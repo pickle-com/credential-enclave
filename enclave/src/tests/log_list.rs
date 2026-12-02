@@ -41,7 +41,9 @@ async fn a_node_signs_the_names_it_read_for_the_key_that_signed_the_request() {
     // not judge names, and the device tells the records from the other objects by their tag.
     let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
     let planted = format!("{front}0000000000000.planted");
-    harness.log.plant(&log.bucket_of(&key_id), &planted, b"x");
+    harness
+        .log
+        .plant(&log.numbered_bucket_of(&key_id), &planted, b"x");
     let list = device.list(&harness, Family::Settings, "").await;
     assert_eq!(list.names.len(), 4);
     assert_eq!(device.settings(&harness).len(), 3);
@@ -93,7 +95,7 @@ async fn a_node_that_holds_the_delegation_leaves_out_the_names_that_are_no_recor
     // Whoever can write to the bucket puts objects in front of the record of the key and
     // behind it: 60 names in front, one of them with a line break in it, and one behind.
     let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
-    let bucket = log.bucket_of(&key_id);
+    let bucket = log.numbered_bucket_of(&key_id);
     for index in 0..59 {
         let planted = format!("{front}0000000000000.planted-{index:02}");
         harness.log.plant(&bucket, &planted, b"x");
@@ -137,7 +139,9 @@ async fn a_node_that_holds_the_delegation_leaves_out_the_names_that_are_no_recor
     let other_front = family_prefix(&other_id, Family::Settings);
     for _ in 0..100 {
         let planted = format!("{other_front}0000000000000.many");
-        harness.log.plant(&log.bucket_of(&other_id), &planted, b"x");
+        harness
+            .log
+            .plant(&log.numbered_bucket_of(&other_id), &planted, b"x");
     }
     harness.log.page_entries(5);
     let list = other.list(&harness, Family::Settings, "").await;
@@ -153,4 +157,64 @@ async fn a_node_that_holds_the_delegation_leaves_out_the_names_that_are_no_recor
     assert_eq!(list.names.len(), 63);
     assert_eq!(list.scanned.as_deref(), Some("9999999999999.behind"));
     assert_eq!(device.settings(&harness).len(), 2);
+}
+
+#[tokio::test]
+async fn a_list_holds_the_names_of_both_buckets_of_a_key() {
+    let harness = Harness::start().await;
+    let device = Device::new("user-1", 1);
+    // The record of the set command: one name, in both buckets of the key.
+    let first = device.delegate(&harness).await;
+    let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
+    let key_id = device.key_id();
+    let front = family_prefix(&key_id, Family::Settings);
+    let now_ms = harness.node.now_ms();
+    // A record in the numbered bucket alone, as a node of a release that writes to no hashed
+    // bucket made it, and one in the hashed bucket alone.
+    let numbered = credential_enclave_protocol::log::setting_name(
+        &key_id,
+        &device.keys.name_key(),
+        now_ms - 86_400_000,
+        &Setting::on(3, 30),
+        b"content",
+    )
+    .unwrap();
+    harness
+        .log
+        .plant(&log.numbered_bucket_of(&key_id), &numbered, b"content");
+    let hashed = credential_enclave_protocol::log::setting_name(
+        &key_id,
+        &device.keys.name_key(),
+        now_ms + 60_000,
+        &first,
+        b"again",
+    )
+    .unwrap();
+    harness
+        .log
+        .plant(&log.hashed_bucket_of(&key_id), &hashed, b"again");
+
+    let mut names: Vec<String> = harness
+        .log
+        .written_of(&key_id)
+        .into_iter()
+        .map(|written| written.name)
+        .chain([numbered, hashed])
+        .filter_map(|name| name.strip_prefix(&front).map(str::to_string))
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 3);
+    // The list is the names of both buckets in byte order, each once.
+    let list = device.list(&harness, Family::Settings, "").await;
+    assert_eq!(list.names, names);
+    assert!(list.complete);
+    // The node read each bucket in pages, and a reading goes on behind a name in both.
+    harness.log.page_entries(1);
+    assert_eq!(
+        device.list(&harness, Family::Settings, "").await.names,
+        names
+    );
+    let behind = device.list(&harness, Family::Settings, &names[0]).await;
+    assert_eq!(behind.names, names[1..]);
+    assert!(behind.complete);
 }

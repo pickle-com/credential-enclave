@@ -447,7 +447,8 @@ fn log_section() -> Value {
                 "log": log.to_value(),
                 "key_id": key_id,
                 "index": log.bucket_index(&key_id),
-                "bucket": log.bucket_of(&key_id),
+                "bucket": log.numbered_bucket_of(&key_id),
+                "hashed_bucket": log.hashed_bucket_of(&key_id),
                 "host": log.host(),
             })
         })

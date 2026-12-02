@@ -40,7 +40,7 @@ use super::responses::Commanded;
 use super::{json_ok, respond, ApiError, JsonBody};
 use crate::limits::KEY_SETTING_RECORDS;
 use crate::state::{count, AccountFull, Boot, Incoming, Node, DAY_MS};
-use crate::store;
+use crate::store::{self, Buckets};
 use crate::vault;
 
 pub async fn commands(State(node): State<Arc<Node>>, request: Request) -> Response {
@@ -243,15 +243,24 @@ async fn renew(
         return Outcome::failed_after(ProtocolError::AccountLimit, setting);
     }
     // 4. The records of a setting that is `on` are kept young while the user opens the app:
-    // the node writes the setting again when its latest record is older than seven days. The
-    // reply does not wait for the write, and a write that fails changes nothing of it.
-    if current.is_due_for_renewal(now_ms) {
+    // the node writes the setting again when its latest record is older than seven days. A
+    // setting one of the two buckets of the key holds no record of is written there once
+    // more, so that each bucket states the setting of the key by itself. Both are records of
+    // a renew command: a setting stays `on` only while the user opens the app. The reply does
+    // not wait for the write, and a write that fails changes nothing of it.
+    let to = match current.is_due_for_renewal(now_ms) {
+        true => Buckets::BOTH,
+        false => read.lacking(&current.setting),
+    };
+    if !to.is_empty() {
         let (node, key_id, log_pk) = (node.clone(), key_id.to_string(), *log_pk);
         tokio::spawn(async move {
             if let Some(boot) = node.boot() {
                 let setting = current.setting;
-                store::write_setting(&node, boot, &key_id, &name_key, &log_pk, &setting, "renew")
-                    .await;
+                store::write_setting(
+                    &node, boot, &key_id, &name_key, &log_pk, &setting, "renew", to,
+                )
+                .await;
             }
         });
     }
@@ -285,7 +294,8 @@ async fn set(
         return Outcome::failed(ProtocolError::LogStoreUnavailable);
     };
     let recorded = read.records.len();
-    let read = read.current().map(|current| current.setting);
+    let records = read;
+    let read = records.current().map(|current| current.setting);
     // 2. The setting the command sets: the generation after the one the screen showed, or
     // the random first generation of the command for a key without a setting record. A first
     // generation that is random keeps a generation from being used twice once the records of
@@ -300,8 +310,17 @@ async fn set(
     }
     let now_ms = node.now_ms();
     let incoming = delegation_of(opened, log_pk, user_key, change.days, now_ms);
-    // 3. Another node of the assignment recorded the setting of the same act before.
+    // 3. Another node of the assignment recorded the setting of the same act before. A bucket
+    // of the key that holds no record of it gets one first: a write of that record to one of
+    // the two buckets failed.
     if read == Some(target) {
+        let to = records.lacking(&target);
+        if !to.is_empty()
+            && !store::write_setting(node, boot, key_id, &name_key, log_pk, &target, "set", to)
+                .await
+        {
+            return Outcome::failed_after(ProtocolError::LogStoreUnavailable, read);
+        }
         return match put(node, key_id, incoming) {
             Ok(()) => Outcome::done(Some(target)),
             Err(AccountFull) => Outcome::failed_after(ProtocolError::AccountLimit, read),
@@ -325,7 +344,18 @@ async fn set(
     {
         return Outcome::failed_after(ProtocolError::AccountLimit, read);
     }
-    if !store::write_setting(node, boot, key_id, &name_key, log_pk, &target, "set").await {
+    if !store::write_setting(
+        node,
+        boot,
+        key_id,
+        &name_key,
+        log_pk,
+        &target,
+        "set",
+        Buckets::BOTH,
+    )
+    .await
+    {
         return Outcome::failed_after(ProtocolError::LogStoreUnavailable, read);
     }
     match put(node, key_id, incoming) {
@@ -357,13 +387,19 @@ async fn off(
     // `off` already. Without a record it records `off` too: a set command that was made
     // before this off and is delivered after it then finds a setting other than the one its
     // screen showed.
-    let recorded = match top_setting(&read.records) {
-        None => Setting::off(first_gen),
-        Some(top) if top.on => Setting::off(top.gen.saturating_add(1)),
-        Some(top) => return Outcome::done(Some(top)),
+    // An `off` one of the two buckets of the key holds no record of is written there: a write
+    // of that record to one of the two buckets failed, and a node that reads that bucket
+    // alone does not read the `off`.
+    let (recorded, to) = match top_setting(&read.records) {
+        None => (Setting::off(first_gen), Buckets::BOTH),
+        Some(top) if top.on => (Setting::off(top.gen.saturating_add(1)), Buckets::BOTH),
+        Some(top) => match read.lacking(&top) {
+            to if to.is_empty() => return Outcome::done(Some(top)),
+            to => (top, to),
+        },
     };
     // 4. The user key stays erased whatever the log store answers.
-    if !store::write_setting(node, boot, key_id, name_key, log_pk, &recorded, "off").await {
+    if !store::write_setting(node, boot, key_id, name_key, log_pk, &recorded, "off", to).await {
         let setting = read.current().map(|current| current.setting);
         return Outcome::failed_after(ProtocolError::LogStoreUnavailable, setting);
     }

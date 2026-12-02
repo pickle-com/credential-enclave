@@ -1166,13 +1166,15 @@ impl<'a> Use<'a> {
     /// the name of the record: the call may use the delegation it looked at.
     ///
     /// The record is stored before the setting is known, so a call whose delegation the
-    /// setting ends leaves a record of a use that does not take place. The user who turned
-    /// the delegation off would read that record as a use after the turning off. So such a
-    /// call writes one more record: an event `no_<kind>` for every event of the first one,
-    /// each naming that record with `of`. A device shows neither and counts neither. The node
-    /// writes it only here, where the call ends without the credential, so no record of a use
-    /// that took place has one. When the store does not confirm it, the first record stands
-    /// alone: a record states a use too many, never one too few.
+    /// setting ends leaves a record of a use that does not take place, and so does a call
+    /// whose record the store confirmed and whose setting the node could not read. The user
+    /// would read that record as a use: one after the turning off, or one at a time the
+    /// character agent had none. So such a call writes one more record: an event `no_<kind>`
+    /// for every event of the first one, each naming that record with `of`. A device shows
+    /// neither and counts neither. The node writes it only here, where the call ends without
+    /// the credential, so no record of a use that took place has one. When the store does not
+    /// confirm it, the first record stands alone: a record states a use too many, never one
+    /// too few.
     pub async fn record(&self, view: &View, events: Vec<Value>) -> Result<String, ApiError> {
         let node = self.node;
         let lengths: Vec<usize> = events
@@ -1194,7 +1196,26 @@ impl<'a> Use<'a> {
         );
         let (name, setting) = match (written, read) {
             (Some(name), Some(setting)) => (name, setting),
-            _ => return Err(ProtocolError::LogStoreUnavailable.into()),
+            (Some(name), None) => {
+                // The record is stored and the call ends without the credential: the setting
+                // of the key could not be read. The record would stand in the access log of
+                // the user as a use that did not take place, so the call writes the record
+                // that says so, as a call does whose delegation the setting ends.
+                let unused = unused_events(&view.key_id, &name, &events, node.now_ms());
+                if !unused.is_empty() {
+                    store::write_events(
+                        node,
+                        self.boot,
+                        &view.key_id,
+                        &view.name_key,
+                        &view.log_pk,
+                        &unused,
+                    )
+                    .await;
+                }
+                return Err(ProtocolError::LogStoreUnavailable.into());
+            }
+            (None, _) => return Err(ProtocolError::LogStoreUnavailable.into()),
         };
         if let Err(erased) = node.delegations.judge(
             &view.key_id,

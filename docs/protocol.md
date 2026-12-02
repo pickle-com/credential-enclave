@@ -96,10 +96,36 @@ of the node program. A node does not change its binding after boot.
 | `account` | 12 decimal digits: the AWS account that owns the buckets |
 | `buckets` | an integer from 1 to 10,000 |
 
-Bucket number `i` is named `name + "-" + i` in four decimal digits. The records of a key are in
-the bucket whose number is the first 4 bytes of
+A log store has two buckets of every number `i` below `buckets`:
+
+```text
+numbered bucket i = name + "-" + (i in four decimal digits)
+h8                = the first 8 characters of hex(SHA-256(UTF-8("pickle.secure.v4.log-bucket-name\n" + numbered bucket i)))
+hashed bucket i   = h8 + "-" + numbered bucket i
+```
+
+The records of a key are in the two buckets whose number is the first 4 bytes of
 `SHA-256(UTF-8("pickle.secure.v4.log-bucket\n" + key_id))` as a big-endian unsigned integer,
-modulo `buckets`. The id of the account is not part of it.
+modulo `buckets`. The id of the account is not part of it. The name of a record is the same in
+both.
+
+Amazon S3 limits the requests of buckets whose names lie next to each other in the order of
+names together. The numbered buckets of one log store differ in their last characters only and
+share one such limit. The hash stands in front of the name of a hashed bucket, so the hashed
+buckets of one log store lie apart in that order and each takes its requests by itself. A node
+takes no log store whose name is longer than 49 characters: the name of a hashed bucket is 14
+characters longer, and Amazon S3 allows 63.
+
+A node writes the record of the events of a call to the hashed bucket of the key. It writes a
+setting record to both buckets, as one object of one name and one content: to the hashed bucket
+first, and to the numbered bucket once the hashed bucket confirmed it, so no setting record a
+node of this release makes stands in the numbered bucket alone. A setting record one of the two
+did not confirm is no record its command wrote. A node of an earlier release
+writes and reads the numbered bucket alone, so a node reads the names of the records of a key
+from both buckets and takes them together: the setting of a delegation and the list a device
+asks for hold every record, wherever a node wrote it. A node that handles a command and finds
+the setting of the key stated in one of the two buckets only writes one more record of that
+setting to the other.
 
 ## The attestation document and the verification of a node (`attestation.rs`, `verification.rs`)
 
@@ -409,8 +435,9 @@ list         = {"body": b64u(list body),
                 "sig": b64u(Ed25519(node signing key, "pickle.secure.v4.statement\n" || list body))}
 ```
 
-The request is one for a key, not for an account: the node computes the bucket and the front of
-the names from `sign_pk`. `max_names` is 1 to 5,000. The node reads every version of every
+The request is one for a key, not for an account: the node computes the two buckets and the
+front of the names from `sign_pk`, reads the range from both buckets, and lists the names of
+both in byte order, each once. `max_names` is 1 to 5,000. The node reads every version of every
 object of the range, so a delete marker or an overwrite does not remove a record from the list,
 and `complete` says whether it read the range to its end. The nonce keeps the operator domain
 from returning a list made before the request. The device verifies the signature with the

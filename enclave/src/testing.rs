@@ -627,6 +627,10 @@ pub struct LogStore {
     state: Mutex<LogState>,
     writes: Mutex<Mode>,
     reads: Mutex<Mode>,
+    /// How the stand-in answers the writes to single buckets, in the place of `writes`.
+    bucket_writes: Mutex<BTreeMap<String, Mode>>,
+    /// How the stand-in answers the readings of single buckets, in the place of `reads`.
+    bucket_reads: Mutex<BTreeMap<String, Mode>>,
     /// The entries of one page of a list.
     page: AtomicUsize,
 }
@@ -637,6 +641,8 @@ impl Default for LogStore {
             state: Mutex::new(LogState::default()),
             writes: Mutex::new(Mode::Confirm),
             reads: Mutex::new(Mode::Confirm),
+            bucket_writes: Mutex::new(BTreeMap::new()),
+            bucket_reads: Mutex::new(BTreeMap::new()),
             page: AtomicUsize::new(1000),
         }
     }
@@ -666,6 +672,18 @@ impl LogStore {
         *held(&self.reads) = mode;
     }
 
+    /// How the stand-in answers the writes to `bucket` from now on, whatever it answers the
+    /// writes to the other buckets.
+    pub fn answer_writes_of(&self, bucket: &str, mode: Mode) {
+        held(&self.bucket_writes).insert(bucket.to_string(), mode);
+    }
+
+    /// How the stand-in answers the readings of the names of `bucket` from now on, whatever
+    /// it answers the readings of the other buckets.
+    pub fn answer_reads_of(&self, bucket: &str, mode: Mode) {
+        held(&self.bucket_reads).insert(bucket.to_string(), mode);
+    }
+
     /// The most entries the stand-in puts on one page of a list.
     pub fn page_entries(&self, entries: usize) {
         self.page.store(entries, Ordering::SeqCst);
@@ -676,8 +694,20 @@ impl LogStore {
         held(&self.state).written.clone()
     }
 
-    /// The records written so far whose names begin with the front of `key_id`.
+    /// The records written so far whose names begin with the front of `key_id`, in the order
+    /// their first writes arrived. A record a node wrote to both buckets of its key is one
+    /// record: one name.
     pub fn written_of(&self, key_id: &str) -> Vec<Written> {
+        let mut names = std::collections::BTreeSet::new();
+        self.writes_of(key_id)
+            .into_iter()
+            .filter(|written| names.insert(written.name.clone()))
+            .collect()
+    }
+
+    /// Every write so far of an object whose name begins with the front of `key_id`, in the
+    /// order the writes arrived: one for each bucket a record was written to.
+    pub fn writes_of(&self, key_id: &str) -> Vec<Written> {
         let front = credential_enclave_protocol::log::prefix(key_id);
         self.written()
             .into_iter()
@@ -707,14 +737,17 @@ impl LogStore {
         let path = seen.path().trim_start_matches('/');
         match seen.method.as_str() {
             "PUT" => {
-                let mode = *held(&self.writes);
+                let Some((bucket, encoded)) = path.split_once('/') else {
+                    return Reply::with_body(400, &[], b"");
+                };
+                let mode = held(&self.bucket_writes)
+                    .get(bucket)
+                    .copied()
+                    .unwrap_or(*held(&self.writes));
                 match mode {
                     Mode::Status(status) => return Reply::with_body(status, &[], b""),
                     Mode::Confirm | Mode::Late(_) => {}
                 }
-                let Some((bucket, encoded)) = path.split_once('/') else {
-                    return Reply::with_body(400, &[], b"");
-                };
                 let name: String = url::form_urlencoded::parse(
                     format!("k={}", encoded.replace('+', "%2B")).as_bytes(),
                 )
@@ -736,7 +769,10 @@ impl LogStore {
                 LogStore::paused(mode, Reply::with_body(200, &[], b""))
             }
             "GET" => {
-                let mode = *held(&self.reads);
+                let mode = held(&self.bucket_reads)
+                    .get(path)
+                    .copied()
+                    .unwrap_or(*held(&self.reads));
                 match mode {
                     Mode::Status(status) => return Reply::with_body(status, &[], b""),
                     Mode::Confirm | Mode::Late(_) => {}

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::response::Response;
-use credential_enclave_protocol::binding::{Binding, Env, LogStore, Role};
+use credential_enclave_protocol::binding::{Binding, Env, LogStore, Role, HASHED_NAME_CHARS};
 use credential_enclave_protocol::encoding::b64u;
 use credential_enclave_protocol::ProtocolError;
 
@@ -30,7 +30,11 @@ async fn booted(node: &Node, request: Request) -> Result<Response, ApiError> {
     let body = JsonBody::read(node, request).await?;
     let env = Env::parse(body.text("env")?).ok_or_else(|| missing("env"))?;
     let role = Role::parse(body.text("role")?).ok_or_else(|| missing("role"))?;
-    let log = LogStore::from_value(body.object("log")?).ok_or_else(|| missing("log"))?;
+    // A node writes to the hashed buckets of its log store: it takes no log store whose name
+    // gives hashed bucket names Amazon S3 does not take.
+    let log = LogStore::from_value(body.object("log")?)
+        .filter(|log| log.name().len() <= HASHED_NAME_CHARS)
+        .ok_or_else(|| missing("log"))?;
     let slots = body.number("slots")?;
     if !(1..=SLOTS_MAX).contains(&slots) {
         return Err(missing("slots"));

@@ -275,7 +275,9 @@ are:
   record or takes a one-time value, it writes the record of that event to the log store and
   waits for the store to confirm the write. A write that is not confirmed ends the call
   without the use. So a record can exist for a use that then failed, and a use cannot exist
-  without a record.
+  without a record. A call that stored its record and then ends without the credential, because
+  the setting of the key is not on or could not be read, writes one more record that says so:
+  an event `no_<kind>` for every event of the first one. A device shows neither of the two.
 - **What the record states.** What the node verified itself: the time, the kind of the event,
   the provider, and the address the credential went to. A text the caller supplies about what
   the call is for is recorded as a statement of the operator, apart from those values.
