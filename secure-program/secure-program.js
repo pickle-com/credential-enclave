@@ -1,7 +1,7 @@
 // Pickle secure program. Source: https://github.com/pickle-com/credential-enclave (secure-program/).
 (function () {
   "use strict";
-  const VERSION = 105;
+  const VERSION = 106;
   // ---- bytes.js ----
   // Bytes and their written forms. The bridge speaks base64url without padding; this module parses
   // and writes formats only (base64, UTF-8, hexadecimal, JSON).
@@ -741,6 +741,17 @@
     const judged = await judgeKey(turn);
     if (judged.keyState !== "present" || judged.key === null) throw fail("key_required", judged.keyState);
     return judged;
+  }
+
+  /** Whether the device holds the key of the account, as far as it knows without asking the backend:
+   *  the key of the key_id it judged last, in the memory of the runtime or kept from an earlier run.
+   *  A panel opens under the finger of the user and does not wait for a request: it opens when this
+   *  holds, and the action that saves on it judges the key anew. When it does not hold (no judgement
+   *  was ever kept, or that key is not on the device) the judgement of judgeKey decides. */
+  function holdsJudgedKey() {
+    const kept = judgement !== null ? { key_id: judgement.keyId } : readStored("account");
+    const keyId = kept === null ? null : kept.key_id;
+    return typeof keyId === "string" && deviceKey(keyId) !== null;
   }
 
   /** The proof that the device holds the account signing key it registers on the account userId:
@@ -3762,17 +3773,29 @@
     return transferView();
   }
   // ---- screens.js ----
-  // The protected screens: the SHA-256 of the definition the app binary draws them from, and the
-  // one screen this runtime has open.
+  // The protected screens: the SHA-256 of the definition the app binary draws them from, the one
+  // screen this runtime has open, and the panels it has open.
 
   // The SHA-256 (64 hexadecimal digits) of the definition of the protected screens this program was
   // released with, or null for a program released without one. The definition is no part of this
   // source: an app binary draws the definition whose bytes have this SHA-256, and no other. The
   // assembly puts the value into the line below from secure-program/SCREENS_SHA256.
-  const SCREENS_DIGEST = "090c1b5220252e6776e15c703c8923eab5fc048f10ea90affd904411344c3ea1";
+  const SCREENS_DIGEST = "bff4834da092f92cbbe9802af0f893dc106cfe482ccbb690bfe2b994bc255663";
 
   // The protected screen this runtime opened and did not close (a session of showScreen), or null.
   let openScreen = null;
+
+  // The panels this runtime opened and the app did not take away (sessions of showPanel), by their
+  // place. A panel is a protected screen that stands at a place of an ordinary screen instead of
+  // taking the whole display: the ordinary screen names the place (anchor), and the app binary
+  // draws the panel there. One place holds one panel, and panels of several places stand together.
+  const openPanels = new Map();
+
+  /** Whether the app build draws panels. A build with protected screens and without panels opens
+   *  every protected screen over the whole display. */
+  function hasPanels() {
+    return has("screenOpen") && native.deviceInfo().panels === true;
+  }
 
   /** A procedure that opens a protected screen. The opening runs on the user line within
    *  PROCEDURE_DEADLINE_MS; the procedure ends when its screen closed, and the time the screen is
@@ -3807,9 +3830,35 @@
    *  nothing for it and the user presses again. Without the second case the app binary would refuse
    *  the opening with screen_unavailable, the failure of an app build that cannot draw the screen,
    *  and the ordinary screen would tell the user of an up-to-date app to update it. */
-  async function showScreen(name, values, actions) {
+  function showScreen(name, values, actions) {
+    return openSession(name, null, values, actions);
+  }
+
+  /** Opens the protected screen name as a panel at the place anchor of an ordinary screen and
+   *  returns its session once the panel is on the display. The session is the one of showScreen.
+   *  A panel takes no closing action: the user leaves it by pressing outside of it, and the app
+   *  takes it away when its place is gone. An action marked confirm waits SCREEN_ARM_MS from the
+   *  moment the panel came to the display like the one of a screen: the press that opened the panel
+   *  began on an ordinary screen.
+   *
+   *  A panel whose procedure ended with a result (settleScreen) stays at its place until the app
+   *  takes it away. An opening at that place takes it away first. */
+  async function showPanel(name, anchor, values, actions) {
+    const standing = openPanels.get(anchor);
+    if (standing !== undefined) {
+      if (!standing.settled) throw fail("screen_busy", name);
+      await Promise.resolve(standing.id === null ? null : native.screenClose({ id: standing.id })).then(noop, noop);
+      screenEnded(standing, true);
+    }
+    return openSession(name, anchor, values, actions);
+  }
+
+  async function openSession(name, anchor, values, actions) {
     if (openScreen !== null || appState().foreground !== true) throw fail("screen_busy", name);
-    const session = { name: name, id: null, armedAt: null, values: values, ended: false, outcome: null };
+    if (anchor !== null && openPanels.has(anchor)) throw fail("screen_busy", name);
+    const session = {
+      name: name, anchor: anchor, id: null, armedAt: null, values: values, ended: false, outcome: null, settled: false,
+    };
     session.finished = new Promise(function (resolve, reject) {
       session.resolve = resolve;
       session.reject = reject;
@@ -3830,15 +3879,21 @@
         });
       };
     });
-    openScreen = session;
+    const request = {
+      screen: name, values: values, actions: handlers,
+      onClose: function (told) { screenEnded(session, member(told, "reason") === "closed"); },
+    };
+    if (anchor === null) {
+      openScreen = session;
+    } else {
+      openPanels.set(anchor, session);
+      request.anchor = anchor;
+    }
     let opened = null;
     try {
-      opened = await native.screenOpen({
-        screen: name, values: values, actions: handlers,
-        onClose: function (told) { screenEnded(session, member(told, "reason") === "closed"); },
-      });
+      opened = await native.screenOpen(request);
     } catch (error) {
-      if (openScreen === session) openScreen = null;
+      forgetSession(session);
       session.ended = true;
       throw error;
     }
@@ -3852,9 +3907,14 @@
     return session;
   }
 
+  function forgetSession(session) {
+    if (openScreen === session) openScreen = null;
+    if (session.anchor !== null && openPanels.get(session.anchor) === session) openPanels.delete(session.anchor);
+  }
+
   /** The screen of a session is gone. byProgram is whether the program closed it. */
   function screenEnded(session, byProgram) {
-    if (openScreen === session) openScreen = null;
+    forgetSession(session);
     if (session.ended) return;
     session.ended = true;
     if (byProgram && session.outcome !== null && session.outcome.failure === null) session.resolve(session.outcome.result);
@@ -3879,6 +3939,17 @@
     closeSession(session, { result: null, failure: failure === undefined ? fail("cancelled", session.name) : failure });
   }
 
+  /** Ends the procedure that opened the screen of a session with result and leaves the screen on the
+   *  display with the values given: what the user entered stays where it was while the ordinary
+   *  screen acts on the result. No action of the screen is taken after it. */
+  function settleScreen(session, result, values) {
+    if (session.ended || session.outcome !== null) return;
+    updateScreen(session, values);
+    session.outcome = { result: result, failure: null };
+    session.settled = true;
+    session.resolve(result);
+  }
+
   /** Closes the screen of a session with an outcome. The first outcome stands: a screen that is
    *  being closed is not closed with another one. */
   function closeSession(session, outcome) {
@@ -3899,11 +3970,23 @@
    *  confirming action is not taken is counted anew. */
   function screenForegrounded() {
     if (openScreen !== null && openScreen.armedAt !== null) openScreen.armedAt = native.nowMs();
+    openPanels.forEach(function (session) {
+      if (session.armedAt !== null) session.armedAt = native.nowMs();
+    });
   }
 
-  /** Closes the protected screen this runtime has open, when the session of the account ended. */
+  /** Closes the protected screen and the panels this runtime has open, when the session of the
+   *  account ended. */
   function closeOpenScreen() {
     if (openScreen !== null) cancelScreen(openScreen);
+    Array.from(openPanels.values()).forEach(function (session) {
+      if (!session.settled) {
+        cancelScreen(session);
+        return;
+      }
+      Promise.resolve(session.id === null ? null : native.screenClose({ id: session.id })).then(noop, noop);
+      screenEnded(session, true);
+    });
   }
 
   /** The device owner authentication before a saved value is shown: auth_failed when it does not
@@ -4608,13 +4691,67 @@
     return typeof name === "string" && name.length <= 255 && VAULT_ITEM_NAME.test(name) && name.indexOf("..") < 0;
   }
 
+  /** The place of an ordinary screen a procedure was asked to open its panel at: the argument anchor
+   *  on an app build that draws panels, or null. Without one the procedure opens its screen over
+   *  the whole display. */
+  function panelAnchor(args) {
+    const anchor = textOf(args.anchor);
+    return anchor !== "" && anchor.length <= 255 && hasPanels() ? anchor : null;
+  }
+
+  /** The way of signing in a login card names (kakao, naver, google, apple and the like), or "" for
+   *  a card that names none. The panel picks the label of its user name field by it; a name the
+   *  definition does not know shows the label of the other ways. */
+  function loginMethod(value) {
+    const method = textOf(value);
+    return /^[a-z0-9_]{1,32}$/.test(method) ? method : "";
+  }
+
+  /** open_login with a place: the panel of a login card, on which the user enters the user name and
+   *  the password of a site where the card stands. It ends with {name} once it saved, and the panel
+   *  stays at its place, shown as saved, until the app takes it away. asks_password false is a card
+   *  of a site that takes no password: the panel shows the user name alone. The key of the account
+   *  is judged when the panel saves. */
+  async function openLoginPanel(anchor, args, name, username) {
+    const asksPassword = !(args.asks_password === false || args.asks_password === "false");
+    let session = null;
+    const actions = {
+      save: { confirm: true, run: async function (given, actionTurn) {
+        const entered = textOf(given.username).trim();
+        const password = asksPassword ? textOf(given.password) : "";
+        if (entered === "" || (asksPassword && password === "")) throw fail("invalid_input", "login");
+        let judged = null;
+        try {
+          judged = await presentKey(actionTurn);
+        } catch (error) {
+          // The key of the account is not on this device any more: the procedure ends with that
+          // failure, and the ordinary screen leads the user to the key.
+          if (failureCode(error) === "key_required") cancelScreen(session, error);
+          throw error;
+        }
+        const saved = await saveLogin(judged, { name: name, username: entered, password: password, totp: "" }, actionTurn);
+        settleScreen(session, { name: saved.name }, { saved: true });
+        return {};
+      } },
+    };
+    session = await showPanel("login_card_panel", anchor, {
+      username: username, focus: args.focus === "username" || args.focus === "password" ? args.focus : "none",
+      reveal: givenFlag(args.reveal), asks_password: asksPassword, elevated: givenFlag(args.elevated),
+      method: loginMethod(args.method), saved: false,
+    }, actions);
+    return session;
+  }
+
   /** open_login: the screen on which the user enters the user name, the password and the TOTP seed
    *  of a site, and sees a password the vault made. It ends with {name} once it saved. */
   async function openLoginProcedure(args, turn) {
-    const judged = await presentKey(turn);
+    const anchor = panelAnchor(args);
+    // A panel opens without a request to the backend when the device holds the key it judged last.
+    const judged = anchor !== null && holdsJudgedKey() ? null : await presentKey(turn);
     const name = textOf(args.name);
     if (!isVaultItemName(name)) throw fail("invalid_input", "name");
     const username = declaredText(args.username, 320);
+    if (anchor !== null) return openLoginPanel(anchor, args, name, username);
     let session = null;
     const actions = {
       save: { confirm: true, run: async function (given, actionTurn) {

@@ -5,7 +5,9 @@ import crypto from "node:crypto";
 import test from "node:test";
 
 import * as c from "./crypto.mjs";
-import { DAY_MS, Device, World, act, arm, bareScreens, buildSource, failureOf, open, openFails, register } from "./harness.mjs";
+import {
+  DAY_MS, Device, World, act, actOn, arm, bareScreens, buildSource, failureOf, open, openFails, register,
+} from "./harness.mjs";
 
 const SOURCE = buildSource({ screens: bareScreens() });
 const PAD_STEPS = [256, 512, 1024, 2048, 4096, 8192, 12272];
@@ -113,6 +115,155 @@ test("a password the vault made is shown after the owner of the device was asked
   await open(device, "open_login", { name: "other.example" });
   assert.equal(await failureOf(act(device, "show_password")), "record_invalid");
   assert.equal(device.screen.values.revealed, null);
+});
+
+// ---- login_card_panel ----
+
+test("a login panel saves at its place, ends its procedure and stays until the app takes it away", async () => {
+  const world = new World();
+  const { device, keys, account } = await keyed(world);
+  device.drawsPanels = true;
+  const given = {
+    name: "shop.example", username: "me\n", anchor: "login-7", focus: "password", reveal: "false",
+    asks_password: "true", elevated: "true", method: "naver", character_name: "Pickle",
+  };
+  const login = await open(device, "open_login", given);
+  // The panel stands at its place, and no screen took the display.
+  assert.equal(device.screen, null);
+  const panel = device.panels.get("login-7");
+  assert.equal(panel.screen, "login_card_panel");
+  assert.deepEqual(panel.values, {
+    username: "me", focus: "password", reveal: false, asks_password: true, elevated: true, method: "naver", saved: false,
+  });
+  assert.deepEqual(Object.keys(panel.actions), ["save"]);
+  // The press that opened the panel began on an ordinary screen: it confirms nothing.
+  assert.equal(await failureOf(actOn(device, "login-7", "save", { username: "me", password: "pw one-1" })), "too_early");
+  await arm(device);
+  assert.equal(await failureOf(actOn(device, "login-7", "save", { username: "me", password: "" })), "invalid_input");
+  assert.equal(await failureOf(actOn(device, "login-7", "save", { username: " ", password: "pw one-1" })), "invalid_input");
+  assert.equal(world.sent("/api/secure/v4/vault/login", "PUT").length, 0);
+  // A screen over the whole display opens while the panel stands, and the panel is still there after it.
+  const log = await open(device, "open_access_log", {});
+  assert.notEqual(device.screen, null);
+  await act(device, "close");
+  await log.ended;
+  assert.equal(device.panels.get("login-7"), panel);
+  await actOn(device, "login-7", "save", { username: " me ", password: "pw one-1", totp: "JBSWY3DP" });
+  assert.deepEqual(await login.ended, { name: "shop.example" });
+  // The procedure ended, and the panel shows what was entered as saved.
+  assert.equal(device.panels.get("login-7"), panel);
+  assert.equal(panel.values.saved, true);
+  assert.equal(panel.closed, undefined);
+  const kept = account.logins.get("shop.example");
+  assert.equal(kept.username, "me");
+  assert.deepEqual(c.openRecord(keys, kept.password), { value: "pw one-1" });
+  // The panel takes no seed of a code.
+  assert.equal(world.sent("/api/secure/v4/vault/login", "PUT").pop().body.totp, undefined);
+  // A saved panel takes no action.
+  assert.equal(await failureOf(actOn(device, "login-7", "save", { username: "me", password: "again" })), "screen_closed");
+  assert.equal(world.sent("/api/secure/v4/vault/login", "PUT").length, 1);
+  assert.equal(outside(world, device).indexOf("pw one-1"), -1);
+  // The app takes the panel away with its place.
+  device.closePanel("login-7", "dismissed");
+  await world.clock.advance(0);
+  assert.equal(device.panels.size, 0);
+  const again = await open(device, "open_login", given);
+  assert.equal(device.panels.get("login-7").values.saved, false);
+  device.closePanel("login-7", "dismissed");
+  assert.equal(await failureOf(again.ended), "cancelled");
+});
+
+test("panels of several places stand together, and one place holds one panel", async () => {
+  const world = new World();
+  const { device, account } = await keyed(world);
+  device.drawsPanels = true;
+  const first = await open(device, "open_login", { name: "shop.example", username: "me", anchor: "login-1" });
+  const second = await open(device, "open_login", {
+    name: "other.example", anchor: "login-2", asks_password: "false", method: "Naver ${x}",
+  });
+  assert.equal(device.panels.size, 2);
+  assert.equal(device.panels.get("login-2").values.asks_password, false);
+  // A card that names no way of signing in, and one that names what is no name of a way.
+  assert.equal(device.panels.get("login-1").values.method, "");
+  assert.equal(device.panels.get("login-2").values.method, "");
+  // A place whose panel did not save takes no other panel.
+  assert.equal(await openFails(device, "open_login", { name: "shop.example", anchor: "login-1" }), "screen_busy");
+  await arm(device);
+  // A card of a site without a password saves the user name alone.
+  await actOn(device, "login-2", "save", { username: "you", password: "not asked" });
+  assert.deepEqual(await second.ended, { name: "other.example" });
+  assert.deepEqual(world.sent("/api/secure/v4/vault/login", "PUT").pop().body, { name: "other.example", username: "you" });
+  assert.equal(account.logins.get("other.example").username, "you");
+  // An opening at the place of a saved panel takes that panel away first.
+  const replaced = device.panels.get("login-2");
+  const third = await open(device, "open_login", { name: "other.example", anchor: "login-2" });
+  assert.equal(replaced.closed, "closed");
+  assert.notEqual(device.panels.get("login-2"), replaced);
+  assert.equal(device.panels.get("login-2").values.saved, false);
+  // The end of the session takes every panel away.
+  device.signedIn = false;
+  await device.event("session", { signed_in: false });
+  await world.clock.advance(0);
+  assert.equal(device.panels.size, 0);
+  assert.equal(await failureOf(first.ended), "cancelled");
+  assert.equal(await failureOf(third.ended), "cancelled");
+});
+
+test("a panel opens without a request when the device holds the key it judged last, and saves with a judgement", async () => {
+  const world = new World();
+  const { device, keys, account } = await keyed(world);
+  device.drawsPanels = true;
+  const given = { name: "shop.example", username: "me", anchor: "login-7" };
+  // The judgement of the start is older than its time to live: the opening still sends nothing.
+  await world.clock.advance(5 * 60 * 1000);
+  const before = world.sent("/api/secure/v4/account", "GET").length;
+  const login = await open(device, "open_login", given);
+  assert.notEqual(device.panels.get("login-7"), undefined);
+  assert.equal(world.sent("/api/secure/v4/account", "GET").length, before);
+  await arm(device);
+  await actOn(device, "login-7", "save", { username: "me", password: "pw one-1" });
+  assert.deepEqual(await login.ended, { name: "shop.example" });
+  // The action that saved judged the key anew.
+  assert.equal(world.sent("/api/secure/v4/account", "GET").length, before + 1);
+  assert.deepEqual(c.openRecord(keys, account.logins.get("shop.example").password), { value: "pw one-1" });
+  device.closePanel("login-7", "dismissed");
+  // A runtime that starts anew knows the key it kept, and a device that never judged asks.
+  device.load(SOURCE);
+  const again = await open(device, "open_login", given);
+  assert.notEqual(device.panels.get("login-7"), undefined);
+  assert.equal(world.sent("/api/secure/v4/account", "GET").length, before + 1);
+  device.closePanel("login-7", "dismissed");
+  assert.equal(await failureOf(again.ended), "cancelled");
+  const other = new Device(world, { userId: "user-2" });
+  other.drawsPanels = true;
+  other.load(SOURCE);
+  assert.equal(await openFails(other, "open_login", given), "key_required");
+  assert.equal(other.panels.size, 0);
+});
+
+test("a panel whose account has another key when it saves ends with key_required", async () => {
+  const world = new World();
+  const { device, account } = await keyed(world);
+  device.drawsPanels = true;
+  const login = await open(device, "open_login", { name: "shop.example", username: "me", anchor: "login-7" });
+  await arm(device);
+  // Another device registered a new key for the account while the panel stood.
+  register(world, device.userId, c.deriveKeys(crypto.randomBytes(32)));
+  await world.clock.advance(5 * 60 * 1000);
+  assert.equal(await failureOf(actOn(device, "login-7", "save", { username: "me", password: "pw one-1" })), "key_required");
+  assert.equal(await failureOf(login.ended), "key_required");
+  assert.equal(device.panels.size, 0);
+  assert.equal(account.logins.get("shop.example"), undefined);
+});
+
+test("an app build that draws no panels opens the screen of a place over the whole display", async () => {
+  const world = new World();
+  const { device } = await keyed(world);
+  const login = await open(device, "open_login", { name: "shop.example", username: "me", anchor: "login-7" });
+  assert.equal(device.panels.size, 0);
+  assert.equal(device.screen.screen, "vault_login");
+  await act(device, "close");
+  assert.equal(await failureOf(login.ended), "cancelled");
 });
 
 // ---- vault_card ----

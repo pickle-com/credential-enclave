@@ -64,7 +64,13 @@ function contractFailures() {
       failures.push(screen + ": not {values, actions} of names, none twice");
       continue;
     }
-    for (const closing of ["close", "back"]) {
+    // A panel stands at a place of an ordinary screen and takes no closing action: the user
+    // leaves it by pressing outside of it, and the app takes it away with its place.
+    if (stated.panel !== undefined && stated.panel !== true) {
+      failures.push(screen + ": panel is true or absent");
+      continue;
+    }
+    for (const closing of stated.panel === true ? [] : ["close", "back"]) {
       if (stated.actions.indexOf(closing) < 0) failures.push(screen + ": the action " + closing + " every screen takes is not named");
     }
   }

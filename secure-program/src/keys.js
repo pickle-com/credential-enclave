@@ -165,6 +165,17 @@ async function presentKey(turn) {
   return judged;
 }
 
+/** Whether the device holds the key of the account, as far as it knows without asking the backend:
+ *  the key of the key_id it judged last, in the memory of the runtime or kept from an earlier run.
+ *  A panel opens under the finger of the user and does not wait for a request: it opens when this
+ *  holds, and the action that saves on it judges the key anew. When it does not hold (no judgement
+ *  was ever kept, or that key is not on the device) the judgement of judgeKey decides. */
+function holdsJudgedKey() {
+  const kept = judgement !== null ? { key_id: judgement.keyId } : readStored("account");
+  const keyId = kept === null ? null : kept.key_id;
+  return typeof keyId === "string" && deviceKey(keyId) !== null;
+}
+
 /** The proof that the device holds the account signing key it registers on the account userId:
  *  the signature of that key over the account id. */
 function registrationProof(key, userId) {

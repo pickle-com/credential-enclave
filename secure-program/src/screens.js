@@ -1,5 +1,5 @@
-// The protected screens: the SHA-256 of the definition the app binary draws them from, and the
-// one screen this runtime has open.
+// The protected screens: the SHA-256 of the definition the app binary draws them from, the one
+// screen this runtime has open, and the panels it has open.
 
 // The SHA-256 (64 hexadecimal digits) of the definition of the protected screens this program was
 // released with, or null for a program released without one. The definition is no part of this
@@ -9,6 +9,18 @@
 
 // The protected screen this runtime opened and did not close (a session of showScreen), or null.
 let openScreen = null;
+
+// The panels this runtime opened and the app did not take away (sessions of showPanel), by their
+// place. A panel is a protected screen that stands at a place of an ordinary screen instead of
+// taking the whole display: the ordinary screen names the place (anchor), and the app binary
+// draws the panel there. One place holds one panel, and panels of several places stand together.
+const openPanels = new Map();
+
+/** Whether the app build draws panels. A build with protected screens and without panels opens
+ *  every protected screen over the whole display. */
+function hasPanels() {
+  return has("screenOpen") && native.deviceInfo().panels === true;
+}
 
 /** A procedure that opens a protected screen. The opening runs on the user line within
  *  PROCEDURE_DEADLINE_MS; the procedure ends when its screen closed, and the time the screen is
@@ -43,9 +55,35 @@ function declaredName(value) {
  *  nothing for it and the user presses again. Without the second case the app binary would refuse
  *  the opening with screen_unavailable, the failure of an app build that cannot draw the screen,
  *  and the ordinary screen would tell the user of an up-to-date app to update it. */
-async function showScreen(name, values, actions) {
+function showScreen(name, values, actions) {
+  return openSession(name, null, values, actions);
+}
+
+/** Opens the protected screen name as a panel at the place anchor of an ordinary screen and
+ *  returns its session once the panel is on the display. The session is the one of showScreen.
+ *  A panel takes no closing action: the user leaves it by pressing outside of it, and the app
+ *  takes it away when its place is gone. An action marked confirm waits SCREEN_ARM_MS from the
+ *  moment the panel came to the display like the one of a screen: the press that opened the panel
+ *  began on an ordinary screen.
+ *
+ *  A panel whose procedure ended with a result (settleScreen) stays at its place until the app
+ *  takes it away. An opening at that place takes it away first. */
+async function showPanel(name, anchor, values, actions) {
+  const standing = openPanels.get(anchor);
+  if (standing !== undefined) {
+    if (!standing.settled) throw fail("screen_busy", name);
+    await Promise.resolve(standing.id === null ? null : native.screenClose({ id: standing.id })).then(noop, noop);
+    screenEnded(standing, true);
+  }
+  return openSession(name, anchor, values, actions);
+}
+
+async function openSession(name, anchor, values, actions) {
   if (openScreen !== null || appState().foreground !== true) throw fail("screen_busy", name);
-  const session = { name: name, id: null, armedAt: null, values: values, ended: false, outcome: null };
+  if (anchor !== null && openPanels.has(anchor)) throw fail("screen_busy", name);
+  const session = {
+    name: name, anchor: anchor, id: null, armedAt: null, values: values, ended: false, outcome: null, settled: false,
+  };
   session.finished = new Promise(function (resolve, reject) {
     session.resolve = resolve;
     session.reject = reject;
@@ -66,15 +104,21 @@ async function showScreen(name, values, actions) {
       });
     };
   });
-  openScreen = session;
+  const request = {
+    screen: name, values: values, actions: handlers,
+    onClose: function (told) { screenEnded(session, member(told, "reason") === "closed"); },
+  };
+  if (anchor === null) {
+    openScreen = session;
+  } else {
+    openPanels.set(anchor, session);
+    request.anchor = anchor;
+  }
   let opened = null;
   try {
-    opened = await native.screenOpen({
-      screen: name, values: values, actions: handlers,
-      onClose: function (told) { screenEnded(session, member(told, "reason") === "closed"); },
-    });
+    opened = await native.screenOpen(request);
   } catch (error) {
-    if (openScreen === session) openScreen = null;
+    forgetSession(session);
     session.ended = true;
     throw error;
   }
@@ -88,9 +132,14 @@ async function showScreen(name, values, actions) {
   return session;
 }
 
+function forgetSession(session) {
+  if (openScreen === session) openScreen = null;
+  if (session.anchor !== null && openPanels.get(session.anchor) === session) openPanels.delete(session.anchor);
+}
+
 /** The screen of a session is gone. byProgram is whether the program closed it. */
 function screenEnded(session, byProgram) {
-  if (openScreen === session) openScreen = null;
+  forgetSession(session);
   if (session.ended) return;
   session.ended = true;
   if (byProgram && session.outcome !== null && session.outcome.failure === null) session.resolve(session.outcome.result);
@@ -115,6 +164,17 @@ function cancelScreen(session, failure) {
   closeSession(session, { result: null, failure: failure === undefined ? fail("cancelled", session.name) : failure });
 }
 
+/** Ends the procedure that opened the screen of a session with result and leaves the screen on the
+ *  display with the values given: what the user entered stays where it was while the ordinary
+ *  screen acts on the result. No action of the screen is taken after it. */
+function settleScreen(session, result, values) {
+  if (session.ended || session.outcome !== null) return;
+  updateScreen(session, values);
+  session.outcome = { result: result, failure: null };
+  session.settled = true;
+  session.resolve(result);
+}
+
 /** Closes the screen of a session with an outcome. The first outcome stands: a screen that is
  *  being closed is not closed with another one. */
 function closeSession(session, outcome) {
@@ -135,11 +195,23 @@ function closingActions(close) {
  *  confirming action is not taken is counted anew. */
 function screenForegrounded() {
   if (openScreen !== null && openScreen.armedAt !== null) openScreen.armedAt = native.nowMs();
+  openPanels.forEach(function (session) {
+    if (session.armedAt !== null) session.armedAt = native.nowMs();
+  });
 }
 
-/** Closes the protected screen this runtime has open, when the session of the account ended. */
+/** Closes the protected screen and the panels this runtime has open, when the session of the
+ *  account ended. */
 function closeOpenScreen() {
   if (openScreen !== null) cancelScreen(openScreen);
+  Array.from(openPanels.values()).forEach(function (session) {
+    if (!session.settled) {
+      cancelScreen(session);
+      return;
+    }
+    Promise.resolve(session.id === null ? null : native.screenClose({ id: session.id })).then(noop, noop);
+    screenEnded(session, true);
+  });
 }
 
 /** The device owner authentication before a saved value is shown: auth_failed when it does not

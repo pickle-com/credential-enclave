@@ -1060,6 +1060,9 @@ export class Device {
     this.screen = null;
     this.screens = [];
     this.screenCount = 0;
+    // Whether the app build of this device draws panels, and the panels on its display by place.
+    this.drawsPanels = false;
+    this.panels = new Map();
     this.program = null;
     this.source = null;
     world.account(this.userId);
@@ -1072,7 +1075,9 @@ export class Device {
     const device = this;
     const native = commonBridge(world, device);
     Object.assign(native, {
-      deviceInfo: () => ({ platform: device.platform, env: device.env, language: device.language, model: device.model }),
+      deviceInfo: () => Object.assign(
+        { platform: device.platform, env: device.env, language: device.language, model: device.model },
+        device.drawsPanels ? { panels: true } : {}),
       appState: () => ({ foreground: device.foreground, signed_in: device.signedIn }),
       keyStoreNames: () => Array.from(device.keyStore.keys()),
       keyStoreRead: (name) => (device.keyStore.has(name) ? device.keyStore.get(name) : null),
@@ -1124,26 +1129,44 @@ export class Device {
     if (!this.foreground || !drawn) {
       throw new SecureError("screen_unavailable", String(args.screen));
     }
-    if (this.screen !== null || this.opening) throw new SecureError("screen_busy", String(args.screen));
+    // A build that draws panels puts a screen opened with a place there. Any other build knows no
+    // place and opens the screen over the whole display.
+    const anchor = this.drawsPanels && typeof args.anchor === "string" ? args.anchor : null;
+    if (this.screen !== null || this.opening || (anchor !== null && this.panels.has(anchor))) {
+      throw new SecureError("screen_busy", String(args.screen));
+    }
     this.opening = true;
     await this.world.clock.sleep(this.screenOpenMs || 0);
     this.opening = false;
     this.screenCount += 1;
-    this.screen = {
-      id: "screen-" + this.screenCount, screen: args.screen, values: JSON.parse(JSON.stringify(args.values || {})),
+    const screen = {
+      id: "screen-" + this.screenCount, screen: args.screen, anchor: anchor,
+      values: JSON.parse(JSON.stringify(args.values || {})),
       actions: args.actions || {}, onClose: args.onClose || null, updates: [],
     };
-    this.screens.push(this.screen);
-    return { id: this.screen.id };
+    if (anchor === null) this.screen = screen;
+    else this.panels.set(anchor, screen);
+    this.screens.push(screen);
+    return { id: screen.id };
+  }
+
+  /** The screen or the panel on the display with an id, or null. */
+  shown(id) {
+    if (this.screen !== null && this.screen.id === id) return this.screen;
+    for (const panel of this.panels.values()) {
+      if (panel.id === id) return panel;
+    }
+    return null;
   }
 
   screenUpdate(args) {
-    if (this.screen === null || this.screen.id !== args.id) return Promise.reject(new SecureError("screen_closed", ""));
+    const screen = this.shown(args.id);
+    if (screen === null) return Promise.reject(new SecureError("screen_closed", ""));
     for (const key of Object.keys(args.values)) {
-      if (!(key in this.screen.values)) return Promise.reject(new SecureError("invalid_argument", key));
+      if (!(key in screen.values)) return Promise.reject(new SecureError("invalid_argument", key));
     }
-    Object.assign(this.screen.values, JSON.parse(JSON.stringify(args.values)));
-    this.screen.updates.push(JSON.parse(JSON.stringify(args.values)));
+    Object.assign(screen.values, JSON.parse(JSON.stringify(args.values)));
+    screen.updates.push(JSON.parse(JSON.stringify(args.values)));
     return Promise.resolve(null);
   }
 
@@ -1151,11 +1174,36 @@ export class Device {
    *  that much later: as on a device, where the closing is not told within the same call. */
   screenClose(args) {
     const close = () => {
-      if (this.screen !== null && this.screen.id === args.id) this.closeScreen("closed");
+      const screen = this.shown(args.id);
+      if (screen !== null && screen.anchor !== null) this.closePanel(screen.anchor, "closed");
+      else if (screen !== null) this.closeScreen("closed");
       return null;
     };
     if (!this.screenCloseMs) return Promise.resolve(close());
     return this.world.clock.sleep(this.screenCloseMs).then(close);
+  }
+
+  /** Takes the panel of a place off the display. The reason dismissed is the app taking it away
+   *  because its place is gone. */
+  closePanel(anchor, reason) {
+    const panel = this.panels.get(anchor);
+    if (panel === undefined) return;
+    this.panels.delete(anchor);
+    panel.closed = reason;
+    if (typeof panel.onClose === "function") panel.onClose({ reason: reason });
+  }
+
+  /** Sends an action of the panel of a place and returns the promise of its result. */
+  panelAction(anchor, name, args) {
+    const panel = this.panels.get(anchor);
+    if (panel === undefined) return Promise.reject(new SecureError("screen_closed", ""));
+    const handler = panel.actions[name];
+    if (typeof handler !== "function") return Promise.reject(new SecureError("unknown_action", name));
+    try {
+      return Promise.resolve(handler(args === undefined ? {} : args)).then(plainResult);
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 
   closeScreen(reason) {
@@ -1268,6 +1316,11 @@ export async function openFails(device, name, args) {
 /** Sends an action of the open screen and moves the clock until it ends. */
 export function act(device, name, args) {
   return device.world.clock.until(device.action(name, args));
+}
+
+/** Sends an action of the panel of a place and moves the clock until it ends. */
+export function actOn(device, anchor, name, args) {
+  return device.world.clock.until(device.panelAction(anchor, name, args));
 }
 
 /** Lets the time pass in which a screen that just came to the display takes no confirmation. */

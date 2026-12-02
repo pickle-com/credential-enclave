@@ -295,13 +295,67 @@ function isVaultItemName(name) {
   return typeof name === "string" && name.length <= 255 && VAULT_ITEM_NAME.test(name) && name.indexOf("..") < 0;
 }
 
+/** The place of an ordinary screen a procedure was asked to open its panel at: the argument anchor
+ *  on an app build that draws panels, or null. Without one the procedure opens its screen over
+ *  the whole display. */
+function panelAnchor(args) {
+  const anchor = textOf(args.anchor);
+  return anchor !== "" && anchor.length <= 255 && hasPanels() ? anchor : null;
+}
+
+/** The way of signing in a login card names (kakao, naver, google, apple and the like), or "" for
+ *  a card that names none. The panel picks the label of its user name field by it; a name the
+ *  definition does not know shows the label of the other ways. */
+function loginMethod(value) {
+  const method = textOf(value);
+  return /^[a-z0-9_]{1,32}$/.test(method) ? method : "";
+}
+
+/** open_login with a place: the panel of a login card, on which the user enters the user name and
+ *  the password of a site where the card stands. It ends with {name} once it saved, and the panel
+ *  stays at its place, shown as saved, until the app takes it away. asks_password false is a card
+ *  of a site that takes no password: the panel shows the user name alone. The key of the account
+ *  is judged when the panel saves. */
+async function openLoginPanel(anchor, args, name, username) {
+  const asksPassword = !(args.asks_password === false || args.asks_password === "false");
+  let session = null;
+  const actions = {
+    save: { confirm: true, run: async function (given, actionTurn) {
+      const entered = textOf(given.username).trim();
+      const password = asksPassword ? textOf(given.password) : "";
+      if (entered === "" || (asksPassword && password === "")) throw fail("invalid_input", "login");
+      let judged = null;
+      try {
+        judged = await presentKey(actionTurn);
+      } catch (error) {
+        // The key of the account is not on this device any more: the procedure ends with that
+        // failure, and the ordinary screen leads the user to the key.
+        if (failureCode(error) === "key_required") cancelScreen(session, error);
+        throw error;
+      }
+      const saved = await saveLogin(judged, { name: name, username: entered, password: password, totp: "" }, actionTurn);
+      settleScreen(session, { name: saved.name }, { saved: true });
+      return {};
+    } },
+  };
+  session = await showPanel("login_card_panel", anchor, {
+    username: username, focus: args.focus === "username" || args.focus === "password" ? args.focus : "none",
+    reveal: givenFlag(args.reveal), asks_password: asksPassword, elevated: givenFlag(args.elevated),
+    method: loginMethod(args.method), saved: false,
+  }, actions);
+  return session;
+}
+
 /** open_login: the screen on which the user enters the user name, the password and the TOTP seed
  *  of a site, and sees a password the vault made. It ends with {name} once it saved. */
 async function openLoginProcedure(args, turn) {
-  const judged = await presentKey(turn);
+  const anchor = panelAnchor(args);
+  // A panel opens without a request to the backend when the device holds the key it judged last.
+  const judged = anchor !== null && holdsJudgedKey() ? null : await presentKey(turn);
   const name = textOf(args.name);
   if (!isVaultItemName(name)) throw fail("invalid_input", "name");
   const username = declaredText(args.username, 320);
+  if (anchor !== null) return openLoginPanel(anchor, args, name, username);
   let session = null;
   const actions = {
     save: { confirm: true, run: async function (given, actionTurn) {

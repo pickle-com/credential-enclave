@@ -42,5 +42,10 @@
   "vault_secret_add": {
     "values": [],
     "actions": ["save", "close", "back"]
+  },
+  "login_card_panel": {
+    "values": ["username", "focus", "reveal", "asks_password", "elevated", "method", "saved"],
+    "actions": ["save"],
+    "panel": true
   }
 }

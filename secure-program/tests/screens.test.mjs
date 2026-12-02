@@ -91,6 +91,20 @@ test("every screen is opened with the values and the actions the contract names"
   assert.equal(await failureOf(look(withKey, "open_card", { name: "" })), "cancelled");
   assert.deepEqual(await look(withKey, "open_secret", { name: "API_KEY" }), { name: "API_KEY", state: "absent", deleted: false });
   assert.equal(await failureOf(look(withKey, "open_secret_add", {})), "cancelled");
+  // The panels: a screen opened at a place of an ordinary screen, on a build that draws panels.
+  const lookAt = async (name, args) => {
+    const world = new World();
+    const device = await withKey(world);
+    device.drawsPanels = true;
+    const procedure = await open(device, name, Object.assign({ anchor: "place" }, args));
+    const panel = device.panels.get("place");
+    assert.notEqual(panel, undefined, name + " opened no panel");
+    seen[panel.screen] = { values: Object.keys(panel.values).sort(), actions: Object.keys(panel.actions).sort() };
+    device.closePanel("place", "dismissed");
+    await world.clock.advance(0);
+    return procedure.ended;
+  };
+  assert.equal(await failureOf(lookAt("open_login", { name: "shop.example" })), "cancelled");
   const wanted = {};
   for (const screen of Object.keys(CONTRACT)) {
     wanted[screen] = { values: CONTRACT[screen].values.slice().sort(), actions: CONTRACT[screen].actions.slice().sort() };
