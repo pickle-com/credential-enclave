@@ -59,6 +59,7 @@ const PROCEDURES = {
   open_card: byBuild(screenProcedure(openCardProcedure), null),
   open_secret: byBuild(screenProcedure(openSecretProcedure), null),
   open_secret_add: byBuild(screenProcedure(openSecretAddProcedure), null),
+  close_panel: byBuild(userProcedure(closePanelProcedure), null),
   store_login: byBuild(null, userProcedure(compatStoreLogin)),
   store_card: byBuild(null, userProcedure(compatStoreCard)),
   store_secret: byBuild(null, userProcedure(compatStoreSecret)),

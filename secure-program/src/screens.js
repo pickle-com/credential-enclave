@@ -78,6 +78,22 @@ async function showPanel(name, anchor, values, actions) {
   return openSession(name, anchor, values, actions);
 }
 
+/** close_panel: takes the panel of a place away. An ordinary screen calls it when it leaves the
+ *  form of that place for good (a card that turns to another way of signing in): what the user
+ *  entered on that panel is gone, and the procedure that opened the panel ends with cancelled when
+ *  it had not ended. A place without a panel is passed over. */
+async function closePanelProcedure(args) {
+  const session = openPanels.get(textOf(args.anchor));
+  if (session === undefined) return {};
+  if (!session.settled) {
+    cancelScreen(session);
+    return {};
+  }
+  await Promise.resolve(session.id === null ? null : native.screenClose({ id: session.id })).then(noop, noop);
+  screenEnded(session, true);
+  return {};
+}
+
 async function openSession(name, anchor, values, actions) {
   if (openScreen !== null || appState().foreground !== true) throw fail("screen_busy", name);
   if (anchor !== null && openPanels.has(anchor)) throw fail("screen_busy", name);

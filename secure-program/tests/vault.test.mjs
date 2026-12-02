@@ -209,6 +209,41 @@ test("panels of several places stand together, and one place holds one panel", a
   assert.equal(await failureOf(third.ended), "cancelled");
 });
 
+test("an ordinary screen takes the panel of a place away, and the procedure that opened it ends with cancelled", async () => {
+  const world = new World();
+  const { device } = await keyed(world);
+  device.drawsPanels = true;
+  const first = await open(device, "open_login", { name: "shop.example", username: "me", anchor: "login-1-kakao-0" });
+  const second = await open(device, "open_login", { name: "other.example", anchor: "login-1" });
+  // A place without a panel is passed over.
+  assert.deepEqual(await world.clock.until(device.call("close_panel", { anchor: "login-9" })), {});
+  assert.deepEqual(await world.clock.until(device.call("close_panel", {})), {});
+  assert.equal(device.panels.size, 2);
+  // The panel of the place goes, the one of the other place stays.
+  const gone = device.panels.get("login-1-kakao-0");
+  assert.deepEqual(await world.clock.until(device.call("close_panel", { anchor: "login-1-kakao-0" })), {});
+  await world.clock.advance(0);
+  assert.equal(gone.closed, "closed");
+  assert.equal(await failureOf(first.ended), "cancelled");
+  assert.deepEqual(Array.from(device.panels.keys()), ["login-1"]);
+  // The place takes a panel again.
+  const again = await open(device, "open_login", { name: "shop.example", anchor: "login-1-kakao-0" });
+  assert.equal(device.panels.get("login-1-kakao-0").values.saved, false);
+  // A panel that saved is taken away as well: its procedure ended with the result before.
+  await arm(device);
+  await actOn(device, "login-1", "save", { username: "you", password: "pw one-1" });
+  assert.deepEqual(await second.ended, { name: "other.example" });
+  const saved = device.panels.get("login-1");
+  assert.deepEqual(await world.clock.until(device.call("close_panel", { anchor: "login-1" })), {});
+  assert.equal(saved.closed, "closed");
+  assert.deepEqual(Array.from(device.panels.keys()), ["login-1-kakao-0"]);
+  device.closePanel("login-1-kakao-0", "dismissed");
+  assert.equal(await failureOf(again.ended), "cancelled");
+  // A build that draws no panels has none to take away.
+  device.drawsPanels = false;
+  assert.deepEqual(await world.clock.until(device.call("close_panel", { anchor: "login-1" })), {});
+});
+
 test("a panel opens without a request when the device holds the key it judged last, and saves with a judgement", async () => {
   const world = new World();
   const { device, keys, account } = await keyed(world);

@@ -3780,7 +3780,7 @@
   // released with, or null for a program released without one. The definition is no part of this
   // source: an app binary draws the definition whose bytes have this SHA-256, and no other. The
   // assembly puts the value into the line below from secure-program/SCREENS_SHA256.
-  const SCREENS_DIGEST = "787719e07d20c36d3428268312f41d30bfbe43e38d5bace1af29a08722d311e9";
+  const SCREENS_DIGEST = "cd8703da35ea36ab6df8f15d51c3243181f0d2f5516ae769c82fbe6e2d436e56";
 
   // The protected screen this runtime opened and did not close (a session of showScreen), or null.
   let openScreen = null;
@@ -3851,6 +3851,22 @@
       screenEnded(standing, true);
     }
     return openSession(name, anchor, values, actions);
+  }
+
+  /** close_panel: takes the panel of a place away. An ordinary screen calls it when it leaves the
+   *  form of that place for good (a card that turns to another way of signing in): what the user
+   *  entered on that panel is gone, and the procedure that opened the panel ends with cancelled when
+   *  it had not ended. A place without a panel is passed over. */
+  async function closePanelProcedure(args) {
+    const session = openPanels.get(textOf(args.anchor));
+    if (session === undefined) return {};
+    if (!session.settled) {
+      cancelScreen(session);
+      return {};
+    }
+    await Promise.resolve(session.id === null ? null : native.screenClose({ id: session.id })).then(noop, noop);
+    screenEnded(session, true);
+    return {};
   }
 
   async function openSession(name, anchor, values, actions) {
@@ -6359,6 +6375,7 @@
     open_card: byBuild(screenProcedure(openCardProcedure), null),
     open_secret: byBuild(screenProcedure(openSecretProcedure), null),
     open_secret_add: byBuild(screenProcedure(openSecretAddProcedure), null),
+    close_panel: byBuild(userProcedure(closePanelProcedure), null),
     store_login: byBuild(null, userProcedure(compatStoreLogin)),
     store_card: byBuild(null, userProcedure(compatStoreCard)),
     store_secret: byBuild(null, userProcedure(compatStoreSecret)),
