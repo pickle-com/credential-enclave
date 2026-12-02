@@ -76,7 +76,7 @@ async fn asked_for(node: &Node, boot: &Boot, key_id: &str) -> Result<Vec<Outgoin
     let Some(view) = node.delegations.view(key_id, node.now_ms()) else {
         return Ok(Vec::new());
     };
-    let setting = store::read_setting(node, boot, key_id, &view.name_key)
+    let setting = store::read_setting(node, boot, key_id, &view.name_key, store::Buckets::BOTH)
         .await
         .ok_or(ProtocolError::LogStoreUnavailable)?;
     let now_ms = node.now_ms();

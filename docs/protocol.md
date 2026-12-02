@@ -117,15 +117,27 @@ takes no log store whose name is longer than 49 characters: the name of a hashed
 characters longer, and Amazon S3 allows 63.
 
 A node writes the record of the events of a call to the hashed bucket of the key. It writes a
+A node writes the record of the events of a call to the hashed bucket of the key. It writes a
 setting record to both buckets, as one object of one name and one content: to the hashed bucket
 first, and to the numbered bucket once the hashed bucket confirmed it, so no setting record a
-node of this release makes stands in the numbered bucket alone. A setting record one of the two
-did not confirm is no record its command wrote. A node of an earlier release
-writes and reads the numbered bucket alone, so a node reads the names of the records of a key
-from both buckets and takes them together: the setting of a delegation and the list a device
-asks for hold every record, wherever a node wrote it. A node that handles a command and finds
-the setting of the key stated in one of the two buckets only writes one more record of that
-setting to the other.
+node from `v3.1.0` on makes stands in the numbered bucket alone. A setting record one of the two
+did not confirm is no record its command wrote. A node that handles a command and finds the
+setting of the key stated in one of the two buckets only writes one more record of that setting
+to the other.
+
+A node of the releases up to `v3.0.3` writes and reads the numbered bucket alone. So a node
+reads the names of the records of a key from both buckets and takes them together: the list a
+device asks for, and the setting a command or a transfer reads, hold every record, wherever a
+node wrote it.
+
+A call reads the setting of its key from both buckets too, until the node found, for the
+delegation it holds, that the hashed bucket states the setting by itself: it read both buckets
+and the setting that comes first among the records of both is the one that comes first among the
+records of the hashed bucket. From then on the calls of that delegation read the hashed bucket
+alone. Every node from `v3.1.0` on writes a setting record to the hashed bucket before it writes
+it to the numbered one, so no record that is made later stands in the numbered bucket alone. A
+node of this release therefore runs only where every node is of `v3.1.0` or later: a node up to
+`v3.0.3` would record a setting where the calls of this node no longer read it.
 
 ## The attestation document and the verification of a node (`attestation.rs`, `verification.rs`)
 

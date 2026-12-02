@@ -84,6 +84,11 @@ pub struct Delegation {
     /// A number no other delegation of this node has. A call notes it when it looks at the
     /// delegation and finds out with it, later, whether that delegation is still in place.
     pub instance: u64,
+    /// True once this node, while it held this delegation, read the setting of the key from
+    /// both of its buckets and found the setting that comes first stated by the hashed
+    /// bucket. A call reads the hashed bucket alone from then on: every node writes a setting
+    /// record to the hashed bucket, so no later record is in the numbered bucket alone.
+    pub hashed_alone: bool,
     /// The one-time values left with the delegation.
     pub one_time: Vec<Held>,
 }
@@ -97,6 +102,9 @@ pub struct View {
     pub user_key: Secret<[u8; 32]>,
     pub name_key: Secret<[u8; 32]>,
     pub instance: u64,
+    /// Whether a call reads the setting of the key from its hashed bucket alone
+    /// ([`Delegation::hashed_alone`]).
+    pub hashed_alone: bool,
 }
 
 /// The values of a delegation a command or a transfer brings.
@@ -234,6 +242,7 @@ impl DelegationTable {
                 deadline_ms: incoming.deadline_ms,
                 period_days: incoming.period_days,
                 instance: self.instances,
+                hashed_alone: false,
                 one_time: Vec::new(),
             },
         );
@@ -264,7 +273,17 @@ impl Delegations {
             user_key: delegation.user_key.clone(),
             name_key: delegation.name_key.clone(),
             instance: delegation.instance,
+            hashed_alone: delegation.hashed_alone,
         })
+    }
+
+    /// Notes that the hashed bucket of `key_id` states the setting of the key by itself: this
+    /// node read both buckets of the key and found it so. A node that holds no delegation of
+    /// the key notes nothing.
+    pub fn read_hashed_alone(&self, key_id: &str) {
+        if let Some(delegation) = lock(&self.0).by_key.get_mut(key_id) {
+            delegation.hashed_alone = true;
+        }
     }
 
     /// Puts the delegation of a renew command or a set command in place. A delegation of the

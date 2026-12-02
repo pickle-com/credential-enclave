@@ -226,7 +226,7 @@ async fn renew(
 ) -> Outcome {
     // 1. The setting of the key. A node that could not read it keeps the delegation it holds.
     let name_key = name_key(user_key);
-    let Some(read) = store::read_setting(node, boot, key_id, &name_key).await else {
+    let Some(read) = store::read_setting(node, boot, key_id, &name_key, Buckets::BOTH).await else {
         return Outcome::failed(ProtocolError::LogStoreUnavailable);
     };
     let current = read.current();
@@ -241,6 +241,9 @@ async fn renew(
     let incoming = delegation_of(opened, log_pk, user_key, current.setting.days, now_ms);
     if put(node, key_id, incoming).is_err() {
         return Outcome::failed_after(ProtocolError::AccountLimit, setting);
+    }
+    if read.hashed_suffices() {
+        node.delegations.read_hashed_alone(key_id);
     }
     // 4. The records of a setting that is `on` are kept young while the user opens the app:
     // the node writes the setting again when its latest record is older than seven days. A
@@ -290,7 +293,7 @@ async fn set(
 ) -> Outcome {
     // 1. The setting of the key.
     let name_key = name_key(user_key);
-    let Some(read) = store::read_setting(node, boot, key_id, &name_key).await else {
+    let Some(read) = store::read_setting(node, boot, key_id, &name_key, Buckets::BOTH).await else {
         return Outcome::failed(ProtocolError::LogStoreUnavailable);
     };
     let recorded = read.records.len();
@@ -380,7 +383,7 @@ async fn off(
     // 1. The user key, and what the node keeps for the delegation.
     node.erase(key_id, &opened.sign_pk);
     // 2. The setting of the key, read with the log name key of the command.
-    let Some(read) = store::read_setting(node, boot, key_id, name_key).await else {
+    let Some(read) = store::read_setting(node, boot, key_id, name_key, Buckets::BOTH).await else {
         return Outcome::failed(ProtocolError::LogStoreUnavailable);
     };
     // 3. The node records `off` unless the setting that comes first among the records is

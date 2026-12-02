@@ -37,8 +37,8 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use credential_enclave_protocol::log::{
-    current_setting, event_name, family_prefix, seal_body, setting_name, setting_records, Current,
-    Family, Setting, SettingRecord,
+    current_setting, event_name, family_prefix, seal_body, setting_name, setting_records,
+    top_setting, Current, Family, Setting, SettingRecord,
 };
 use credential_enclave_protocol::secret::Secret;
 use hmac::{Hmac, Mac};
@@ -994,6 +994,9 @@ pub struct SettingRead {
     pub hashed: Vec<SettingRecord>,
     /// Those of the records the numbered bucket of the key holds.
     pub numbered: Vec<SettingRecord>,
+    /// Whether the node read both buckets of the key. A reading of the hashed bucket alone
+    /// holds the records of that bucket.
+    pub both: bool,
     pub now_ms: u64,
 }
 
@@ -1010,6 +1013,12 @@ impl Buckets {
     pub const BOTH: Buckets = Buckets {
         hashed: true,
         numbered: true,
+    };
+
+    /// The hashed bucket of a key alone.
+    pub const HASHED: Buckets = Buckets {
+        hashed: true,
+        numbered: false,
     };
 
     /// True for neither of the two.
@@ -1030,6 +1039,14 @@ impl SettingRead {
         self.current()
             .filter(|current| current.setting.on)
             .map(|current| u64::from(current.setting.days))
+    }
+
+    /// True when the node read both buckets of the key and the setting that comes first among
+    /// the records of both is the one that comes first among the records of the hashed bucket.
+    /// The hashed bucket states the setting of the key by itself then, and it goes on doing
+    /// so: every node writes a setting record to the hashed bucket.
+    pub fn hashed_suffices(&self) -> bool {
+        self.both && top_setting(&self.records) == top_setting(&self.hashed)
     }
 
     /// The buckets of the key that hold no record that states `setting`.
@@ -1105,19 +1122,24 @@ fn link(node: &Node) -> Link<'_> {
 }
 
 /// Reads the setting of the delegation of `key_id` from the log store: the names of its
-/// setting records in its two buckets, up to four pages of each, of which the node takes those
-/// of the form of such a name whose tag matches under `name_key`. `None` when the names of one
-/// of the buckets could not be read to their end: a node that could not read the setting uses
-/// no credential.
+/// setting records in the buckets `from`, up to four pages of each, of which the node takes
+/// those of the form of such a name whose tag matches under `name_key`. `None` when the names
+/// of one of the buckets could not be read to their end: a node that could not read the
+/// setting uses no credential.
 ///
 /// The node reads the setting before every use of a delegation and keeps no reading between
 /// two calls: a node that did not receive the command that turned a delegation off would use
 /// that delegation for as long as it kept an earlier reading.
+///
+/// `from` is both buckets of the key, or the hashed bucket alone for a call whose delegation
+/// says that the hashed bucket states the setting of its key by itself
+/// ([`SettingRead::hashed_suffices`]). A command and a transfer read both.
 pub async fn read_setting(
     node: &Node,
     boot: &Boot,
     key_id: &str,
     name_key: &Secret<[u8; 32]>,
+    from: Buckets,
 ) -> Option<SettingRead> {
     let hashed_bucket = boot.binding.log.hashed_bucket_of(key_id);
     let numbered_bucket = boot.binding.log.numbered_bucket_of(key_id);
@@ -1130,10 +1152,23 @@ pub async fn read_setting(
         keep: &|_| true,
     };
     let link = link(node);
+    let numbered = async {
+        match from.numbered {
+            true => {
+                node.store
+                    .names(&link, &numbered_bucket, &front, "", &bounds)
+                    .await
+            }
+            false => Some(Names {
+                names: Vec::new(),
+                complete: true,
+                scanned: String::new(),
+            }),
+        }
+    };
     let (hashed, numbered) = tokio::join!(
         node.store.names(&link, &hashed_bucket, &front, "", &bounds),
-        node.store
-            .names(&link, &numbered_bucket, &front, "", &bounds),
+        numbered,
     );
     let (hashed, numbered) = (hashed?, numbered?);
     if !hashed.complete || !numbered.complete {
@@ -1152,6 +1187,7 @@ pub async fn read_setting(
         records: setting_records(key_id, name_key, both),
         hashed: setting_records(key_id, name_key, hashed.iter().map(String::as_str)),
         numbered: setting_records(key_id, name_key, numbered.iter().map(String::as_str)),
+        both: from.numbered,
         now_ms: node.now_ms(),
     })
 }

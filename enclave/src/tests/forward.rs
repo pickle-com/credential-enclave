@@ -254,6 +254,121 @@ async fn a_call_whose_setting_could_not_be_read_says_that_its_record_was_not_use
     assert_eq!(harness.stand_in.requests().len(), 1);
 }
 
+/// Sends the call `request` to the node and returns its answer.
+async fn call(harness: &Harness, request: &Value) -> crate::testing::Answer {
+    harness.frame("/v4/forward", request.clone(), b"").await
+}
+
+/// The readings of the names of `bucket` the log store took so far.
+fn readings(harness: &Harness, bucket: &str) -> usize {
+    harness
+        .stand_in
+        .seen()
+        .iter()
+        .filter(|seen| {
+            seen.server_name == LOG_HOST
+                && seen.method == "GET"
+                && seen.path().trim_start_matches('/') == bucket
+        })
+        .count()
+}
+
+/// Puts a setting record of the key of `device` into `bucket`.
+fn plant_setting(harness: &Harness, device: &Device, bucket: &str, setting: Setting) {
+    let name = setting_name(
+        &device.key_id(),
+        &device.keys.name_key(),
+        harness.node.now_ms(),
+        &setting,
+        b"content",
+    )
+    .unwrap();
+    harness.log.plant(bucket, &name, b"content");
+}
+
+#[tokio::test]
+async fn a_call_reads_the_numbered_bucket_until_the_hashed_bucket_states_the_setting_by_itself() {
+    let (harness, device, definitions, record) = google(profile).await;
+    let request = meta(&device, &definitions, &record, "GET", PROFILE);
+    let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
+    let hashed = log.hashed_bucket_of(&device.key_id());
+    let numbered = log.numbered_bucket_of(&device.key_id());
+    let read = |harness: &Harness| (readings(harness, &hashed), readings(harness, &numbered));
+
+    // The first call of a delegation reads the setting from both buckets of the key. The
+    // hashed bucket states the setting that comes first, so the calls behind it read the
+    // hashed bucket alone.
+    let before = read(&harness);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 1, before.1 + 1));
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 3, before.1 + 1));
+
+    // A setting another node recorded since is in the hashed bucket: every node writes a
+    // setting record there. The user turned the delegation off on another node, and this
+    // node reads it.
+    plant_setting(&harness, &device, &hashed, Setting::off(8));
+    let answer = call(&harness, &request).await;
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (409, "delegation_absent")
+    );
+    assert_eq!(harness.health().await["delegations"], 0);
+
+    // A delegation the node takes afterwards is another one: its first call reads both
+    // buckets again.
+    let reply = device.set(&harness, Some(Setting::off(8)), 30).await;
+    assert!(reply.ok, "{}", reply.code);
+    let before = read(&harness);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 1, before.1 + 1));
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 2, before.1 + 1));
+}
+
+#[tokio::test]
+async fn a_call_goes_on_reading_both_buckets_while_the_numbered_one_states_the_setting_alone() {
+    let (harness, device, definitions, record) = google(profile).await;
+    let request = meta(&device, &definitions, &record, "GET", PROFILE);
+    let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
+    let hashed = log.hashed_bucket_of(&device.key_id());
+    let numbered = log.numbered_bucket_of(&device.key_id());
+    let query = json!({"user_id": device.user_id, "key_ids": [device.key_id()]});
+    let deadline = |answer: &Value| answer["delegations"][0]["deadline_ms"].as_u64().unwrap();
+
+    // A node of a release that writes to no hashed bucket recorded a shorter period: the
+    // setting that comes first stands in the numbered bucket alone. Every call reads both
+    // buckets and follows that setting.
+    let before = harness
+        .post("/v4/delegations/query", query.clone())
+        .await
+        .json();
+    plant_setting(&harness, &device, &numbered, Setting::on(8, 1));
+    let read = readings(&harness, &numbered);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(readings(&harness, &numbered), read + 2);
+    let after = harness.post("/v4/delegations/query", query).await.json();
+    assert_eq!(deadline(&before) - deadline(&after), 29 * 86_400_000);
+
+    // A renew command wrote that setting to the hashed bucket: the next call reads both
+    // buckets once more, finds the hashed bucket stating it, and the calls behind it read
+    // the hashed bucket alone.
+    plant_setting(&harness, &device, &hashed, Setting::on(8, 1));
+    let read = readings(&harness, &numbered);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(readings(&harness, &numbered), read + 1);
+
+    // From then on the node does not read a record that stands in the numbered bucket alone.
+    // No node writes such a record beside this one: a node of this release runs only where
+    // every node writes its setting records to the hashed bucket.
+    plant_setting(&harness, &device, &numbered, Setting::off(9));
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(readings(&harness, &numbered), read + 1);
+}
+
 /// Puts a setting record of the key of `device` into the log store, as another node of the
 /// assignment of its account does when it takes a command.
 fn record_setting(harness: &Harness, device: &Device, setting: Setting) {

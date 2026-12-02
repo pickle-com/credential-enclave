@@ -2765,6 +2765,7 @@ pub mod tests {
             user_key: Secret::new([3; 32]),
             name_key: Secret::new([6; 32]),
             instance: 1,
+            hashed_alone: false,
         };
         let sealed = |plaintext: &OauthPlaintext| {
             plaintext.seal(&view, &[4; 16], &[5; 12], "google_workspace")

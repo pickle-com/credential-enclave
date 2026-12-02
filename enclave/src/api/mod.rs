@@ -44,7 +44,7 @@ use crate::limits::{parsed_bound, Refusal, Reservation, Slot, REQUEST_BOUND_LIMI
 use crate::oauth::ProviderError;
 use crate::platform::Listener;
 use crate::state::{count, Boot, Node, View};
-use crate::store;
+use crate::store::{self, Buckets};
 
 mod attestation;
 mod boot;
@@ -1183,6 +1183,12 @@ impl<'a> Use<'a> {
             .collect();
         node.limits
             .take_volume(&self.user_id, lengths.into_iter(), node.now_ms())?;
+        // The setting is read from both buckets of the key until this node found, for this
+        // delegation, that the hashed bucket states it by itself.
+        let from = match view.hashed_alone {
+            true => Buckets::HASHED,
+            false => Buckets::BOTH,
+        };
         let (written, read) = tokio::join!(
             store::write_events(
                 node,
@@ -1192,7 +1198,7 @@ impl<'a> Use<'a> {
                 &view.log_pk,
                 &events
             ),
-            store::read_setting(node, self.boot, &view.key_id, &view.name_key),
+            store::read_setting(node, self.boot, &view.key_id, &view.name_key, from),
         );
         let (name, setting) = match (written, read) {
             (Some(name), Some(setting)) => (name, setting),
@@ -1217,6 +1223,9 @@ impl<'a> Use<'a> {
             }
             (None, _) => return Err(ProtocolError::LogStoreUnavailable.into()),
         };
+        if setting.hashed_suffices() {
+            node.delegations.read_hashed_alone(&view.key_id);
+        }
         if let Err(erased) = node.delegations.judge(
             &view.key_id,
             view.instance,
