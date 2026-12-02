@@ -3780,7 +3780,7 @@
   // released with, or null for a program released without one. The definition is no part of this
   // source: an app binary draws the definition whose bytes have this SHA-256, and no other. The
   // assembly puts the value into the line below from secure-program/SCREENS_SHA256.
-  const SCREENS_DIGEST = "bff4834da092f92cbbe9802af0f893dc106cfe482ccbb690bfe2b994bc255663";
+  const SCREENS_DIGEST = "b7aab89898e84e6036de5af8ff5676fa84357e69b7d6f08c4f65ca125a0c4fc9";
 
   // The protected screen this runtime opened and did not close (a session of showScreen), or null.
   let openScreen = null;
@@ -4884,15 +4884,90 @@
     return read;
   }
 
+  /** The places a card of an ordinary screen showed, as that screen gives them in one text: "any",
+   *  or the places separated by commas and white space. null for any other value. */
+  function cardSites(value) {
+    if (typeof value !== "string") return null;
+    const text = value.trim();
+    return readSites(text === "any" ? "any" : text.split(/[\s,]+/).filter(function (part) { return part !== ""; }));
+  }
+
+  /** The places a value may be used at as the panel of a value card shows them: {site_items,
+   *  any_site} of shownSites. */
+  function panelSites(sites) {
+    const shown = shownSites(sites);
+    return { site_items: shown.site_items, any_site: shown.any_site };
+  }
+
+  /** open_secret with a place: the panel of a value card, on which the user enters the value of an
+   *  item that holds none where the card stands. The panel shows the places the card showed (the
+   *  argument sites) and whether the value is a one-time value (the argument once), and the value
+   *  is bound to what the panel showed: the action that saves reads the item, and when its places
+   *  or its kind are not the ones shown, the panel shows the item as it is and the action fails with
+   *  binding_changed, so that the user enters the value once more for what the panel shows then.
+   *  An item that has a value by then, or is gone, ends the procedure with invalid_state. It ends
+   *  with {name, state} once it saved, and the panel stays at its place, shown as saved, until the
+   *  app takes it away. The key of the account is judged when the panel saves. */
+  async function openSecretPanel(anchor, args, name) {
+    let sites = cardSites(args.sites);
+    if (sites === null) throw fail("invalid_input", "sites");
+    let oneTime = givenFlag(args.once);
+    let session = null;
+    const actions = {
+      save: { confirm: true, run: async function (given, actionTurn) {
+        let judged = null;
+        try {
+          judged = await presentKey(actionTurn);
+        } catch (error) {
+          // The key of the account is not on this device any more: the procedure ends with that
+          // failure, and the ordinary screen leads the user to the key.
+          if (failureCode(error) === "key_required") cancelScreen(session, error);
+          throw error;
+        }
+        const read = await readSecretItem(judged, name, actionTurn);
+        if (read.state !== "empty" || read.sites === null) {
+          // The card is of an item as it was: the ordinary screen reads the item anew.
+          const stale = fail("invalid_state", read.state);
+          cancelScreen(session, stale);
+          throw stale;
+        }
+        if (!sameMembers(read.sites, sites) || read.one_time !== oneTime) {
+          sites = read.sites;
+          oneTime = read.one_time;
+          updateScreen(session, Object.assign({ one_time: oneTime }, panelSites(sites)));
+          throw fail("binding_changed", "secret");
+        }
+        // The name and the places bound to the value are the ones this panel showed.
+        if (oneTime) {
+          await depositOneTime(judged, { name: name, sites: sites, value: given.value }, actionTurn, false);
+        } else {
+          await api("PUT", VAULT_PATH + "/secret/" + name, {
+            record: sealVaultRecord(judged, "vault_secret", secretPlaintext(given.value, name, sites, "device")), sites: sites,
+          }, null, null, actionTurn);
+        }
+        settleScreen(session, { name: name, state: "ready" }, { saved: true });
+        return {};
+      } },
+    };
+    session = await showPanel("secret_card_panel", anchor, Object.assign({
+      one_time: oneTime, focus: args.focus === "value" ? "value" : "none", reveal: givenFlag(args.reveal),
+      elevated: givenFlag(args.elevated), saved: false,
+    }, panelSites(sites)), actions);
+    return session;
+  }
+
   /** open_secret: the screen of one named secret. An item without a value takes one there; an item
    *  with a value shows it and the places it may be used at, and has those places changed: a place
    *  is added (add_site), a place is removed (remove_site), and the value is set to be used at every
    *  place (use_anywhere). The procedure ends when the screen closed, with {name, state, deleted}:
    *  state is the state of the item then. */
   async function openSecretProcedure(args, turn) {
-    const judged = await presentKey(turn);
+    const anchor = panelAnchor(args);
+    // A panel opens without a request to the backend when the device holds the key it judged last.
+    const judged = anchor !== null && holdsJudgedKey() ? null : await presentKey(turn);
     const name = textOf(args.name);
     if (!SECRET_NAME.test(name)) throw fail("invalid_input", "name");
+    if (anchor !== null) return openSecretPanel(anchor, args, name);
     let read = await readSecretItem(judged, name, turn);
     if (read.state === "empty" && read.sites === null) throw fail("invalid_state", "places");
     // A one-time value is deposited with nodes that hold a delegation. The user learns that the

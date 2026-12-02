@@ -266,6 +266,92 @@ test("an app build that draws no panels opens the screen of a place over the who
   assert.equal(await failureOf(login.ended), "cancelled");
 });
 
+// ---- secret_card_panel ----
+
+test("a value panel binds the value to the places it showed, ends its procedure and stays until the app takes it away", async () => {
+  const world = new World();
+  const { device, keys, account } = await keyed(world);
+  device.drawsPanels = true;
+  account.secrets.set("SHOP_PIN", secret("SHOP_PIN", { label: "Pin" }));
+  const given = {
+    name: "SHOP_PIN", anchor: "secret-7", focus: "value", reveal: "false", sites: "shop.example,,,,,,,", once: "false",
+    elevated: "true", character_name: "Pickle",
+  };
+  const item = await open(device, "open_secret", given);
+  // The panel stands at its place, no screen took the display, and the item was not read.
+  assert.equal(device.screen, null);
+  const panel = device.panels.get("secret-7");
+  assert.equal(panel.screen, "secret_card_panel");
+  assert.deepEqual(panel.values, {
+    one_time: false, focus: "value", reveal: false, elevated: true, saved: false,
+    any_site: false, site_items: [{ site: "shop.example", kind: "host", text: "shop.example" }],
+  });
+  assert.deepEqual(Object.keys(panel.actions), ["save"]);
+  assert.equal(world.sent("/api/secure/v4/vault/secret/SHOP_PIN", "GET").length, 0);
+  // The press that opened the panel began on an ordinary screen: it confirms nothing.
+  assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "sk-secret-value" })), "too_early");
+  await arm(device);
+  assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "" })), "invalid_input");
+  assert.equal(world.sent("/api/secure/v4/vault/secret/SHOP_PIN", "PUT").length, 0);
+  // The character agent defined the item anew for another host while the panel stood: the panel
+  // shows that host, and the value is entered once more for it.
+  account.secrets.get("SHOP_PIN").sites = ["other.example.com"];
+  assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "sk-secret-value" })), "binding_changed");
+  assert.deepEqual(panel.values.site_items, [{ site: "other.example.com", kind: "host", text: "other.example.com" }]);
+  assert.equal(account.secrets.get("SHOP_PIN").record, null);
+  await actOn(device, "secret-7", "save", { value: "sk-secret-value" });
+  assert.deepEqual(await item.ended, { name: "SHOP_PIN", state: "ready" });
+  // The procedure ended, and the panel shows what was entered as saved.
+  assert.equal(device.panels.get("secret-7"), panel);
+  assert.equal(panel.values.saved, true);
+  const put = world.sent("/api/secure/v4/vault/secret/SHOP_PIN", "PUT").pop().body;
+  assert.deepEqual(Object.keys(put).sort(), ["record", "sites"]);
+  assert.deepEqual(put.sites, ["other.example.com"]);
+  const plain = c.openRecord(keys, put.record);
+  assert.deepEqual([plain.value, plain.name, plain.sites, plain.source],
+    ["sk-secret-value", "SHOP_PIN", ["other.example.com"], "device"]);
+  assert.equal(outside(world, device).indexOf("sk-secret-value"), -1);
+  assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "again" })), "screen_closed");
+  device.closePanel("secret-7", "dismissed");
+  // A card that names no places in the form of places opens no panel.
+  assert.equal(await openFails(device, "open_secret", { name: "SHOP_PIN", anchor: "secret-7", sites: "Shop.example" }), "invalid_input");
+  assert.equal(await openFails(device, "open_secret", { name: "SHOP_PIN", anchor: "secret-7" }), "invalid_input");
+  assert.equal(device.panels.size, 0);
+});
+
+test("a value panel deposits a one-time value with the nodes, and a card of an item as it was ends with invalid_state", async () => {
+  const world = new World();
+  const { device, account } = await keyed(world);
+  device.drawsPanels = true;
+  account.secrets.set("ONE_TIME", secret("ONE_TIME", { sites: ["tel:+8215881234"], one_time: true }));
+  // The card says that the value is stored, and the item is a one-time value: the panel shows the
+  // item as it is before it takes the value.
+  const item = await open(device, "open_secret", { name: "ONE_TIME", anchor: "secret-1", sites: "tel:+8215881234", once: "false" });
+  const panel = device.panels.get("secret-1");
+  assert.deepEqual([panel.values.one_time, panel.values.any_site, panel.values.focus], [false, false, "none"]);
+  assert.deepEqual(panel.values.site_items, [{ site: "tel:+8215881234", kind: "phone", text: "+8215881234" }]);
+  await arm(device);
+  assert.equal(await failureOf(actOn(device, "secret-1", "save", { value: "123456" })), "binding_changed");
+  assert.equal(panel.values.one_time, true);
+  assert.equal(world.received("deposit").length, 0);
+  await actOn(device, "secret-1", "save", { value: "123456" });
+  assert.deepEqual(await item.ended, { name: "ONE_TIME", state: "ready" });
+  const deposits = world.received("deposit");
+  assert.equal(deposits.length, 3);
+  const id = deposits[0].command.one_time.id;
+  assert.deepEqual(deposits[0].command.one_time, { id: id, name: "ONE_TIME", sites: ["tel:+8215881234"], value: "123456" });
+  assert.deepEqual(world.sent("/api/secure/v4/vault/secret/ONE_TIME", "PUT")[0].body, { one_time_id: id, sites: ["tel:+8215881234"] });
+  assert.equal(JSON.stringify([device.state, Array.from(device.store.values()), device.logs, world.requests]).indexOf("123456"), -1);
+  device.closePanel("secret-1", "dismissed");
+  // The item holds a value by now: a panel of the card as it was takes none, and its procedure ends.
+  const stale = await open(device, "open_secret", { name: "ONE_TIME", anchor: "secret-1", sites: "tel:+8215881234", once: "true" });
+  await arm(device);
+  assert.equal(await failureOf(actOn(device, "secret-1", "save", { value: "654321" })), "invalid_state");
+  assert.equal(await failureOf(stale.ended), "invalid_state");
+  assert.equal(device.panels.size, 0);
+  assert.equal(world.received("deposit").length, 3);
+});
+
 // ---- vault_card ----
 
 test("a card is saved from its screen as one record, and a saved card is deleted there", async () => {

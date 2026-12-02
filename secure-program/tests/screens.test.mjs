@@ -105,6 +105,7 @@ test("every screen is opened with the values and the actions the contract names"
     return procedure.ended;
   };
   assert.equal(await failureOf(lookAt("open_login", { name: "shop.example" })), "cancelled");
+  assert.equal(await failureOf(lookAt("open_secret", { name: "API_KEY", sites: "any" })), "cancelled");
   const wanted = {};
   for (const screen of Object.keys(CONTRACT)) {
     wanted[screen] = { values: CONTRACT[screen].values.slice().sort(), actions: CONTRACT[screen].actions.slice().sort() };

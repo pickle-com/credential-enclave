@@ -47,5 +47,10 @@
     "values": ["username", "focus", "reveal", "asks_password", "elevated", "method", "saved"],
     "actions": ["save"],
     "panel": true
+  },
+  "secret_card_panel": {
+    "values": ["site_items", "any_site", "one_time", "focus", "reveal", "elevated", "saved"],
+    "actions": ["save"],
+    "panel": true
   }
 }
