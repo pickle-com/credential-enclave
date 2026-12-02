@@ -692,8 +692,9 @@ test("a delegation that is off is told before the screen of a one-time value ope
 test("a named secret is made on its screen for every place, or for the place the user set there", async () => {
   const world = new World();
   const { device, keys, account } = await keyed(world);
-  const added = await open(device, "open_secret_add", {});
-  assert.deepEqual(device.screen.values, {});
+  const added = await open(device, "open_secret_add", { character_name: "Pickle\n" });
+  // The screen names the character, as the ordinary screen that opened it declared it.
+  assert.deepEqual(device.screen.values, { character_name: "Pickle" });
   await arm(device);
   const entered = { label: " Shop key ", host: "", value: "482913" };
   for (const wrong of [{ host: "not a host" }, { host: "Shop.example" }, { label: "  " }, { label: "x".repeat(81) }, { value: "" }]) {

@@ -679,7 +679,8 @@ async function openSecretProcedure(args, turn) {
 
 /** open_secret_add: the screen on which the user makes a named secret: its label and its value,
  *  and a site when the user wants the value used at that site alone. It ends with {name, state}
- *  once it saved. Without a site the value is used at every place, and with one at that site. */
+ *  once it saved. Without a site the value is used at every place, and with one at that site.
+ *  The screen names the character with the text the ordinary screen declared (character_name). */
 async function openSecretAddProcedure(args, turn) {
   const judged = await presentKey(turn);
   let session = null;
@@ -710,6 +711,7 @@ async function openSecretAddProcedure(args, turn) {
       return {};
     } },
   };
-  session = await showScreen("vault_secret_add", {}, Object.assign(actions, closingActions(function () { cancelScreen(session); })));
+  session = await showScreen("vault_secret_add", { character_name: declaredName(args.character_name) },
+    Object.assign(actions, closingActions(function () { cancelScreen(session); })));
   return session;
 }

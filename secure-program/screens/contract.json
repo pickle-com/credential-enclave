@@ -40,7 +40,7 @@
     "actions": ["save", "show", "hide", "add_site", "remove_site", "use_anywhere", "delete", "close", "back"]
   },
   "vault_secret_add": {
-    "values": [],
+    "values": ["character_name"],
     "actions": ["save", "close", "back"]
   },
   "login_card_panel": {

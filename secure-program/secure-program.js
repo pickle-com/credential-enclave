@@ -3780,7 +3780,7 @@
   // released with, or null for a program released without one. The definition is no part of this
   // source: an app binary draws the definition whose bytes have this SHA-256, and no other. The
   // assembly puts the value into the line below from secure-program/SCREENS_SHA256.
-  const SCREENS_DIGEST = "b7aab89898e84e6036de5af8ff5676fa84357e69b7d6f08c4f65ca125a0c4fc9";
+  const SCREENS_DIGEST = "8fc28f52561bffd1bb1f195cbdfd6ac4886271e8cf5d77447cc17155e5691db4";
 
   // The protected screen this runtime opened and did not close (a session of showScreen), or null.
   let openScreen = null;
@@ -5075,7 +5075,8 @@
 
   /** open_secret_add: the screen on which the user makes a named secret: its label and its value,
    *  and a site when the user wants the value used at that site alone. It ends with {name, state}
-   *  once it saved. Without a site the value is used at every place, and with one at that site. */
+   *  once it saved. Without a site the value is used at every place, and with one at that site.
+   *  The screen names the character with the text the ordinary screen declared (character_name). */
   async function openSecretAddProcedure(args, turn) {
     const judged = await presentKey(turn);
     let session = null;
@@ -5106,7 +5107,8 @@
         return {};
       } },
     };
-    session = await showScreen("vault_secret_add", {}, Object.assign(actions, closingActions(function () { cancelScreen(session); })));
+    session = await showScreen("vault_secret_add", { character_name: declaredName(args.character_name) },
+      Object.assign(actions, closingActions(function () { cancelScreen(session); })));
     return session;
   }
   // ---- compat_bridge.js ----
