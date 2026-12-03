@@ -64,8 +64,9 @@ pub const VERSION: u64 = 4;
 /// the rule that encrypts its content. A node states it in its binding (`format`).
 pub const FORMAT: u64 = 4;
 
-/// The purpose strings: the HKDF infos, the HPKE infos, the heads of the signed bytes and the
-/// heads of the hashed bytes. No other string is used for those four.
+/// The purpose strings: the HKDF infos, the HPKE infos, the HPKE exporter contexts, the heads
+/// of the signed bytes and the heads of the hashed bytes. No other string is used for those
+/// five.
 ///
 /// The strings that begin with `pickle.secure.v1.` are those of the computations from the
 /// master key and of the credential record. Every other string begins with
@@ -75,6 +76,8 @@ pub mod purpose {
     pub const SIGN: &str = "pickle.secure.v1.sign";
     /// HKDF info: master key to the log decryption private key.
     pub const LOG: &str = "pickle.secure.v1.log";
+    /// HKDF info: master key to the seed of the hybrid log decryption key.
+    pub const LOG_HYBRID: &str = "pickle.secure.v1.log-hybrid";
     /// HKDF info: master key to the user key.
     pub const USER_KEY: &str = "pickle.secure.v1.user-key";
     /// HKDF info of the record key and the first line of the AAD of a record.
@@ -90,8 +93,12 @@ pub mod purpose {
     /// The head of the hash that gives the first eight characters of the name of a hashed
     /// bucket.
     pub const LOG_BUCKET_NAME: &str = "pickle.secure.v4.log-bucket-name\n";
-    /// HPKE info of the content of a record.
+    /// HPKE info of the content of a record, and of the sender a log sealer is made from.
     pub const LOG_BODY: &str = "pickle.secure.v4.log-body";
+    /// HPKE exporter context of the body secret of a log sealer.
+    pub const LOG_BODY_SECRET: &str = "pickle.secure.v4.log-body-secret";
+    /// HKDF info: body secret of a log sealer to the key of the content of one record.
+    pub const LOG_BODY_KEY: &str = "pickle.secure.v4.log-body-key";
     /// HPKE info of the envelope of a command.
     pub const COMMAND_SEAL: &str = "pickle.secure.v4.command";
     /// The head of the bytes the account signing key signs for a command.

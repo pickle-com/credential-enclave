@@ -155,6 +155,8 @@ pub struct Attestation<'a> {
     pub release: &'a str,
     /// The attestation document, base64url.
     pub document: String,
+    /// The hybrid sealing public key of the node (1,216 bytes), base64url.
+    pub seal_hybrid: &'a str,
 }
 
 /// `POST /v4/log-store/credentials`.

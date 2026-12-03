@@ -10,11 +10,21 @@
 //!
 //! ```json
 //! {"document": "<b64u of the attestation document of the node>", "proof": {the proof of its node release},
-//!  "operator_signature": {the operator signature of that node release}}
+//!  "operator_signature": {the operator signature of that node release},
+//!  "seal_hybrid": "<b64u of the hybrid sealing public key of the node, 1,216 bytes>"}
 //! ```
 //!
 //! What is carried proves itself by the verification, so a verifier does not trust who
 //! carried it.
+//!
+//! The hybrid sealing public key of a node is too long for its binding, so the binding states
+//! the SHA-256 of the key (`seal_hybrid_hash`) and the material carries the key
+//! (`seal_hybrid`). Every verifier keeps one rule, the rule of the hybrid sealing key: when the
+//! binding states `seal_hybrid_hash`, the material carries `seal_hybrid`, the base64url of
+//! 1,216 bytes whose SHA-256 is that value, and otherwise the node is not verified. When the
+//! binding states no `seal_hybrid_hash`, `seal_hybrid` of the material is not read. So whoever
+//! carries the material cannot make a verifier seal classically to a node that states a hybrid
+//! sealing key: a material without the key, or with another key, verifies no node.
 
 use std::fmt;
 
@@ -28,6 +38,7 @@ use crate::encoding::b64u_decode;
 use crate::release::{
     verify_operator_signature, verify_proof, ReleaseKind, ReleaseStatement, Trust,
 };
+use crate::seal::HYBRID_PUBLIC_BYTES;
 use crate::{limits, ProtocolError};
 
 /// Who verifies: the values a verifier holds of itself. For a node they are the values of its
@@ -52,7 +63,8 @@ pub struct Verifier<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Condition {
     /// The attestation document verifies ([`verify_nitro_document`]), which refuses the
-    /// document of an enclave in debug mode.
+    /// document of an enclave in debug mode, and the material carries the hybrid sealing key
+    /// its binding states.
     Attestation,
     /// The proof of the node release verifies ([`verify_proof`]) and its release statement
     /// states the measurement of the document.
@@ -103,6 +115,9 @@ pub struct Examined {
     pub outcomes: [(Condition, Outcome); 4],
     /// The binding of the node, when the document was read.
     pub binding: Option<Binding>,
+    /// The hybrid sealing public key of the node, when its binding states one and the
+    /// material carries it.
+    pub seal_hybrid: Option<Box<[u8; HYBRID_PUBLIC_BYTES]>>,
     /// The measurement of the document, when it is an attestation document that verified.
     pub pcrs: Option<[[u8; 48]; 3]>,
     /// The release statement of the proof, when the proof verified.
@@ -156,11 +171,88 @@ impl fmt::Display for Unverified {
 
 impl std::error::Error for Unverified {}
 
+/// A node that passed the verification: its binding and, when the binding states one, its
+/// hybrid sealing public key.
+///
+/// The hybrid sealing key of a value of this type is the key its binding states, and a binding
+/// that states one has it here. The type does not know where its binding came from: a caller of
+/// [`VerifiedNode::from_verified_binding`] passes the binding of a document it verified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedNode {
+    binding: Binding,
+    seal_hybrid: Option<Box<[u8; HYBRID_PUBLIC_BYTES]>>,
+}
+
+impl VerifiedNode {
+    /// The node of a binding the verifier read from a document it verified before, with a
+    /// material that carries that document again. The hybrid sealing key travels beside the
+    /// document, so its rule ([`examine_node`]) is judged on every material: a material that
+    /// breaks it fails the condition `attestation`.
+    pub fn from_verified_binding(
+        binding: Binding,
+        material: &Value,
+    ) -> Result<VerifiedNode, Unverified> {
+        let seal_hybrid = read_seal_hybrid(material, &binding)?;
+        Ok(VerifiedNode {
+            binding,
+            seal_hybrid,
+        })
+    }
+
+    /// The binding of the node.
+    pub fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    /// The hybrid sealing public key of the node (X-Wing, 1,216 bytes): the key whose SHA-256
+    /// the binding states. A seal to this node is a hybrid seal to this key when it is here,
+    /// and a classical seal to `seal` of the binding when it is not.
+    pub fn seal_hybrid(&self) -> Option<&[u8; HYBRID_PUBLIC_BYTES]> {
+        self.seal_hybrid.as_deref()
+    }
+}
+
+/// The rule of the hybrid sealing key: reads the hybrid sealing public key of the node of
+/// `binding` from its verification material.
+///
+/// - `binding` states `seal_hybrid_hash`: `seal_hybrid` of the material is the base64url of
+///   1,216 bytes whose SHA-256 is that value, and the result is those bytes. A material
+///   without that key, with a value of another form or of another length, and with bytes of
+///   another SHA-256 fails the condition `attestation`.
+/// - `binding` states no `seal_hybrid_hash`: the result is `None`, and `seal_hybrid` of the
+///   material is not read, whatever it holds.
+fn read_seal_hybrid(
+    material: &Value,
+    binding: &Binding,
+) -> Result<Option<Box<[u8; HYBRID_PUBLIC_BYTES]>>, Unverified> {
+    let Some(stated) = binding.seal_hybrid_hash else {
+        return Ok(None);
+    };
+    let failed = |reason: &str| Unverified {
+        condition: Condition::Attestation,
+        reason: reason.to_string(),
+    };
+    let key = material
+        .get("seal_hybrid")
+        .and_then(Value::as_str)
+        .and_then(|key| b64u_decode(key).ok())
+        .and_then(|key| Box::<[u8; HYBRID_PUBLIC_BYTES]>::try_from(key.into_boxed_slice()).ok())
+        .ok_or_else(|| {
+            failed("the material does not hold the hybrid sealing key the binding states")
+        })?;
+    if <[u8; 32]>::from(Sha256::digest(key.as_slice())) != stated {
+        return Err(failed(
+            "the hybrid sealing key of the material is not the one the binding states",
+        ));
+    }
+    Ok(Some(key))
+}
+
 /// Judges every condition of the verification of a node and returns each result.
 ///
 /// | Condition | What is checked |
 /// | --- | --- |
-/// | attestation | `document` passes [`verify_nitro_document`] with the Nitro roots of the trust |
+/// | attestation | `document` passes [`verify_nitro_document`] with the Nitro roots of the trust. When the binding of the document states `seal_hybrid_hash`, `seal_hybrid` of the material is the base64url of 1,216 bytes whose SHA-256 is that value |
 /// | proof | [`verify_proof`] passes for the kind `node`, and `pcr0`, `pcr1` and `pcr2` of the release statement are the measurement of the document |
 /// | operator signature | `operator_signature` verifies for that release statement and the env of the verifier |
 /// | placement | `env`, `log` and `format` of the binding are those of the verifier |
@@ -168,10 +260,14 @@ impl std::error::Error for Unverified {}
 /// The role of a node (`call` or `reserve`) is no condition: a node of either role takes user
 /// keys, and a binding that states another role is no binding ([`Binding::from_bytes`]).
 ///
+/// When the binding states no `seal_hybrid_hash`, `seal_hybrid` of the material is not read,
+/// whatever it holds: the node has no hybrid sealing key, and a seal to it is classical.
+///
 /// A verifier that is a development node does not check the first three conditions: it reads
-/// `document` as the document of a development node, and checks the placement. A verifier that
-/// is no development node does not read the document of a development node: such a document is
-/// no attestation document.
+/// `document` as the document of a development node, judges the rule of the hybrid sealing key
+/// on its binding (a material that breaks it fails the condition `attestation`), and checks
+/// the placement. A verifier that is no development node does not read the document of a
+/// development node: such a document is no attestation document.
 pub fn examine_node(material: &Value, verifier: &Verifier<'_>) -> Examined {
     let failed = |reason: &str| Outcome::Failed(reason.to_string());
     let document = material
@@ -238,6 +334,15 @@ pub fn examine_node(material: &Value, verifier: &Verifier<'_>) -> Examined {
         };
         (attestation, proof, operator_signature, binding)
     };
+    // The rule of the hybrid sealing key, for the binding of a document that was read.
+    let (attestation, seal_hybrid) = match binding
+        .as_ref()
+        .map(|binding| read_seal_hybrid(material, binding))
+    {
+        Some(Err(unverified)) => (Outcome::Failed(unverified.reason), None),
+        Some(Ok(seal_hybrid)) => (attestation, seal_hybrid),
+        None => (attestation, None),
+    };
     let placement = match &binding {
         None => failed("the binding of the node is not known"),
         Some(binding) if binding.env != verifier.env => failed("the node is of another env"),
@@ -257,18 +362,23 @@ pub fn examine_node(material: &Value, verifier: &Verifier<'_>) -> Examined {
             (Condition::Placement, placement),
         ],
         binding,
+        seal_hybrid,
         pcrs,
         statement,
     }
 }
 
-/// Verifies a node and returns its binding. The verification passes only when every condition
-/// of [`examine_node`] holds. Otherwise the result names the condition that failed first.
-pub fn verify_node(material: &Value, verifier: &Verifier<'_>) -> Result<Binding, Unverified> {
+/// Verifies a node and returns its binding and its hybrid sealing public key. The verification
+/// passes only when every condition of [`examine_node`] holds. Otherwise the result names the
+/// condition that failed first.
+pub fn verify_node(material: &Value, verifier: &Verifier<'_>) -> Result<VerifiedNode, Unverified> {
     let examined = examine_node(material, verifier);
     match (examined.failure(), examined.binding) {
         (Some(unverified), _) => Err(unverified),
-        (None, Some(binding)) => Ok(binding),
+        (None, Some(binding)) => Ok(VerifiedNode {
+            binding,
+            seal_hybrid: examined.seal_hybrid,
+        }),
         (None, None) => Err(Unverified {
             condition: Condition::Attestation,
             reason: "the binding of the node is not known".to_string(),
@@ -390,13 +500,17 @@ mod tests {
         LogStore::new("log-store", "us-west-2", "000000000000", 4).unwrap()
     }
 
+    fn keys() -> NodeKeys {
+        NodeKeys::from_random(&[0x11; 32], &[0x22; 32], &[0x23; 32])
+    }
+
     fn binding(env: Env, role: Role) -> Binding {
-        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32]);
-        Binding::of(&keys, env, role, &log())
+        Binding::of(&keys(), env, role, &log())
     }
 
     /// The verification material of a node of the release `v3.0.0` with the measurement
-    /// [`PCRS`], the binding `bound` and an operator signature for `signed_for`.
+    /// [`PCRS`], the binding `bound`, an operator signature for `signed_for` and the hybrid
+    /// sealing key of [`keys`].
     fn material(releases: &Releases, bound: &Binding, signed_for: Env) -> Value {
         let statement = node_statement("v3.0.0", &PCRS);
         let read = read_statement(&statement, ReleaseKind::Node).unwrap();
@@ -404,6 +518,7 @@ mod tests {
             "document": b64u(&nitro_document(&releases.nitro, &bound.to_bytes(), &PCRS)),
             "proof": releases.proof(&statement),
             "operator_signature": releases.operator_signature(&read, signed_for),
+            "seal_hybrid": b64u(&keys().seal_hybrid_public()),
         })
     }
 
@@ -421,7 +536,9 @@ mod tests {
         };
         let bound = binding(Env::Prod, Role::Call);
         let good = material(&releases, &bound, Env::Prod);
-        assert_eq!(verify_node(&good, &verifier), Ok(bound.clone()));
+        let verified = verify_node(&good, &verifier).unwrap();
+        assert_eq!(verified.binding(), &bound);
+        assert_eq!(verified.seal_hybrid(), Some(&keys().seal_hybrid_public()));
         let examined = examine_node(&good, &verifier);
         assert!(examined
             .outcomes
@@ -491,9 +608,94 @@ mod tests {
         // A node of the reserve role passes like a node of the call role.
         let reserve = binding(Env::Prod, Role::Reserve);
         assert_eq!(
-            verify_node(&material(&releases, &reserve, Env::Prod), &verifier),
-            Ok(reserve)
+            verify_node(&material(&releases, &reserve, Env::Prod), &verifier)
+                .unwrap()
+                .binding(),
+            &reserve
         );
+    }
+
+    /// The materials that break the rule of the hybrid sealing key for a binding that states
+    /// one, made from a material that keeps it.
+    fn without_the_stated_key(good: &Value) -> Vec<Value> {
+        let other = crate::seal::HybridPrivate::from_seed(&[0x24; 32]).public();
+        let mut broken = Vec::new();
+        let mut none = good.clone();
+        none.as_object_mut().unwrap().remove("seal_hybrid");
+        broken.push(none);
+        for stated in [
+            json!(b64u(&other)),
+            json!(b64u(&keys().seal_hybrid_public()[..1_215])),
+            json!(b64u(
+                &[keys().seal_hybrid_public().as_slice(), &[0u8]].concat()
+            )),
+            json!(format!("{}=", b64u(&keys().seal_hybrid_public()))),
+            json!(""),
+            json!(null),
+            json!(7),
+        ] {
+            let mut changed = good.clone();
+            changed["seal_hybrid"] = stated;
+            broken.push(changed);
+        }
+        broken
+    }
+
+    #[test]
+    fn a_node_whose_binding_states_a_hybrid_sealing_key_passes_with_that_key_only() {
+        let releases = Releases::new();
+        let trust = releases.trust();
+        let log = log();
+        let verifier = Verifier {
+            trust: &trust,
+            env: Env::Prod,
+            log: &log,
+            format: 4,
+            local: false,
+        };
+        let bound = binding(Env::Prod, Role::Call);
+        let good = material(&releases, &bound, Env::Prod);
+        for broken in without_the_stated_key(&good) {
+            let unverified = verify_node(&broken, &verifier).unwrap_err();
+            assert_eq!(unverified.condition(), "attestation", "{broken}");
+            // The document itself verified: only the first condition fails.
+            let examined = examine_node(&broken, &verifier);
+            assert!(matches!(examined.outcomes[0].1, Outcome::Failed(_)));
+            assert!(examined.outcomes[1..]
+                .iter()
+                .all(|(_, outcome)| *outcome == Outcome::Passed));
+            assert_eq!(examined.seal_hybrid, None);
+            // The same rule for a binding the verifier read before.
+            assert_eq!(
+                VerifiedNode::from_verified_binding(bound.clone(), &broken)
+                    .unwrap_err()
+                    .condition(),
+                "attestation"
+            );
+        }
+        assert_eq!(
+            VerifiedNode::from_verified_binding(bound.clone(), &good),
+            verify_node(&good, &verifier)
+        );
+
+        // A binding that states no hybrid sealing key: the node passes, it has no such key,
+        // and `seal_hybrid` of the material is not read, whatever it holds.
+        let classical = Binding {
+            seal_hybrid_hash: None,
+            ..bound.clone()
+        };
+        let plain = material(&releases, &classical, Env::Prod);
+        let mut materials = without_the_stated_key(&plain);
+        materials.push(plain);
+        for material in materials {
+            let verified = verify_node(&material, &verifier).unwrap();
+            assert_eq!(verified.binding(), &classical);
+            assert_eq!(verified.seal_hybrid(), None);
+            assert_eq!(
+                VerifiedNode::from_verified_binding(classical.clone(), &material),
+                Ok(verified)
+            );
+        }
     }
 
     #[test]
@@ -513,12 +715,36 @@ mod tests {
             "document": b64u(&local_document(&bound.to_bytes())),
             "proof": null,
             "operator_signature": null,
+            "seal_hybrid": b64u(&keys().seal_hybrid_public()),
         });
-        assert_eq!(verify_node(&material, &verifier), Ok(bound.clone()));
+        let verified = verify_node(&material, &verifier).unwrap();
+        assert_eq!(verified.binding(), &bound);
+        assert_eq!(verified.seal_hybrid(), Some(&keys().seal_hybrid_public()));
         let examined = examine_node(&material, &verifier);
         assert_eq!(examined.outcomes[0].1, Outcome::NotChecked);
         assert_eq!(examined.outcomes[1].1, Outcome::NotChecked);
         assert_eq!(examined.outcomes[2].1, Outcome::NotChecked);
+        // A development node keeps the rule of the hybrid sealing key.
+        for broken in without_the_stated_key(&material) {
+            assert_eq!(
+                verify_node(&broken, &verifier).unwrap_err().condition(),
+                "attestation",
+                "{broken}"
+            );
+            let examined = examine_node(&broken, &verifier);
+            assert!(matches!(examined.outcomes[0].1, Outcome::Failed(_)));
+            assert_eq!(examined.outcomes[1].1, Outcome::NotChecked);
+        }
+        let classical = Binding {
+            seal_hybrid_hash: None,
+            ..bound.clone()
+        };
+        let plain = json!({"document": b64u(&local_document(&classical.to_bytes()))});
+        let verified = verify_node(&plain, &verifier).unwrap();
+        assert_eq!(
+            (verified.binding(), verified.seal_hybrid()),
+            (&classical, None)
+        );
         // A node that is no development node does not take the document of one.
         let nitro = Verifier {
             env: Env::Dev,
@@ -530,8 +756,10 @@ mod tests {
             "attestation"
         );
         // A development node does not take a node of another env.
-        let prod =
-            json!({"document": b64u(&local_document(&binding(Env::Prod, Role::Call).to_bytes()))});
+        let prod = json!({
+            "document": b64u(&local_document(&binding(Env::Prod, Role::Call).to_bytes())),
+            "seal_hybrid": b64u(&keys().seal_hybrid_public()),
+        });
         assert_eq!(
             verify_node(&prod, &verifier).unwrap_err().condition(),
             "placement"

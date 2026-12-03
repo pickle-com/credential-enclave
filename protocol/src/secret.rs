@@ -1,5 +1,5 @@
-//! The types that hold a secret of the node: user keys, log name keys, the two private keys of
-//! a node, the plaintext of a credential and the secret value of PKCE.
+//! The types that hold a secret of the node: user keys, log name keys, the three private keys
+//! of a node, the plaintext of a credential and the secret value of PKCE.
 //!
 //! A secret lives in a type of this module and the fields of these types are private to it.
 //! The types implement neither `Serialize` nor `Display`, their `Debug` output is a fixed
@@ -23,7 +23,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
 use crate::encoding::{b64u, wipe_json, Signed};
-use crate::seal::hpke_open;
+use crate::seal::{hpke_open, hpke_open_hybrid, HybridPrivate, HYBRID_PUBLIC_BYTES};
 use crate::ProtocolError;
 
 /// A value that can be overwritten with zeros in place.
@@ -160,35 +160,48 @@ impl<T: Wipe> fmt::Debug for Secret<T> {
     }
 }
 
-/// The two key pairs a node creates at boot: an Ed25519 signing key and an X25519 sealing key.
-/// Both live as long as the node process.
+/// The three key pairs a node creates at boot: an Ed25519 signing key, an X25519 sealing key
+/// and an X-Wing sealing key (the hybrid sealing key). They live as long as the node process.
 ///
-/// The private keys are used by [`NodeKeys::sign`], [`NodeKeys::sign_detached`] and
-/// [`NodeKeys::open`]. No function returns them.
+/// The private keys are used by [`NodeKeys::sign`], [`NodeKeys::sign_detached`],
+/// [`NodeKeys::open`] and [`NodeKeys::open_hybrid`]. No function returns them.
 ///
 /// ```compile_fail
 /// use credential_enclave_protocol::secret::NodeKeys;
-/// let keys = NodeKeys::from_random(&[1u8; 32], &[2u8; 32]);
+/// let keys = NodeKeys::from_random(&[1u8; 32], &[2u8; 32], &[3u8; 32]);
 /// let _ = keys.sign.to_bytes();
 /// ```
 ///
 /// ```compile_fail
 /// use credential_enclave_protocol::secret::NodeKeys;
-/// let keys = NodeKeys::from_random(&[1u8; 32], &[2u8; 32]);
+/// let keys = NodeKeys::from_random(&[1u8; 32], &[2u8; 32], &[3u8; 32]);
 /// let _ = keys.seal.to_bytes();
+/// ```
+///
+/// ```compile_fail
+/// use credential_enclave_protocol::secret::NodeKeys;
+/// let keys = NodeKeys::from_random(&[1u8; 32], &[2u8; 32], &[3u8; 32]);
+/// let _ = &keys.seal_hybrid;
 /// ```
 pub struct NodeKeys {
     sign: SigningKey,
     seal: StaticSecret,
+    seal_hybrid: HybridPrivate,
 }
 
 impl NodeKeys {
-    /// Builds the node keys from two 32-byte random values: the Ed25519 seed and the X25519
-    /// private key (used as is: clamping is done by the X25519 function).
-    pub fn from_random(sign_seed: &[u8; 32], seal_private: &[u8; 32]) -> NodeKeys {
+    /// Builds the node keys from three 32-byte random values: the Ed25519 seed, the X25519
+    /// private key (used as is: clamping is done by the X25519 function) and the seed of the
+    /// X-Wing key pair (the private key of that KEM, as it is).
+    pub fn from_random(
+        sign_seed: &[u8; 32],
+        seal_private: &[u8; 32],
+        seal_hybrid_seed: &[u8; 32],
+    ) -> NodeKeys {
         NodeKeys {
             sign: SigningKey::from_bytes(sign_seed),
             seal: StaticSecret::from(*seal_private),
+            seal_hybrid: HybridPrivate::from_seed(seal_hybrid_seed),
         }
     }
 
@@ -200,6 +213,11 @@ impl NodeKeys {
     /// The X25519 public key.
     pub fn seal_public(&self) -> [u8; 32] {
         PublicKey::from(&self.seal).to_bytes()
+    }
+
+    /// The X-Wing public key (the hybrid sealing public key): 1,216 bytes.
+    pub fn seal_hybrid_public(&self) -> [u8; HYBRID_PUBLIC_BYTES] {
+        self.seal_hybrid.public()
     }
 
     /// The node identifier: `b64u(signing public key)`.
@@ -233,6 +251,19 @@ impl NodeKeys {
         ct: &[u8],
     ) -> Result<Secret<Vec<u8>>, ProtocolError> {
         let mut opened = hpke_open(&self.seal, enc, info, aad, ct)?;
+        Ok(Secret::new(std::mem::take(&mut *opened)))
+    }
+
+    /// Opens a single-shot HPKE seal made to the hybrid sealing key of this node. Every failure
+    /// is `open_failed`.
+    pub fn open_hybrid(
+        &self,
+        enc: &[u8],
+        info: &[u8],
+        aad: &[u8],
+        ct: &[u8],
+    ) -> Result<Secret<Vec<u8>>, ProtocolError> {
+        let mut opened = hpke_open_hybrid(&self.seal_hybrid, enc, info, aad, ct)?;
         Ok(Secret::new(std::mem::take(&mut *opened)))
     }
 }
@@ -272,7 +303,7 @@ assert_not_implemented!(NodeKeys: serde::Serialize, fmt::Display, Copy, Clone);
 mod tests {
     use super::*;
     use crate::encoding::verify;
-    use crate::seal::hpke_seal;
+    use crate::seal::{hpke_seal, hpke_seal_hybrid};
 
     #[test]
     fn the_debug_output_of_a_secret_is_a_fixed_string() {
@@ -290,7 +321,7 @@ mod tests {
             format!("{:#?}", Secret::new(serde_json::json!({"token": marker}))),
             "Secret(..)"
         );
-        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32]);
+        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32], &[0x23; 32]);
         assert_eq!(format!("{keys:?}"), "NodeKeys(..)");
         // A structure that derives `Debug` over a secret prints the fixed string as well.
         #[derive(Debug)]
@@ -339,7 +370,7 @@ mod tests {
 
     #[test]
     fn node_keys_sign_and_open_without_handing_out_the_private_keys() {
-        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32]);
+        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32], &[0x23; 32]);
         let signed = keys.sign(crate::purpose::REPLY, b"{\"v\":1}");
         assert_eq!(
             verify(&keys.sign_public(), crate::purpose::REPLY, &signed).unwrap(),
@@ -359,6 +390,25 @@ mod tests {
         assert_eq!(opened.expose_secret().as_slice(), b"plain");
         assert_eq!(
             keys.open(&enc, b"info", b"other", &ct).map(|_| ()),
+            Err(ProtocolError::OpenFailed)
+        );
+        let (enc, ct) = hpke_seal_hybrid(
+            &keys.seal_hybrid_public(),
+            b"info",
+            b"aad",
+            b"plain",
+            &[9u8; 64],
+        )
+        .unwrap();
+        let opened = keys.open_hybrid(&enc, b"info", b"aad", &ct).unwrap();
+        assert_eq!(opened.expose_secret().as_slice(), b"plain");
+        assert_eq!(
+            keys.open_hybrid(&enc, b"info", b"other", &ct).map(|_| ()),
+            Err(ProtocolError::OpenFailed)
+        );
+        // A seal of one kind does not open as the other.
+        assert_eq!(
+            keys.open(&enc, b"info", b"aad", &ct).map(|_| ()),
             Err(ProtocolError::OpenFailed)
         );
         assert_eq!(keys.node(), b64u(&keys.sign_public()));

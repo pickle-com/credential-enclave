@@ -12,7 +12,7 @@
 //!
 //! | Subcommand | What it does |
 //! | --- | --- |
-//! | `node` | verifies a node from its verification material, as a device and another node do before they hand it a key: the attestation document, the proof of its node release, the operator signature, and the env and the log store it writes its records to |
+//! | `node` | verifies a node from its verification material, as a device and another node do before they hand it a key: the attestation document with the hybrid sealing key its binding states, the proof of its node release, the operator signature, and the env and the log store it writes its records to |
 //! | `proof` | verifies the proof of a release and writes its release statement. With `--file` the SHA-256 of that file is the one the statement states. With `--operator-signature` and `--env` the operator signature approves that release for that env |
 //! | `definitions` | judges whether a definition file keeps the rules of the provider definitions |
 //! | `statement` | judges whether the release statement of a proof is the `statement.json` of a build of your own: the same release, the same commit and the same measurement |
@@ -25,6 +25,11 @@
 //! The verification material of a node is what the backend hands to a signed-in account for
 //! the nodes that account uses, in the form a device receives it. The four values of the log
 //! store of an env are published in the README of the repository.
+//!
+//! The report of `node` names the result of every condition and what the binding of the node
+//! states. Its line `node seal hybrid` is the SHA-256 of the hybrid sealing public key the
+//! binding states, in hexadecimal, or `none` for a node whose binding states no such key. A
+//! material that does not carry the key of that hash fails the condition `attestation`.
 //!
 //! The verdict goes to the standard output and what explains it to the standard error. `proof`
 //! writes the release statement it verified, as one line of JSON, and nothing else to the

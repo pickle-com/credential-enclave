@@ -88,3 +88,22 @@ document states, not at the time of the machine.
   (`cargo test -p credential-enclave-protocol --lib -- --ignored write_the_cases_of_the_test_vectors`).
   After that run `protocol/vectors.json` is written anew as well.
 - License: the license of this repository (Apache License 2.0).
+
+## `verification-cases-hybrid.json`
+
+- What it is: the cases of the verification of a node whose binding states the hash of a
+  hybrid sealing key, on the path of a Nitro attestation document, that
+  `protocol/vectors.json` carries in `hybrid.verification`: the values the cases are verified
+  with (`trust`), and for each case its material, the verdict it is made for and the hybrid
+  sealing key a verifier holds after it. The cases of `verification-cases.json` are of nodes
+  whose bindings state no such hash and stay as they are. The certificate authorities, the
+  transparency log, the operator keys and the Nitro root of these cases are made for the
+  tests as those of `verification-cases.json` are, and their signatures are not the same at
+  every run for the same reason. The generator reads the file, computes the verdict of every
+  case, and stops when a verdict or the key a verifier holds is not the one the case is made
+  for. A test of `protocol/src/testing.rs` does the same comparison.
+- Origin: written by the test `write_the_hybrid_cases_of_the_test_vectors` of
+  `protocol/src/testing.rs`, which runs only when it is named
+  (`cargo test -p credential-enclave-protocol --lib -- --ignored write_the_hybrid_cases_of_the_test_vectors`).
+  After that run `protocol/vectors.json` is written anew as well.
+- License: the license of this repository (Apache License 2.0).

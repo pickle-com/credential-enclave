@@ -46,8 +46,8 @@ The host program makes these calls, and every role takes them:
 | Call | Module | What the node does |
 | --- | --- | --- |
 | `GET /v4/health` | `api/health.rs` | states its identifier, its release, its env and role, whether it booted, is ready and is closing, and its counts. Nothing of an account is in the answer |
-| `POST /v4/boot` | `api/boot.rs` | takes its boot values once: the env, the role, the log store and the number of calls it handles at once. It writes its binding (the two public keys of the key pairs it made when its process started, and those values) and has its Nitro Secure Module make the attestation document with that binding |
-| `GET /v4/attestation` | `api/attestation.rs` | returns that attestation document |
+| `POST /v4/boot` | `api/boot.rs` | takes its boot values once: the env, the role, the log store and the number of calls it handles at once. It writes its binding (the signing public key and the sealing public key of the key pairs it made when its process started, the SHA-256 of its hybrid sealing public key, and those values) and has its Nitro Secure Module make the attestation document with that binding |
+| `GET /v4/attestation` | `api/attestation.rs` | returns that attestation document and its hybrid sealing public key, which is too long for the binding |
 | `POST /v4/close` | `api/close.rs` | begins its planned end: it takes no new call that uses a credential and no new authorization, and finishes the ones in progress |
 
 The backend makes these calls about delegations and records, and every role takes them:
@@ -56,10 +56,10 @@ The backend makes these calls about delegations and records, and every role take
 | --- | --- | --- |
 | `POST /v4/log-store/credentials` | `api/credentials.rs` | takes the credentials its requests to the log store are signed with (the host program sends them). They are values of the operator and give access to the buckets only |
 | `POST /v4/challenge` | `api/challenge.rs` | gives out a fresh challenge for one command |
-| `POST /v4/commands` | `api/commands.rs` | takes the commands of a device (`renew`, `set`, `off`, `deposit`) and answers each with a reply it signs. Only a command sealed to this node, signed with the account signing key and carrying a challenge of this node is taken, once |
+| `POST /v4/commands` | `api/commands.rs` | takes the commands of a device (`renew`, `set`, `off`, `deposit`) and answers each with a reply it signs. Only a command sealed to this node, with the classical or the hybrid seal, signed with the account signing key and carrying a challenge of this node is taken, once |
 | `POST /v4/delegations/query` | `api/delegations.rs` | says for each key of an account whether its delegation is in the memory of this node |
 | `POST /v4/log/list` | `api/log_list.rs` | reads the names of the records of a key from the log store and signs the list, for a request the device signed |
-| `POST /v4/transfer/give`, `POST /v4/transfer/take` | `api/transfer.rs` | hands delegations to a node it verified, sealed to that node, and takes delegations from a node it verified |
+| `POST /v4/transfer/give`, `POST /v4/transfer/take` | `api/transfer.rs` | hands delegations to a node it verified, sealed to that node (with the hybrid seal when the binding of that node states a hybrid sealing key), and takes delegations from a node it verified, under either seal |
 | `POST /v4/fill/complete` | `api/transfer.rs` | is told that it took over the delegations of its accounts, and from then on is ready |
 | `POST /v4/vault/discard` | `vault/discard.rs` | drops a one-time value from its memory |
 
@@ -125,7 +125,8 @@ POST /v4/boot
      -> {"node":"<node>","binding":"<b64u of the binding>"}
 
 GET  /v4/attestation
-     -> {"v":4,"platform":"nitro","node":"<node>","release":"v3.0.0","document":"<b64u of the document>"}
+     -> {"v":4,"platform":"nitro","node":"<node>","release":"v3.0.0","document":"<b64u of the document>",
+         "seal_hybrid":"<b64u of the hybrid sealing public key, 1,216 bytes>"}
 
 POST /v4/log-store/credentials
      {"access_key_id":"...","secret_access_key":"...","session_token":"...","expires_ms":0}
@@ -207,6 +208,8 @@ POST /v4/vault/release
      {"user_id":"...","one_time":{"key_id":"...","id":"..."},"field":"value","origin":"tel:+8215881234",
       "seal_to":"<b64u of 32 bytes>","context":"..."}
      -> {"sealed":{"enc":"<b64u of 32 bytes>","ct":"<b64u>"},"log_item":"..."}
+     each of them with "seal_to_hybrid":"<b64u of 1,216 bytes>" beside "seal_to"
+     -> {"sealed":{"enc":"<b64u of 1,120 bytes>","ct":"<b64u>","kem":"mlkem768-x25519"},"log_item":"..."}
 
 POST /v4/vault/discard
      {"user_id":"...","key_id":"...","ids":["..."],"context":"..."}
@@ -216,6 +219,20 @@ POST /v4/vault/discard
 `public` in an answer of the OAuth calls holds the parts of the token response the provider
 definitions name as public (the granted scope, the lifetime of the access token and the like).
 The tokens themselves are in `record`, encrypted.
+
+`seal_hybrid` of the answer of `attestation` goes into the verification material of the node
+([protocol.md](protocol.md)): a verifier believes it because its SHA-256 is the value the
+binding states.
+
+`seal_to` of `vault/release` is required in every call. `seal_to_hybrid` is the X-Wing public
+key of a caller that makes hybrid seals: a call that names it gets its value under the hybrid
+seal to that key, and a call without it, or with `null` in its place, under the classical seal
+to `seal_to`. A `seal_to_hybrid` of any other value has to be the base64url of 1,216 bytes a
+hybrid seal can be made for: a call whose value is not is `invalid_request`.
+
+The envelope of `transfer/give` holds at most 1,000 delegations, and no more than fit into one
+request of `transfer/take` beside the verification material: about 200 when each leaves with
+its log sealer. `next` names where the caller goes on.
 
 **Calls with a frame.** `forward`, `forward/batch` and the mail calls carry a body of bytes
 beside their JSON, in a frame:
@@ -295,19 +312,21 @@ are:
   seed. The types of every answer are in `enclave/src/api/responses.rs`, and the type that
   holds a secret cannot be serialized.
 - **Removal does not wait.** When the user turns a delegation off, the node drops the user key
-  before the record of that event is confirmed. A value is never kept longer in order to
-  record that it was dropped.
+  before the record of that event is confirmed. The user key is never kept longer in order to
+  record that it was dropped. The log sealer of the delegation seals that record and is gone
+  when the command ends: it opens contents of the credential log of the key and no credential
+  ([protocol.md](protocol.md)).
 
 ## What the source is written to show
 
 A reader should be able to check that a secret leaves a node only by the cases the design
 names. The source keeps to these rules for that:
 
-- A secret (a user key, a log name key, a private key of the node, the plaintext of a
-  credential, a PKCE secret) lives in the type `Secret` or `NodeKeys` of `protocol/src/secret.rs`.
-  The types cannot be serialized or formatted, print a fixed text in debug output, and are
-  overwritten with zeros when dropped. `NodeKeys` offers the operations that use the two
-  private keys of a node and no function that returns them.
+- A secret (a user key, a log name key, the body secret of a log sealer, a private key of the
+  node, the plaintext of a credential, a PKCE secret) lives in the type `Secret` or `NodeKeys`
+  of `protocol/src/secret.rs`. The types cannot be serialized or formatted, print a fixed text
+  in debug output, and are overwritten with zeros when dropped. `NodeKeys` offers the
+  operations that use the three private keys of a node and no function that returns them.
 - The bytes of a secret are read through the method `expose_secret` only. Every function that
   calls it is listed in `egress/secret-access.tsv` with what it does with what it read: one of
   the cases a secret leaves a node by, or a computation inside the node. `scripts/secret-access.sh

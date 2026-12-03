@@ -1042,11 +1042,17 @@ pub fn verification_cases() -> Value {
         "form",
     );
 
-    // The node.
+    // The node. The nodes of these cases state no hybrid sealing key: the cases of a node that
+    // states one are those of `hybrid_verification_cases`.
     let log = LogStore::new("pickle-credential-log", "us-west-2", "000000000000", 32).unwrap();
-    let keys = crate::keys::NodeKeys::from_random(&[0x11; 32], &[0x22; 32]);
-    let bound =
-        |env: Env, role: Role, log: &LogStore| Binding::of(&keys, env, role, log).to_bytes();
+    let keys = crate::keys::NodeKeys::from_random(&[0x11; 32], &[0x22; 32], &[0x23; 32]);
+    let bound = |env: Env, role: Role, log: &LogStore| {
+        let binding = Binding {
+            seal_hybrid_hash: None,
+            ..Binding::of(&keys, env, role, log)
+        };
+        binding.to_bytes()
+    };
     let material = |binding: &[u8], pcrs: &[[u8; 48]; 3]| {
         json!({
             "document": b64u(&nitro_document(&releases.nitro, binding, pcrs)),
@@ -1136,25 +1142,109 @@ pub fn verification_cases() -> Value {
     );
 
     json!({
-        "trust": {
-            "nitro_roots": [b64u(&releases.nitro.root)],
-            "certificate_authorities": [{
-                "root": b64u(&releases.root_der),
-                "intermediate": b64u(&releases.intermediate_der),
-            }],
-            "transparency_logs": [b64u(&releases.log_spki)],
-            "repository": {
-                "address": repository().address,
-                "id": repository().id,
-                "owner_id": repository().owner_id,
-            },
-            "operator_keys": [{
-                "key": releases.operator_key_id(),
-                "public": b64u(releases.operator_key.public_key().as_ref()),
-            }],
-        },
+        "trust": trust_value(&releases),
         "proofs": proofs,
         "operator_signatures": signatures,
+        "nodes": nodes,
+    })
+}
+
+/// The trust of `releases` as a file of cases names it.
+fn trust_value(releases: &Releases) -> Value {
+    json!({
+        "nitro_roots": [b64u(&releases.nitro.root)],
+        "certificate_authorities": [{
+            "root": b64u(&releases.root_der),
+            "intermediate": b64u(&releases.intermediate_der),
+        }],
+        "transparency_logs": [b64u(&releases.log_spki)],
+        "repository": {
+            "address": repository().address,
+            "id": repository().id,
+            "owner_id": repository().owner_id,
+        },
+        "operator_keys": [{
+            "key": releases.operator_key_id(),
+            "public": b64u(releases.operator_key.public_key().as_ref()),
+        }],
+    })
+}
+
+/// The file the cases of the rule of the hybrid sealing key are kept in: the generator of the
+/// test vectors reads it.
+const HYBRID_CASES_FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/verification-cases-hybrid.json"
+);
+
+/// The cases of the verification of a node whose binding states a hybrid sealing key, as the
+/// file of these cases holds them: the trust they are verified with, and for each case its
+/// material, the verdict it is made for (`condition`, as in [`verification_cases`]) and
+/// `seal_hybrid`, the hybrid sealing key the verification returns for a node that passes, null
+/// when it returns none.
+pub fn hybrid_verification_cases() -> Value {
+    use crate::binding::{Binding, LogStore, Role};
+    use crate::release::{read_statement, ReleaseKind};
+
+    let releases = Releases::new();
+    let node = node_statement("v3.0.0", &PCRS);
+    let stated = read_statement(&node, ReleaseKind::Node).unwrap();
+    let log = LogStore::new("pickle-credential-log", "us-west-2", "000000000000", 32).unwrap();
+    let keys = crate::keys::NodeKeys::from_random(&[0x11; 32], &[0x22; 32], &[0x23; 32]);
+    let seal_hybrid = keys.seal_hybrid_public();
+    let other = crate::seal::HybridPrivate::from_seed(&[0x24; 32]).public();
+    let with_hash = Binding::of(&keys, Env::Prod, Role::Call, &log);
+    let without_hash = Binding {
+        seal_hybrid_hash: None,
+        ..with_hash.clone()
+    };
+    let material = |binding: &Binding, seal_hybrid: Option<Value>| {
+        let mut material = json!({
+            "document": b64u(&nitro_document(&releases.nitro, &binding.to_bytes(), &PCRS)),
+            "proof": releases.proof(&node),
+            "operator_signature": releases.operator_signature(&stated, Env::Prod),
+        });
+        if let Some(seal_hybrid) = seal_hybrid {
+            material["seal_hybrid"] = seal_hybrid;
+        }
+        material
+    };
+    let mut nodes: Vec<Value> = Vec::new();
+    let mut verified = |name: &str, material: Value, condition: &str, returned: Option<&[u8]>| {
+        nodes.push(json!({
+            "name": name,
+            "verifier": {"env": "prod", "log": log.to_value(), "format": 4, "local": false},
+            "material": material,
+            "condition": condition,
+            "seal_hybrid": returned.map(b64u),
+        }));
+    };
+    verified(
+        "a node with the hybrid sealing key its binding states",
+        material(&with_hash, Some(json!(b64u(&seal_hybrid)))),
+        "",
+        Some(&seal_hybrid),
+    );
+    verified(
+        "attestation: no hybrid sealing key for a binding that states one",
+        material(&with_hash, None),
+        "attestation",
+        None,
+    );
+    verified(
+        "attestation: the hybrid sealing key of another node",
+        material(&with_hash, Some(json!(b64u(&other)))),
+        "attestation",
+        None,
+    );
+    verified(
+        "a node whose binding states no hybrid sealing key, with a key in its material",
+        material(&without_hash, Some(json!(b64u(&seal_hybrid)))),
+        "",
+        None,
+    );
+    json!({
+        "trust": trust_value(&releases),
         "nodes": nodes,
     })
 }
@@ -1192,11 +1282,9 @@ fn trust_of_cases(cases: &Value) -> Trust {
 
 /// Asserts that every case of `cases` gets the verdict it is made for.
 fn assert_verdicts(cases: &Value) {
-    use crate::binding::LogStore;
     use crate::release::{
         read_statement, verify_operator_signature, verify_proof, ApprovalError, ReleaseKind,
     };
-    use crate::verification::{verify_node, Verifier};
 
     let trust = trust_of_cases(cases);
     for case in cases["proofs"].as_array().unwrap() {
@@ -1227,17 +1315,28 @@ fn assert_verdicts(cases: &Value) {
         };
         assert_eq!(error, case["error"].as_str().unwrap(), "{}", case["name"]);
     }
+    assert_node_verdicts(cases, &trust);
+}
+
+/// Asserts that every node of `cases` gets the verdict it is made for and, for a case that
+/// states `seal_hybrid`, that the verification returns that hybrid sealing key.
+fn assert_node_verdicts(cases: &Value, trust: &Trust) {
+    use crate::binding::LogStore;
+    use crate::verification::{verify_node, Verifier};
+
     for case in cases["nodes"].as_array().unwrap() {
         let verifier = &case["verifier"];
         let log = LogStore::from_value(&verifier["log"]).unwrap();
         let verifier = Verifier {
-            trust: &trust,
+            trust,
             env: Env::parse(verifier["env"].as_str().unwrap()).unwrap(),
             log: &log,
             format: verifier["format"].as_u64().unwrap(),
             local: verifier["local"].as_bool().unwrap(),
         };
-        let condition = verify_node(&case["material"], &verifier)
+        let verdict = verify_node(&case["material"], &verifier);
+        let condition = verdict
+            .as_ref()
             .map_or_else(|unverified| unverified.condition(), |_| "");
         assert_eq!(
             condition,
@@ -1245,18 +1344,29 @@ fn assert_verdicts(cases: &Value) {
             "{}",
             case["name"]
         );
+        if let Some(stated) = case.get("seal_hybrid") {
+            let returned = verdict
+                .ok()
+                .and_then(|node| node.seal_hybrid().map(|key| b64u(key)));
+            assert_eq!(json!(returned), *stated, "{}", case["name"]);
+        }
     }
 }
 
 #[test]
 fn the_cases_of_the_test_vectors_have_the_verdicts_they_are_made_for() {
     assert_verdicts(&verification_cases());
+    let hybrid = hybrid_verification_cases();
+    assert_node_verdicts(&hybrid, &trust_of_cases(&hybrid));
 }
 
 #[test]
 fn the_committed_cases_of_the_test_vectors_have_the_verdicts_they_are_made_for() {
     let committed = std::fs::read(CASES_FILE).unwrap();
     assert_verdicts(&serde_json::from_slice(&committed).unwrap());
+    let committed = std::fs::read(HYBRID_CASES_FILE).unwrap();
+    let hybrid: Value = serde_json::from_slice(&committed).unwrap();
+    assert_node_verdicts(&hybrid, &trust_of_cases(&hybrid));
 }
 
 /// Writes the file of the cases anew. The signatures inside it are made with fresh random
@@ -1270,4 +1380,17 @@ fn write_the_cases_of_the_test_vectors() {
     let mut text = serde_json::to_string_pretty(&cases).unwrap();
     text.push('\n');
     std::fs::write(CASES_FILE, text).unwrap();
+}
+
+/// Writes the file of the cases of the rule of the hybrid sealing key anew. As for the file of
+/// the other cases, every run writes other bytes, and the generator of the test vectors reads
+/// the committed file.
+#[test]
+#[ignore = "writes protocol/tests/fixtures/verification-cases-hybrid.json anew"]
+fn write_the_hybrid_cases_of_the_test_vectors() {
+    let cases = hybrid_verification_cases();
+    assert_node_verdicts(&cases, &trust_of_cases(&cases));
+    let mut text = serde_json::to_string_pretty(&cases).unwrap();
+    text.push('\n');
+    std::fs::write(HYBRID_CASES_FILE, text).unwrap();
 }

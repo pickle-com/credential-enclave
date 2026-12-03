@@ -2,9 +2,11 @@
 //! node began to answer `health`.
 //!
 //! The values are the env, the role, the log store and the slots. The node makes its binding
-//! from them and asks the platform for its attestation document over that binding. A node
-//! takes its boot values once: its env, its role and its log store do not change while it
-//! runs, so what a verifier read in its binding holds for as long as it lives.
+//! from them and asks the platform for its attestation document over that binding. The binding
+//! states the two public keys of the node that fit into it and the SHA-256 of its hybrid
+//! sealing public key. A node takes its boot values once: its env, its role and its log store
+//! do not change while it runs, so what a verifier read in its binding holds for as long as it
+//! lives.
 
 use std::sync::Arc;
 
@@ -85,6 +87,7 @@ async fn booted(node: &Node, request: Request) -> Result<Response, ApiError> {
                 binding,
                 binding_bytes,
                 document,
+                seal_hybrid: b64u(&node.keys.seal_hybrid_public()),
             })
         }
     };

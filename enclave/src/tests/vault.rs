@@ -830,3 +830,59 @@ async fn a_node_of_the_reserve_role_opens_and_makes_no_record() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_value_is_sealed_to_the_hybrid_key_of_a_caller_that_names_one() {
+    let (harness, device) = call_node().await;
+    let password = device.record(
+        1,
+        Kind::VaultPassword,
+        "vault",
+        &json!({"value": "hunter2-pw"}),
+    );
+    let id = password["id"].as_str().unwrap();
+    let origin = "https://login.example.com";
+    // A caller that names `seal_to` only gets the classical seal: `sealed` states no KEM.
+    let request = release(&device, json!({"record": password}), "password", origin);
+    let answer = harness.post("/v4/vault/release", request.clone()).await;
+    let sealed = answer.json()["sealed"].clone();
+    assert_eq!(
+        sealed.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["enc", "ct"]
+    );
+
+    // A caller that names a hybrid key as well gets the value under the hybrid seal, for the
+    // account, the record, the field and the origin of the call.
+    let caller = Receiver::from_random_hybrid(&[9u8; 32], &[10u8; 32]);
+    let mut hybrid = request.clone();
+    hybrid["seal_to_hybrid"] = json!(caller.seal_to_hybrid().unwrap());
+    let answer = harness.post("/v4/vault/release", hybrid.clone()).await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    let sealed: SealedValue = serde_json::from_value(answer.json()["sealed"].clone()).unwrap();
+    assert_eq!(sealed.kem.as_deref(), Some("mlkem768-x25519"));
+    let open = |origin: &str| caller.open(&device.user_id, id, "password", origin, &sealed);
+    assert_eq!(open(origin).unwrap().as_slice(), b"hunter2-pw");
+    assert!(open("https://evil.example").is_err());
+    // The X25519 private key of the caller alone does not open it.
+    assert!(receiver()
+        .open(&device.user_id, id, "password", origin, &sealed)
+        .is_err());
+
+    // A `seal_to_hybrid` that is no key a hybrid seal can be made for: nothing reaches the
+    // log store, and no value leaves under the classical seal in its place.
+    let stored = harness.log.written().len();
+    for key in [
+        json!(b64u(&[1u8; 32])),
+        json!(b64u(&[0xffu8; 1216])),
+        json!(7),
+    ] {
+        hybrid["seal_to_hybrid"] = key;
+        let answer = harness.post("/v4/vault/release", hybrid.clone()).await;
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (400, "invalid_request")
+        );
+        assert!(answer.json().get("sealed").is_none());
+    }
+    assert_eq!(harness.log.written().len(), stored);
+}

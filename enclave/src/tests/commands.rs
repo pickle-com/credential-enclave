@@ -6,10 +6,15 @@ use std::time::Duration;
 
 use credential_enclave_protocol::binding::LogStore;
 use credential_enclave_protocol::command::{renew_payload, set_payload};
+use credential_enclave_protocol::encoding::{b64u, b64u_decode, to_json};
+use credential_enclave_protocol::keys::AccountKeys;
 use credential_enclave_protocol::log::{open_body, setting_name, Setting};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
-use crate::testing::{Device, Harness, Mode, LOG_ACCOUNT, LOG_BUCKETS, LOG_NAME, LOG_REGION};
+use crate::testing::{
+    hybrid_enc, Device, Harness, Mode, LOG_ACCOUNT, LOG_BUCKETS, LOG_NAME, LOG_REGION,
+};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -86,7 +91,7 @@ async fn a_set_command_records_the_setting_before_the_node_keeps_the_user_key() 
     let settings = device.settings(&harness);
     assert_eq!(settings.len(), 1);
     assert_eq!(settings[0].setting, Setting::on(7, 30));
-    let events = open_body(device.keys.log_private(), &written[0].body).unwrap();
+    let events = open_body(&device.keys, &written[0].body).unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["t"], "setting");
     assert_eq!(events[0]["cause"], "set");
@@ -557,7 +562,7 @@ async fn a_renew_command_writes_a_setting_the_hashed_bucket_does_not_state_there
     let writes = harness.log.writes_of(&key_id);
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].bucket, hashed);
-    let events = open_body(device.keys.log_private(), &writes[0].body).unwrap();
+    let events = open_body(&device.keys, &writes[0].body).unwrap();
     assert_eq!(
         (&events[0]["t"], &events[0]["cause"], &events[0]["gen"]),
         (&json!("setting"), &json!("renew"), &json!(7))
@@ -596,4 +601,201 @@ async fn an_off_in_the_numbered_bucket_alone_ends_the_delegation_of_a_renew_comm
     assert_eq!(reply.setting, Some(Setting::off(first.gen + 1)));
     assert_eq!(reply.deadline_ms, 0);
     assert!(!present(&harness, &device).await.0);
+}
+
+/// The content of the record the node of `harness` wrote last for the key of `device`.
+fn last_content(harness: &Harness, device: &Device) -> Vec<u8> {
+    let written = harness.log.written_of(&device.key_id());
+    written.last().unwrap().body.clone()
+}
+
+#[tokio::test]
+async fn a_node_seals_the_records_of_a_key_in_the_hybrid_form_once_a_command_states_the_hybrid_log_key(
+) {
+    let harness = Harness::start().await;
+    // The secure program of a release without the hybrid form: its envelope is sealed to the
+    // sealing key of the binding and states no KEM, and the node seals the contents of the
+    // records of its key to the log decryption public key.
+    let earlier = Device::new("user-1", 1);
+    let envelope = earlier
+        .sealed(&harness, |to| set_payload(&earlier.keys, to, None, 30, 7))
+        .await;
+    assert!(envelope.get("kem").is_none());
+    let reply = earlier.deliver(&harness, envelope).await.unwrap();
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(hybrid_enc(&last_content(&harness, &earlier)), None);
+    assert_eq!(hybrid_enc(&earlier.use_once(&harness).await), None);
+
+    // The program of the same key once it knows the hybrid form: the envelope of its renew
+    // command is sealed to the hybrid sealing key of the node and states the KEM, and the
+    // command states the hybrid log public key of the account. From then on the node seals
+    // the contents of the records of the key in their hybrid form, with one sealer: every
+    // content carries the same `enc`, and the device opens each of them.
+    let device = Device::hybrid("user-1", 1);
+    let envelope = device
+        .sealed(&harness, |to| renew_payload(&device.keys, to))
+        .await;
+    assert_eq!(envelope["kem"], "mlkem768-x25519");
+    let enc = b64u_decode(envelope["enc"].as_str().unwrap()).unwrap();
+    assert_eq!(enc.len(), 1120);
+    let reply = device.deliver(&harness, envelope).await.unwrap();
+    assert!(reply.ok, "{}", reply.code);
+    let first = device.use_once(&harness).await;
+    let enc = hybrid_enc(&first).unwrap();
+    assert_eq!(open_body(&device.keys, &first).unwrap().len(), 1);
+    assert_eq!(
+        hybrid_enc(&device.use_once(&harness).await),
+        Some(enc.clone())
+    );
+    // A command that states no hybrid log public key leaves the sealer of the delegation in
+    // place.
+    assert!(earlier.renew(&harness).await.ok);
+    assert_eq!(hybrid_enc(&earlier.use_once(&harness).await), Some(enc));
+    assert_eq!(device.events(&harness).len(), 4);
+
+    // A set command that states the hybrid log public key: its own record is the first
+    // content of the sealer the delegation gets.
+    let fresh = Device::hybrid("user-2", 2);
+    fresh.delegate(&harness).await;
+    let recorded = last_content(&harness, &fresh);
+    let events = open_body(&fresh.keys, &recorded).unwrap();
+    assert_eq!(
+        (&events[0]["t"], &events[0]["cause"]),
+        (&json!("setting"), &json!("set"))
+    );
+    assert_eq!(
+        hybrid_enc(&fresh.use_once(&harness).await),
+        Some(hybrid_enc(&recorded).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn a_node_makes_a_new_log_sealer_after_128_contents_and_for_another_log_key() {
+    let harness = Harness::start().await;
+    let device = Device::hybrid("user-1", 1);
+    device.delegate(&harness).await;
+    // The record of the set command is the first content of the sealer, and 126 uses of the
+    // delegation follow: 127 contents.
+    let first = hybrid_enc(&last_content(&harness, &device)).unwrap();
+    for _ in 0..126 {
+        device.use_once(&harness).await;
+    }
+    // A renew command leaves a sealer of fewer than 128 contents in place.
+    assert!(device.renew(&harness).await.ok);
+    assert_eq!(
+        hybrid_enc(&device.use_once(&harness).await),
+        Some(first.clone())
+    );
+    // 128 contents. A renew command that states no hybrid log public key leaves the sealer in
+    // place, and the next one that states it gets a new sealer.
+    assert!(Device::new("user-1", 1).renew(&harness).await.ok);
+    assert_eq!(
+        hybrid_enc(&device.use_once(&harness).await),
+        Some(first.clone())
+    );
+    assert!(device.renew(&harness).await.ok);
+    let second = hybrid_enc(&device.use_once(&harness).await).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(device.events(&harness).len(), 129);
+
+    // A command of the same key that states another log decryption public key: the sealer of
+    // the delegation was made for the log keys of the commands before, so the node makes one
+    // for the hybrid log public key of this command.
+    let other = AccountKeys::derive(&[9; 32]);
+    let reply = device
+        .command(&harness, |to| {
+            let mut command: Value =
+                serde_json::from_slice(&renew_payload(&device.keys, to)).unwrap();
+            command["log_pk"] = json!(b64u(&other.log_pk()));
+            command["log_hybrid_pk"] = json!(b64u(&other.log_hybrid_pk()));
+            Zeroizing::new(to_json(&command))
+        })
+        .await
+        .unwrap();
+    assert!(reply.ok, "{}", reply.code);
+    let third = device.use_once(&harness).await;
+    assert!(hybrid_enc(&third).is_some_and(|enc| enc != second));
+    assert_eq!(open_body(&other, &third).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_record_of_an_off_command_is_sealed_with_the_log_sealer_of_the_command() {
+    let harness = Harness::start().await;
+    // The node holds a delegation with a log sealer: the off command erases both, and its
+    // record is sealed with that sealer, also when the command states no hybrid log public
+    // key.
+    let device = Device::hybrid("user-1", 1);
+    device.delegate(&harness).await;
+    let enc = hybrid_enc(&last_content(&harness, &device)).unwrap();
+    assert!(Device::new("user-1", 1).off(&harness).await.ok);
+    let recorded = last_content(&harness, &device);
+    assert_eq!(hybrid_enc(&recorded), Some(enc.clone()));
+    let events = open_body(&device.keys, &recorded).unwrap();
+    assert_eq!(
+        (&events[0]["t"], &events[0]["cause"], &events[0]["state"]),
+        (&json!("setting"), &json!("off"), &json!("off"))
+    );
+    // The sealer is gone with the delegation: the delegation the user turns on again gets a
+    // new one.
+    device.delegate_again(&harness).await;
+    let again = hybrid_enc(&last_content(&harness, &device)).unwrap();
+    assert_ne!(again, enc);
+
+    // The node holds a delegation without a log sealer, and the off command states the hybrid
+    // log public key: the node seals the record with a sealer it makes for it.
+    let upgraded = Device::new("user-2", 2);
+    upgraded.delegate(&harness).await;
+    assert_eq!(hybrid_enc(&last_content(&harness, &upgraded)), None);
+    let upgraded = Device::hybrid("user-2", 2);
+    assert!(upgraded.off(&harness).await.ok);
+    let recorded = last_content(&harness, &upgraded);
+    assert!(hybrid_enc(&recorded).is_some());
+    assert_eq!(
+        open_body(&upgraded.keys, &recorded).unwrap()[0]["cause"],
+        "off"
+    );
+
+    // The node holds no delegation of the key: the record of a command that states the
+    // hybrid log public key has the hybrid form, and the record of one that does not is
+    // sealed to the log decryption public key.
+    let absent = Device::hybrid("user-3", 3);
+    assert!(absent.off(&harness).await.ok);
+    assert!(hybrid_enc(&last_content(&harness, &absent)).is_some());
+    let classical = Device::new("user-4", 4);
+    assert!(classical.off(&harness).await.ok);
+    let recorded = last_content(&harness, &classical);
+    assert_eq!(hybrid_enc(&recorded), None);
+    assert_eq!(
+        open_body(&classical.keys, &recorded).unwrap()[0]["cause"],
+        "off"
+    );
+}
+
+#[tokio::test]
+async fn an_envelope_that_states_another_kem_is_no_envelope_of_a_command() {
+    let harness = Harness::start().await;
+    let device = Device::hybrid("user-1", 1);
+    let envelope = device
+        .sealed(&harness, |to| renew_payload(&device.keys, to))
+        .await;
+    for kem in [json!("x25519"), Value::Null] {
+        let mut other = envelope.clone();
+        other["kem"] = kem;
+        let answer = device.deliver(&harness, other).await.unwrap_err();
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (400, "invalid_request")
+        );
+    }
+    // Without `kem` the envelope is read as the classical seal, which it is not.
+    let mut unnamed = envelope.clone();
+    unnamed.as_object_mut().unwrap().remove("kem");
+    let answer = device.deliver(&harness, unnamed).await.unwrap_err();
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (400, "open_failed")
+    );
+    // None of them used the challenge: the envelope as the device made it is taken.
+    let reply = device.deliver(&harness, envelope).await.unwrap();
+    assert!(reply.ok, "{}", reply.code);
 }

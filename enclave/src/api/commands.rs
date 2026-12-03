@@ -24,6 +24,11 @@
 //! status 200 and a reply the node signs, which carries the outcome: the operator domain
 //! cannot make up the answer of a node, and the device learns from it whether its change was
 //! recorded.
+//!
+//! The envelope of a command is sealed to one of the two sealing keys of the node, and the
+//! node opens both forms (check 2). A renew, set or off command of a program that knows the
+//! hybrid form states the hybrid log public key of the account: with it the node seals the
+//! contents of the records of the key in their hybrid form ([`log_sealer_of`]).
 
 use std::sync::Arc;
 
@@ -32,15 +37,18 @@ use axum::response::Response;
 use credential_enclave_protocol::command::{open_command, reply, Action, OpenedCommand, Reply};
 use credential_enclave_protocol::encoding::b64u_decode_array;
 use credential_enclave_protocol::keys::name_key;
-use credential_enclave_protocol::log::{top_setting, Setting};
+use credential_enclave_protocol::log::{top_setting, LogSealer, Setting};
+use credential_enclave_protocol::seal::{HYBRID_ESEED_BYTES, HYBRID_PUBLIC_BYTES};
 use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::{limits, ProtocolError};
 
 use super::responses::Commanded;
 use super::{json_ok, respond, ApiError, JsonBody};
 use crate::limits::KEY_SETTING_RECORDS;
-use crate::state::{count, AccountFull, Boot, Incoming, Node, DAY_MS};
-use crate::store::{self, Buckets};
+use crate::state::{
+    count, AccountFull, Boot, HeldLogSealer, Incoming, Node, DAY_MS, LOG_SEALER_CONTENTS,
+};
+use crate::store::{self, BodySeal, Buckets};
 use crate::vault;
 
 pub async fn commands(State(node): State<Arc<Node>>, request: Request) -> Response {
@@ -156,52 +164,120 @@ async fn handled(
         return Outcome::failed(ProtocolError::Closing);
     }
     match &command.action {
-        Action::Renew { log_pk, user_key } => {
-            renew(node, boot, opened, key_id, log_pk, user_key).await
+        Action::Renew {
+            log_pk,
+            log_hybrid_pk,
+            user_key,
+        } => {
+            let log = LogKeys {
+                log_pk,
+                log_hybrid_pk: log_hybrid_pk.as_deref(),
+            };
+            renew(node, boot, opened, key_id, log, user_key).await
         }
         Action::Set {
             log_pk,
+            log_hybrid_pk,
             user_key,
             seen,
             days,
             first_gen,
         } => {
+            let log = LogKeys {
+                log_pk,
+                log_hybrid_pk: log_hybrid_pk.as_deref(),
+            };
             let change = Change {
                 seen: *seen,
                 days: *days,
                 first_gen: *first_gen,
             };
-            set(node, boot, opened, key_id, log_pk, user_key, &change).await
+            set(node, boot, opened, key_id, log, user_key, &change).await
         }
         Action::Off {
             log_pk,
+            log_hybrid_pk,
             name_key,
             first_gen,
-        } => off(node, boot, opened, key_id, log_pk, name_key, *first_gen).await,
+        } => {
+            let log = LogKeys {
+                log_pk,
+                log_hybrid_pk: log_hybrid_pk.as_deref(),
+            };
+            off(node, boot, opened, key_id, log, name_key, *first_gen).await
+        }
         Action::Deposit { one_time } => {
             vault::one_time::deposit(node, boot, opened, key_id, one_time).await
         }
     }
 }
 
+/// The log keys a renew, set or off command states: the log decryption public key of the
+/// account and, in a command of a program that knows the hybrid form, the hybrid log public
+/// key of the account.
+#[derive(Clone, Copy)]
+struct LogKeys<'a> {
+    log_pk: &'a [u8; 32],
+    log_hybrid_pk: Option<&'a [u8; HYBRID_PUBLIC_BYTES]>,
+}
+
+/// The log sealer of a renew, set or off command: what the node seals the contents of the
+/// records the command writes with, and what a renew command or a set command leaves with the
+/// delegation it puts in place. `held` is the log sealer of the delegation of the key the
+/// node holds, with the log decryption public key of that delegation.
+///
+/// - A command that states the hybrid log public key of the account: the held sealer, when
+///   the log decryption public key of its delegation is the one of the command and the node
+///   sealed fewer than [`LOG_SEALER_CONTENTS`] contents with it. Otherwise a sealer the node
+///   makes from the key of the command.
+/// - A command that does not state it: the held sealer, when the node holds one. A program
+///   that does not know the hybrid form leaves the sealer of a delegation in place.
+///
+/// Without a log sealer the node seals the contents of the records of the command to the log
+/// decryption public key of the command.
+fn log_sealer_of(
+    node: &Node,
+    held: Option<(Arc<HeldLogSealer>, [u8; 32])>,
+    log: LogKeys<'_>,
+) -> Result<Option<Arc<HeldLogSealer>>, ProtocolError> {
+    let Some(log_hybrid_pk) = log.log_hybrid_pk else {
+        return Ok(held.map(|(log_sealer, _)| log_sealer));
+    };
+    if let Some((log_sealer, log_pk)) = held {
+        if log_pk == *log.log_pk && log_sealer.sealed() < LOG_SEALER_CONTENTS {
+            return Ok(Some(log_sealer));
+        }
+    }
+    let eseed =
+        Secret::<[u8; HYBRID_ESEED_BYTES]>::try_from_fn(|bytes| node.platform.fill_random(bytes))
+            .map_err(|_| ProtocolError::Internal)?;
+    let log_sealer = LogSealer::new(log_hybrid_pk, eseed.expose_secret())?;
+    Ok(Some(HeldLogSealer::new(log_sealer)))
+}
+
 /// The delegation a renew command or a set command puts in place: the values of the command,
-/// the period of the setting, and the deadline that period gives from the node time.
+/// the log sealer of the command ([`log_sealer_of`]), the period of the setting, and the
+/// deadline that period gives from the node time.
 fn delegation_of(
+    node: &Node,
     opened: &OpenedCommand,
-    log_pk: &[u8; 32],
+    key_id: &str,
+    log: LogKeys<'_>,
     user_key: &Secret<[u8; 32]>,
     days: u8,
     now_ms: u64,
-) -> Incoming {
-    Incoming {
+) -> Result<Incoming, ProtocolError> {
+    let held = node.delegations.log_sealer(key_id, &opened.sign_pk, now_ms);
+    Ok(Incoming {
         user_id: opened.user_id.clone(),
         sign_pk: opened.sign_pk,
-        log_pk: *log_pk,
+        log_pk: *log.log_pk,
+        log_sealer: log_sealer_of(node, held, log)?,
         user_key: user_key.clone(),
         name_key: name_key(user_key),
         deadline_ms: now_ms.saturating_add(u64::from(days).saturating_mul(DAY_MS)),
         period_days: u64::from(days),
-    }
+    })
 }
 
 /// Puts the delegation of a command in place. A delegation of another key that was held
@@ -221,7 +297,7 @@ async fn renew(
     boot: &Boot,
     opened: &OpenedCommand,
     key_id: &str,
-    log_pk: &[u8; 32],
+    log: LogKeys<'_>,
     user_key: &Secret<[u8; 32]>,
 ) -> Outcome {
     // 1. The setting of the key. A node that could not read it keeps the delegation it holds.
@@ -236,9 +312,14 @@ async fn renew(
         node.erase(key_id, &opened.sign_pk);
         return Outcome::done(setting);
     };
-    // 3. The delegation.
+    // 3. The delegation, with the log sealer of the command.
     let now_ms = node.now_ms();
-    let incoming = delegation_of(opened, log_pk, user_key, current.setting.days, now_ms);
+    let days = current.setting.days;
+    let incoming = match delegation_of(node, opened, key_id, log, user_key, days, now_ms) {
+        Ok(incoming) => incoming,
+        Err(failure) => return Outcome::failed_after(failure, setting),
+    };
+    let (log_pk, log_sealer) = (incoming.log_pk, incoming.log_sealer.clone());
     if put(node, key_id, incoming).is_err() {
         return Outcome::failed_after(ProtocolError::AccountLimit, setting);
     }
@@ -256,14 +337,16 @@ async fn renew(
         false => read.lacking(&current.setting),
     };
     if !to.is_empty() {
-        let (node, key_id, log_pk) = (node.clone(), key_id.to_string(), *log_pk);
+        let (node, key_id) = (node.clone(), key_id.to_string());
         tokio::spawn(async move {
             if let Some(boot) = node.boot() {
                 let setting = current.setting;
-                store::write_setting(
-                    &node, boot, &key_id, &name_key, &log_pk, &setting, "renew", to,
-                )
-                .await;
+                let seal = BodySeal {
+                    log_pk: &log_pk,
+                    log_sealer: log_sealer.as_deref(),
+                };
+                store::write_setting(&node, boot, &key_id, &name_key, seal, &setting, "renew", to)
+                    .await;
             }
         });
     }
@@ -287,7 +370,7 @@ async fn set(
     boot: &Boot,
     opened: &OpenedCommand,
     key_id: &str,
-    log_pk: &[u8; 32],
+    log: LogKeys<'_>,
     user_key: &Secret<[u8; 32]>,
     change: &Change,
 ) -> Outcome {
@@ -312,15 +395,30 @@ async fn set(
         return Outcome::failed_after(ProtocolError::InvalidRequest, read);
     }
     let now_ms = node.now_ms();
-    let incoming = delegation_of(opened, log_pk, user_key, change.days, now_ms);
+    // The delegation the command puts in place, with the log sealer of the command: the
+    // record of the command is sealed with that sealer before the delegation is in place.
+    let delegation = || delegation_of(node, opened, key_id, log, user_key, change.days, now_ms);
     // 3. Another node of the assignment recorded the setting of the same act before. A bucket
     // of the key that holds no record of it gets one first: a write of that record to one of
     // the two buckets failed.
     if read == Some(target) {
+        let incoming = match delegation() {
+            Ok(incoming) => incoming,
+            Err(failure) => return Outcome::failed_after(failure, read),
+        };
         let to = records.lacking(&target);
         if !to.is_empty()
-            && !store::write_setting(node, boot, key_id, &name_key, log_pk, &target, "set", to)
-                .await
+            && !store::write_setting(
+                node,
+                boot,
+                key_id,
+                &name_key,
+                incoming.body_seal(),
+                &target,
+                "set",
+                to,
+            )
+            .await
         {
             return Outcome::failed_after(ProtocolError::LogStoreUnavailable, read);
         }
@@ -347,12 +445,16 @@ async fn set(
     {
         return Outcome::failed_after(ProtocolError::AccountLimit, read);
     }
+    let incoming = match delegation() {
+        Ok(incoming) => incoming,
+        Err(failure) => return Outcome::failed_after(failure, read),
+    };
     if !store::write_setting(
         node,
         boot,
         key_id,
         &name_key,
-        log_pk,
+        incoming.body_seal(),
         &target,
         "set",
         Buckets::BOTH,
@@ -371,16 +473,27 @@ async fn set(
 /// and records `off` whatever setting the device that made the command knew: an off that had
 /// a condition would leave a delegation on while the condition does not hold. A node that
 /// holds no delegation of the key records `off` as well.
+///
+/// The content of the record is sealed with the log sealer of the command ([`log_sealer_of`]):
+/// the sealer of the delegation the command erases, or one the node makes from the hybrid log
+/// public key of the command. The node keeps neither beyond this command: the delegation is
+/// gone with its sealer at once, and the sealer that seals the record is gone when the command
+/// ends. So the record of an off command has the hybrid form whenever the node held a log
+/// sealer of the key or the command states the hybrid log public key.
 async fn off(
     node: &Arc<Node>,
     boot: &Boot,
     opened: &OpenedCommand,
     key_id: &str,
-    log_pk: &[u8; 32],
+    log: LogKeys<'_>,
     name_key: &Secret<[u8; 32]>,
     first_gen: u64,
 ) -> Outcome {
-    // 1. The user key, and what the node keeps for the delegation.
+    // 1. The user key, and what the node keeps for the delegation. The log sealer of the
+    // delegation is taken first: it seals the record of this command.
+    let held = node
+        .delegations
+        .log_sealer(key_id, &opened.sign_pk, node.now_ms());
     node.erase(key_id, &opened.sign_pk);
     // 2. The setting of the key, read with the log name key of the command.
     let Some(read) = store::read_setting(node, boot, key_id, name_key, Buckets::BOTH).await else {
@@ -402,8 +515,16 @@ async fn off(
         },
     };
     // 4. The user key stays erased whatever the log store answers.
-    if !store::write_setting(node, boot, key_id, name_key, log_pk, &recorded, "off", to).await {
-        let setting = read.current().map(|current| current.setting);
+    let setting = read.current().map(|current| current.setting);
+    let log_sealer = match log_sealer_of(node, held, log) {
+        Ok(log_sealer) => log_sealer,
+        Err(failure) => return Outcome::failed_after(failure, setting),
+    };
+    let seal = BodySeal {
+        log_pk: log.log_pk,
+        log_sealer: log_sealer.as_deref(),
+    };
+    if !store::write_setting(node, boot, key_id, name_key, seal, &recorded, "off", to).await {
         return Outcome::failed_after(ProtocolError::LogStoreUnavailable, setting);
     }
     Outcome::done(Some(recorded))

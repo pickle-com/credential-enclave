@@ -36,17 +36,24 @@
 //! that points at an earlier record. So a device reads a record after the node that wrote it
 //! is gone.
 
+use std::fmt;
+
+use chacha20poly1305::aead::Aead;
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use x25519_dalek::StaticSecret;
+use zeroize::Zeroizing;
 
 use crate::encoding::{
     b64u, b64u_decode, b64u_decode_array, hex, to_json, verify_detached, Signed,
 };
-use crate::keys::{key_id, AccountKeys, NodeKeys};
-use crate::seal::{hpke_open, hpke_seal};
+use crate::keys::{hkdf_sha256, key_id, AccountKeys, NodeKeys};
+use crate::seal::{
+    hpke_open, hpke_receiver_export_hybrid, hpke_seal, hpke_sender_export_hybrid, HYBRID_ENC_BYTES,
+    HYBRID_ESEED_BYTES, HYBRID_PUBLIC_BYTES,
+};
 use crate::secret::Secret;
 use crate::{limits, purpose, ProtocolError, VERSION};
 
@@ -513,7 +520,19 @@ pub fn is_past_until(tail: &str, until_ms: u64) -> bool {
     until_ms != 0 && tail_time_ms(tail).is_some_and(|time_ms| time_ms < until_ms)
 }
 
-/// The content of a record: the events, encrypted for the log decryption key of the key.
+/// The plaintext of the content of a record: `UTF-8(JSON {"v":4,"events":[event, ...]})`. No
+/// event and more than 128 events are `internal`.
+fn body_plaintext(events: &[Value]) -> Result<Vec<u8>, ProtocolError> {
+    if !(1..=limits::RECORD_EVENTS).contains(&events.len()) {
+        return Err(ProtocolError::Internal);
+    }
+    Ok(to_json(
+        &serde_json::json!({"v": VERSION, "events": events}),
+    ))
+}
+
+/// The content of a record in its classical form: the events, encrypted for the log decryption
+/// key of the key.
 ///
 /// ```text
 /// plaintext = UTF-8(JSON {"v":4,"events":[event, ...]})
@@ -526,15 +545,14 @@ pub fn is_past_until(tail: &str, until_ms: u64) -> bool {
 /// fresh random bytes. No event, more than 128 events and a `log_pk` HPKE cannot seal to are
 /// `internal`, and a content of more than 1,048,576 bytes is `too_large`: a node does not
 /// write such a record.
+///
+/// A node writes this form for a key whose delegation has no log sealer ([`LogSealer`]).
 pub fn seal_body(
     log_pk: &[u8; 32],
     events: &[Value],
     random: &[u8; 32],
 ) -> Result<Vec<u8>, ProtocolError> {
-    if !(1..=limits::RECORD_EVENTS).contains(&events.len()) {
-        return Err(ProtocolError::Internal);
-    }
-    let plaintext = to_json(&serde_json::json!({"v": VERSION, "events": events}));
+    let plaintext = body_plaintext(events)?;
     let (enc, ct) = hpke_seal(
         log_pk,
         purpose::LOG_BODY.as_bytes(),
@@ -552,7 +570,157 @@ pub fn seal_body(
     Ok(body)
 }
 
-/// Opens the content of a record with the log decryption private key and returns its events.
+/// The bytes of the salt of the content of a record in its hybrid form.
+pub const BODY_SALT_BYTES: usize = 16;
+
+/// The bytes at the front of the content of a record in its hybrid form: 32 zero bytes. The
+/// content of the classical form begins with the 32 bytes of an X25519 public key, and no
+/// sender makes one that is all zero.
+const HYBRID_BODY_MARK: [u8; 32] = [0u8; 32];
+
+/// The cipher of the content of one record of a log sealer: ChaCha20-Poly1305 under the record
+/// key `HKDF-SHA256(ikm = body_secret, salt = salt, info = "pickle.secure.v4.log-body-key", 32)`.
+/// A record key seals one content, with the nonce of 12 zero bytes and no AAD.
+fn body_cipher(body_secret: &[u8; 32], salt: &[u8]) -> ChaCha20Poly1305 {
+    use chacha20poly1305::{Key, KeyInit};
+    let key = hkdf_sha256(body_secret, salt, purpose::LOG_BODY_KEY);
+    ChaCha20Poly1305::new(Key::from_slice(key.as_slice()))
+}
+
+/// A log sealer: what a node holds to seal the contents of the records of a key to the hybrid
+/// log public key of its account.
+///
+/// ```text
+/// enc, context = HPKE SetupBaseS(recipient = log_hybrid_pk, info = UTF-8("pickle.secure.v4.log-body"))
+///                with the KEM of the hybrid seal
+/// body_secret  = context.Export(UTF-8("pickle.secure.v4.log-body-secret"), 32)
+/// ```
+///
+/// A node makes a sealer once from the `log_hybrid_pk` of a command and keeps `enc` (1,120
+/// bytes) and `body_secret` (32 bytes). It does not keep the public key. Every content it
+/// seals with the sealer has the hybrid form:
+///
+/// ```text
+/// record key = HKDF-SHA256(ikm = body_secret, salt = salt, info = "pickle.secure.v4.log-body-key", 32)
+/// content    = 32 zero bytes || enc (1,120 bytes) || salt (16 bytes) || ct
+///              ct = ChaCha20-Poly1305(record key, nonce = 12 zero bytes, aad = no bytes, plaintext)
+/// ```
+///
+/// `salt` is 16 fresh random bytes for every content, so no two contents share a record key,
+/// also when two nodes hold the same sealer. A device opens the HPKE receiver of `enc` once
+/// with the hybrid log decryption key, exports `body_secret`, and opens every content that
+/// carries that `enc` with it.
+///
+/// One encapsulation serves many contents, so `body_secret` is in the memory of the node for
+/// as long as the sealer is. Whoever reads the memory of a node reads the contents that were
+/// sealed with the sealers it holds then. The classical form has no such value: its key is
+/// made for one content and dropped.
+#[derive(Clone)]
+pub struct LogSealer {
+    enc: Box<[u8; HYBRID_ENC_BYTES]>,
+    body_secret: Secret<[u8; 32]>,
+}
+
+impl LogSealer {
+    /// Makes a sealer for the hybrid log public key `log_hybrid_pk`. `eseed` is 64 fresh
+    /// random bytes: the randomness of the one encapsulation. A key no hybrid seal can be made
+    /// for is `invalid_request`.
+    pub fn new(
+        log_hybrid_pk: &[u8; HYBRID_PUBLIC_BYTES],
+        eseed: &[u8; HYBRID_ESEED_BYTES],
+    ) -> Result<LogSealer, ProtocolError> {
+        let (enc, body_secret) = hpke_sender_export_hybrid(
+            log_hybrid_pk,
+            purpose::LOG_BODY.as_bytes(),
+            purpose::LOG_BODY_SECRET.as_bytes(),
+            eseed,
+        )?;
+        Ok(LogSealer {
+            enc: Box::new(enc),
+            body_secret: Secret::new(*body_secret),
+        })
+    }
+
+    /// The sealer of the two values a delegation transfer carries for it (`log_sender`).
+    pub fn from_parts(
+        enc: Box<[u8; HYBRID_ENC_BYTES]>,
+        body_secret: Secret<[u8; 32]>,
+    ) -> LogSealer {
+        LogSealer { enc, body_secret }
+    }
+
+    /// `enc` of the sealer: 1,120 bytes, no secret. Every content of the sealer carries it.
+    pub fn enc(&self) -> &[u8; HYBRID_ENC_BYTES] {
+        &self.enc
+    }
+
+    /// `body_secret` of the sealer. It leaves a node inside the seal of a delegation transfer
+    /// only.
+    pub fn body_secret(&self) -> &Secret<[u8; 32]> {
+        &self.body_secret
+    }
+
+    /// The content of a record in its hybrid form, sealed with this sealer. `salt` is 16
+    /// fresh random bytes. No event and more than 128 events are `internal`, and a content of
+    /// more than 1,048,576 bytes is `too_large`: a node does not write such a record.
+    pub fn seal_body(
+        &self,
+        events: &[Value],
+        salt: &[u8; BODY_SALT_BYTES],
+    ) -> Result<Vec<u8>, ProtocolError> {
+        let plaintext = body_plaintext(events)?;
+        let ct = body_cipher(self.body_secret.expose_secret(), salt)
+            .encrypt(&Nonce::default(), plaintext.as_slice())
+            .map_err(|_| ProtocolError::Internal)?;
+        let mut body = Vec::with_capacity(
+            HYBRID_BODY_MARK.len() + HYBRID_ENC_BYTES + BODY_SALT_BYTES + ct.len(),
+        );
+        body.extend_from_slice(&HYBRID_BODY_MARK);
+        body.extend_from_slice(self.enc.as_slice());
+        body.extend_from_slice(salt);
+        body.extend_from_slice(&ct);
+        if body.len() > limits::RECORD_BODY_BYTES {
+            return Err(ProtocolError::TooLarge);
+        }
+        Ok(body)
+    }
+}
+
+impl fmt::Debug for LogSealer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("LogSealer(..)")
+    }
+}
+
+/// The plaintext of a content in its hybrid form, behind its 32 zero bytes: `enc`, `salt` and
+/// `ct`, opened with the hybrid log decryption key of `account`.
+fn open_hybrid_body(
+    account: &AccountKeys,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
+    let (enc, rest) = sealed
+        .split_at_checked(HYBRID_ENC_BYTES)
+        .ok_or(ProtocolError::OpenFailed)?;
+    let (salt, ct) = rest
+        .split_at_checked(BODY_SALT_BYTES)
+        .ok_or(ProtocolError::OpenFailed)?;
+    let body_secret = hpke_receiver_export_hybrid(
+        account.log_hybrid_private(),
+        enc,
+        purpose::LOG_BODY.as_bytes(),
+        purpose::LOG_BODY_SECRET.as_bytes(),
+    )?;
+    body_cipher(&body_secret, salt)
+        .decrypt(&Nonce::default(), ct)
+        .map(Zeroizing::new)
+        .map_err(|_| ProtocolError::OpenFailed)
+}
+
+/// Opens the content of a record with the log decryption keys of `account` and returns its
+/// events. A content that begins with 32 zero bytes has the hybrid form ([`LogSealer`]) and
+/// opens with the hybrid log decryption key, and every other content has the classical form
+/// ([`seal_body`]) and opens with the X25519 log decryption key.
+///
 /// A device does this after it compared the SHA-256 of the content with the `body_hash` of the
 /// name. A content that does not open is `open_failed`, a plaintext of another `v` is
 /// `unsupported_version`, and a plaintext without an array `events` of objects is
@@ -560,12 +728,21 @@ pub fn seal_body(
 ///
 /// A reader passes over the keys of an event it does not know, and shows an event of a kind it
 /// does not know by the name of its kind and its time.
-pub fn open_body(log_private: &StaticSecret, body: &[u8]) -> Result<Vec<Value>, ProtocolError> {
+pub fn open_body(account: &AccountKeys, body: &[u8]) -> Result<Vec<Value>, ProtocolError> {
     if body.len() > limits::RECORD_BODY_BYTES {
         return Err(ProtocolError::OpenFailed);
     }
-    let (enc, ct) = body.split_at_checked(32).ok_or(ProtocolError::OpenFailed)?;
-    let plaintext = hpke_open(log_private, enc, purpose::LOG_BODY.as_bytes(), &[], ct)?;
+    let (front, rest) = body.split_at_checked(32).ok_or(ProtocolError::OpenFailed)?;
+    let plaintext = match front == HYBRID_BODY_MARK {
+        true => open_hybrid_body(account, rest)?,
+        false => hpke_open(
+            account.log_private(),
+            front,
+            purpose::LOG_BODY.as_bytes(),
+            &[],
+            rest,
+        )?,
+    };
     let value: Value =
         serde_json::from_slice(&plaintext).map_err(|_| ProtocolError::InvalidRequest)?;
     if !value.is_object() {
@@ -1105,12 +1282,9 @@ mod tests {
             serde_json::json!({"t": "later_kind", "time_ms": 6}),
         ];
         let body = seal_body(&account.log_pk(), &events, &[9u8; 32]).unwrap();
-        assert_eq!(open_body(account.log_private(), &body).unwrap(), events);
+        assert_eq!(open_body(&account, &body).unwrap(), events);
         let other = AccountKeys::derive(&[0x34; 32]);
-        assert_eq!(
-            open_body(other.log_private(), &body),
-            Err(ProtocolError::OpenFailed)
-        );
+        assert_eq!(open_body(&other, &body), Err(ProtocolError::OpenFailed));
         assert_eq!(
             seal_body(&account.log_pk(), &[], &[9u8; 32]),
             Err(ProtocolError::Internal)
@@ -1123,6 +1297,82 @@ mod tests {
         let long = vec![serde_json::json!({"t": "a", "time_ms": 1, "x": "y".repeat(1_048_576)})];
         assert_eq!(
             seal_body(&account.log_pk(), &long, &[9u8; 32]),
+            Err(ProtocolError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn a_log_sealer_seals_many_contents_that_open_with_the_hybrid_log_decryption_key_only() {
+        let account = AccountKeys::derive(&[0x33; 32]);
+        let events = vec![
+            serde_json::json!({"t": "provider_request", "time_ms": 5, "host": "h"}),
+            serde_json::json!({"t": "later_kind", "time_ms": 6}),
+        ];
+        let sealer = LogSealer::new(&account.log_hybrid_pk(), &[9u8; 64]).unwrap();
+        let body = sealer.seal_body(&events, &[1u8; 16]).unwrap();
+        // 32 zero bytes, `enc`, the salt, and the ciphertext with its 16-byte tag.
+        let plaintext = to_json(&serde_json::json!({"v": 4, "events": events}));
+        assert_eq!(body.len(), 32 + 1_120 + 16 + plaintext.len() + 16);
+        assert_eq!(body[..32], [0u8; 32]);
+        assert_eq!(body[32..1_152], sealer.enc()[..]);
+        assert_eq!(body[1_152..1_168], [1u8; 16]);
+        assert_eq!(open_body(&account, &body).unwrap(), events);
+        // The contents of one sealer share `enc` and no record key.
+        let second = sealer.seal_body(&events[..1], &[2u8; 16]).unwrap();
+        assert_eq!(second[..1_152], body[..1_152]);
+        assert_eq!(open_body(&account, &second).unwrap(), events[..1]);
+        let same_events = sealer.seal_body(&events, &[2u8; 16]).unwrap();
+        assert_ne!(same_events[1_168..], body[1_168..]);
+        // A sealer that came by a delegation transfer seals what the first one seals.
+        let carried = LogSealer::from_parts(
+            Box::new(*sealer.enc()),
+            Secret::new(*sealer.body_secret().expose_secret()),
+        );
+        assert_eq!(carried.seal_body(&events, &[1u8; 16]).unwrap(), body);
+
+        // Another account, a changed salt, a changed `enc` and a cut content do not open.
+        let other = AccountKeys::derive(&[0x34; 32]);
+        assert_eq!(open_body(&other, &body), Err(ProtocolError::OpenFailed));
+        let mut other_salt = body.clone();
+        other_salt[1_152] ^= 1;
+        assert_eq!(
+            open_body(&account, &other_salt),
+            Err(ProtocolError::OpenFailed)
+        );
+        let mut other_enc = body.clone();
+        other_enc[40] ^= 1;
+        assert_eq!(
+            open_body(&account, &other_enc),
+            Err(ProtocolError::OpenFailed)
+        );
+        for length in [0, 31, 32, 1_151, 1_167, 1_168, body.len() - 1] {
+            assert_eq!(
+                open_body(&account, &body[..length]),
+                Err(ProtocolError::OpenFailed),
+                "{length}"
+            );
+        }
+        // The classical content of the same events opens with the same account.
+        let classical = seal_body(&account.log_pk(), &events, &[9u8; 32]).unwrap();
+        assert_eq!(classical.len() + 1_136, body.len());
+        assert_eq!(open_body(&account, &classical).unwrap(), events);
+
+        assert_eq!(
+            LogSealer::new(&[0xff; 1216], &[9u8; 64]).map(|_| ()),
+            Err(ProtocolError::InvalidRequest)
+        );
+        assert_eq!(
+            sealer.seal_body(&[], &[1u8; 16]),
+            Err(ProtocolError::Internal)
+        );
+        let many = vec![serde_json::json!({"t": "a", "time_ms": 1}); 129];
+        assert_eq!(
+            sealer.seal_body(&many, &[1u8; 16]),
+            Err(ProtocolError::Internal)
+        );
+        let long = vec![serde_json::json!({"t": "a", "time_ms": 1, "x": "y".repeat(1_048_576)})];
+        assert_eq!(
+            sealer.seal_body(&long, &[1u8; 16]),
             Err(ProtocolError::TooLarge)
         );
     }
@@ -1191,7 +1441,7 @@ mod tests {
     #[test]
     fn a_node_signs_the_names_it_read_in_byte_order_and_each_once() {
         let account = AccountKeys::derive(&[0x33; 32]);
-        let node = NodeKeys::from_random(&[0x11; 32], &[0x22; 32]);
+        let node = NodeKeys::from_random(&[0x11; 32], &[0x22; 32], &[0x23; 32]);
         let signed = list_request(&account, &[5u8; 16], Family::Settings, "", 0, 100, false);
         let request = open_list_request(&serde_json::to_value(&signed).unwrap()).unwrap();
         let names = vec!["b".to_string(), "a".to_string(), "b".to_string()];
@@ -1219,7 +1469,7 @@ mod tests {
         let earlier = node.sign(purpose::STATEMENT, &to_json(&body));
         let list = open_list_statement(&node.sign_public(), &earlier).unwrap();
         assert_eq!((list.scanned, list.sifted), (None, false));
-        let other = NodeKeys::from_random(&[0x12; 32], &[0x22; 32]);
+        let other = NodeKeys::from_random(&[0x12; 32], &[0x22; 32], &[0x23; 32]);
         assert_eq!(
             open_list_statement(&other.sign_public(), &statement),
             Err(ProtocolError::BadSignature)

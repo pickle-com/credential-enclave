@@ -29,6 +29,11 @@
 //! release that reads the numbered bucket alone reads it there. The names of the records of
 //! a key are read from both buckets and taken together, so a record is read wherever a node
 //! wrote it.
+//!
+//! The content of a record is sealed in one of two forms ([`BodySeal`]): in its hybrid form
+//! with the log sealer of the delegation of the key, when the delegation has one, and to the
+//! log decryption public key of the key otherwise. The name of a record is the same in both
+//! forms, and so is everything a node reads of a record: a node reads names, and no content.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
@@ -53,7 +58,7 @@ use zeroize::Zeroizing;
 use crate::clock::Clock;
 use crate::egress::{Egress, OnceBody, PROVIDER_PORT};
 use crate::platform::DynPlatform;
-use crate::state::{lock, Boot, Node, NodeLock};
+use crate::state::{lock, Boot, HeldLogSealer, Node, NodeLock};
 
 /// How long the log store keeps a record from the moment a node writes it: 365 days. Until
 /// then nobody can delete the object version or shorten its retention.
@@ -1216,16 +1221,37 @@ pub async fn read_names(
     Some(merged(hashed?, numbered?, bounds))
 }
 
+/// What a node seals the content of a record of a key with: the log sealer, when the
+/// delegation of the key has one, and the log decryption public key of the key when it has
+/// none.
+#[derive(Clone, Copy)]
+pub struct BodySeal<'a> {
+    pub log_pk: &'a [u8; 32],
+    pub log_sealer: Option<&'a HeldLogSealer>,
+}
+
+impl BodySeal<'_> {
+    /// The content of a record of `events`: in its hybrid form with the log sealer, and
+    /// sealed to the log decryption public key without one. Both take fresh random bytes of
+    /// the platform. `None` when the platform gave none or the content was not sealed.
+    fn seal(&self, node: &Node, events: &[Value]) -> Option<Vec<u8>> {
+        match self.log_sealer {
+            Some(log_sealer) => log_sealer.seal_body(events, &node.random().ok()?).ok(),
+            None => seal_body(self.log_pk, events, &node.random().ok()?).ok(),
+        }
+    }
+}
+
 /// Writes the record of `events` of one call to the hashed bucket of the key and returns its
-/// name once the store confirmed it. The content is sealed to the log decryption public key of
-/// the key, and the name carries the tag only a holder of the log name key computes. `None`
-/// when the store did not confirm the write: the call does not act.
+/// name once the store confirmed it. The content is sealed with `seal`, and the name carries
+/// the tag only a holder of the log name key computes. `None` when the store did not confirm
+/// the write: the call does not act.
 pub async fn write_events(
     node: &Node,
     boot: &Boot,
     key_id: &str,
     name_key: &Secret<[u8; 32]>,
-    log_pk: &[u8; 32],
+    seal: BodySeal<'_>,
     events: &[Value],
 ) -> Option<String> {
     let mut kinds: Vec<(&str, usize)> = Vec::new();
@@ -1236,7 +1262,7 @@ pub async fn write_events(
             None => kinds.push((kind, 1)),
         }
     }
-    let body = seal_body(log_pk, events, &node.random().ok()?).ok()?;
+    let body = seal.seal(node, events)?;
     let name = event_name(key_id, name_key, node.now_ms(), &kinds, &body).ok()?;
     let bucket = boot.binding.log.hashed_bucket_of(key_id);
     node.store
@@ -1251,7 +1277,7 @@ fn setting_record(
     node: &Node,
     key_id: &str,
     name_key: &Secret<[u8; 32]>,
-    log_pk: &[u8; 32],
+    seal: BodySeal<'_>,
     setting: &Setting,
     cause: &str,
 ) -> Option<(String, Bytes)> {
@@ -1264,7 +1290,7 @@ fn setting_record(
         "days": setting.days,
         "cause": cause,
     });
-    let body = seal_body(log_pk, &[event], &node.random().ok()?).ok()?;
+    let body = seal.seal(node, &[event])?;
     let name = setting_name(key_id, name_key, time_ms, setting, &body).ok()?;
     Some((name, Bytes::from(body)))
 }
@@ -1287,12 +1313,12 @@ pub async fn write_setting(
     boot: &Boot,
     key_id: &str,
     name_key: &Secret<[u8; 32]>,
-    log_pk: &[u8; 32],
+    seal: BodySeal<'_>,
     setting: &Setting,
     cause: &str,
     to: Buckets,
 ) -> bool {
-    let Some((name, body)) = setting_record(node, key_id, name_key, log_pk, setting, cause) else {
+    let Some((name, body)) = setting_record(node, key_id, name_key, seal, setting, cause) else {
         return false;
     };
     let link = link(node);

@@ -1,10 +1,12 @@
 //! The start of a node: its boot values, its readiness, its role and its attestation document.
 
 use credential_enclave_protocol::binding::{Env, LogStore, Role};
+use credential_enclave_protocol::encoding::b64u;
 use credential_enclave_protocol::release::Trust;
 use credential_enclave_protocol::verification::{verify_node, Verifier};
 use credential_enclave_protocol::FORMAT;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::testing::{Harness, Reply, LOG_ACCOUNT, LOG_BUCKETS, LOG_NAME, LOG_REGION};
 
@@ -130,10 +132,30 @@ async fn the_document_of_a_node_states_its_keys_its_env_its_role_and_its_log_sto
         format: FORMAT,
         local: true,
     };
-    let binding = verify_node(&harness.material().await, &verifier).unwrap();
+    let verified = verify_node(&harness.material().await, &verifier).unwrap();
+    let binding = verified.binding();
     assert_eq!(binding.sign, harness.node.keys.sign_public());
     assert_eq!(binding.seal, harness.node.keys.seal_public());
     assert_eq!(binding.node(), harness.node_id());
+    // The hybrid sealing key travels beside the document: the answer carries the 1,216 bytes
+    // whose SHA-256 the binding states, and a verifier holds that key after the verification.
+    let hybrid = harness.node.keys.seal_hybrid_public();
+    assert_eq!(attested["seal_hybrid"], b64u(&hybrid));
+    assert_eq!(
+        binding.seal_hybrid_hash,
+        Some(Sha256::digest(hybrid).into())
+    );
+    assert_eq!(verified.seal_hybrid(), Some(&hybrid));
+    // A material without the key, and one with another key, verifies no node.
+    let document = json!({"document": attested["document"]});
+    let unverified = verify_node(&document, &verifier).unwrap_err();
+    assert_eq!(unverified.condition(), "attestation");
+    let mut other = document.clone();
+    other["seal_hybrid"] = json!(b64u(&[1u8; 1216]));
+    assert_eq!(
+        verify_node(&other, &verifier).unwrap_err().condition(),
+        "attestation"
+    );
     // The same document does not verify as a node of another log store.
     let other_log = LogStore::new("another-log", LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
     let elsewhere = Verifier {

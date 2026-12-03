@@ -128,7 +128,7 @@ The proof rests on the following, and on nothing else:
 | Amazon S3 Object Lock | An object version with a retention in compliance mode cannot be deleted, overwritten or have its retention shortened by anyone before that date, including the root user of the AWS account |
 | The public certificate authorities of the web | The peer of a TLS connection a node opens to the log store or to a provider is the owner of that address |
 | What a provider does | What a provider publicly does with its own service: to whom it issues a token for an authorization. Anyone can check it with a client of their own |
-| Cryptographic algorithms | The properties of the signature, key agreement, key derivation, authenticated encryption, message authentication and hash algorithms in use |
+| Cryptographic algorithms | The properties of the signature, key agreement, key encapsulation, key derivation, authenticated encryption, message authentication and hash algorithms in use |
 | The device's operating system and the platform's account storage | The operating system does not hand a value an app put into the platform secret storage to another app or to the operator, and the platform (Apple, Google) gives that value only to that user's devices |
 | An assumption about the app | The app on the device is a build of published source: it runs the secure program unchanged and keeps the master key to itself. See [What is in effect today](#what-is-in-effect-today) |
 
@@ -180,8 +180,9 @@ cargo build --release --locked -p credential-enclave-verify
 **The node your account uses.** Any logged-in account can ask the Pickle backend for the
 verification material of the nodes that serve it, with the request the device itself makes:
 `POST /api/secure/v4/nodes` with the body `{}`. Each element of `nodes` in the answer holds a
-`material`: the attestation document of that node, the proof of its release and the operator
-signature. Save one `material` to a file and run:
+`material`: the attestation document of that node, the proof of its release, the operator
+signature and, for a node that has one, its hybrid sealing public key. Save one `material` to
+a file and run:
 
 ```sh
 target/release/credential-enclave-verify node material.json \
@@ -189,7 +190,8 @@ target/release/credential-enclave-verify node material.json \
     --log-account 553424001018 --log-buckets 1024
 ```
 
-The tool prints the result of each condition, the node's identifier, its measurement, and the
+The tool prints the result of each condition, the node's identifier, the SHA-256 of the hybrid
+sealing public key its binding states (`none` for a node without one), its measurement, and the
 tag and the commit of its release, and ends with status 0 when the node passes, 1 when it does
 not, and 2 when it could not judge (the arguments or a file). The values of the log store are
 the ones a device compares:

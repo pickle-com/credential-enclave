@@ -2,10 +2,16 @@
 //! hands delegations to another node it verified.
 //!
 //! A process of the operator domain asks the giving node for an envelope (`give`) and carries
-//! it to the receiving node (`take`). The envelope is sealed to the sealing key of the binding
-//! of the receiving node and signed by the giving node, and each of the two verifies the other
-//! by the conditions a device verifies a node by. So a user key moves between nodes that
-//! passed verification and nowhere else, whatever the caller names as the receiver.
+//! it to the receiving node (`take`). The envelope is sealed to a sealing key of the receiving
+//! node and signed by the giving node, and each of the two verifies the other by the
+//! conditions a device verifies a node by. So a user key moves between nodes that passed
+//! verification and nowhere else, whatever the caller names as the receiver.
+//!
+//! The seal is the hybrid seal, to the hybrid sealing key of the receiving node, when the
+//! binding of that node states one, and the classical seal to the sealing key of its binding
+//! otherwise. A node takes both. The log sealers of the delegations leave in a hybrid envelope
+//! and in no other, and the delegation a transfer creates on the receiving node gets the log
+//! sealer it came with.
 //!
 //! A transfer does not move a deadline: the giving node writes the deadline and the period of
 //! a delegation as they are, and the receiving node keeps what it received. A transfer creates
@@ -34,19 +40,23 @@ use axum::response::Response;
 use credential_enclave_protocol::assignment::POOLS;
 use credential_enclave_protocol::keys::{is_key_id, key_id, name_key};
 use credential_enclave_protocol::limits::TRANSFER_DELEGATIONS;
+use credential_enclave_protocol::seal::HYBRID_ESEED_BYTES;
+use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::transfer::{open_transfer, seal_transfer, TransferDelegation};
 use credential_enclave_protocol::ProtocolError;
 use serde_json::Value;
 
 use super::responses::{Filled, Given, Taken};
 use super::{json_ok, missing, respond, verified_peer, ApiError, JsonBody};
-use crate::state::{count, Boot, Incoming, Node, Outgoing};
+use crate::state::{count, Boot, HeldLogSealer, Incoming, Node, Outgoing};
 use crate::store;
 use crate::vault::one_time;
 
 /// The bytes of delegations one envelope carries at the most, as [`Outgoing::weight`] counts
 /// them. The envelope of that many bytes, sealed and written as text, stays below the longest
 /// JSON body the receiving node reads beside the verification material of the giving node.
+/// A delegation that leaves with its log sealer weighs about 1,900 bytes, so an envelope of
+/// such delegations carries some 200 of them, and the caller goes on from `next`.
 const ENVELOPE_WEIGHT: usize = 400_000;
 
 pub async fn give(State(node): State<Arc<Node>>, request: Request) -> Response {
@@ -71,8 +81,14 @@ fn number(select: &Value, key: &str) -> Result<u64, ApiError> {
 /// The delegation of `key_id` as it leaves for a call whose node holds none, after the node
 /// read the setting of the key: nothing when this node holds no delegation of the key, and
 /// nothing when the setting is not `on`, in which case the node erases its delegation. A
-/// setting the node could not read is `log_store_unavailable`, and the delegation stays.
-async fn asked_for(node: &Node, boot: &Boot, key_id: &str) -> Result<Vec<Outgoing>, ApiError> {
+/// setting the node could not read is `log_store_unavailable`, and the delegation stays. It
+/// leaves with its log sealer in a transfer that carries log sealers (`sealers`).
+async fn asked_for(
+    node: &Node,
+    boot: &Boot,
+    key_id: &str,
+    sealers: bool,
+) -> Result<Vec<Outgoing>, ApiError> {
     let Some(view) = node.delegations.view(key_id, node.now_ms()) else {
         return Ok(Vec::new());
     };
@@ -86,7 +102,7 @@ async fn asked_for(node: &Node, boot: &Boot, key_id: &str) -> Result<Vec<Outgoin
     match judged {
         Ok(()) => Ok(node
             .delegations
-            .outgoing(key_id, now_ms)
+            .outgoing(key_id, now_ms, sealers)
             .into_iter()
             .collect()),
         Err(erased) => {
@@ -103,9 +119,12 @@ async fn given(node: &Node, request: Request) -> Result<Response, ApiError> {
     let boot = node.boot().ok_or(ProtocolError::NotBooted)?;
     // 1. The receiving node passes verification, in a role that holds delegations.
     let to = verified_peer(node, boot, body.object("to")?)?;
-    if to.node() == node.keys.node() {
+    if to.binding().node() == node.keys.node() {
         return Err(ApiError::invalid("the receiving node is this node"));
     }
+    // The log sealers of the delegations leave in a hybrid envelope only: the envelope for a
+    // receiving node whose binding states a hybrid sealing key.
+    let sealers = to.seal_hybrid().is_some();
     // 2. The delegations. `pool`, `ordinal` and `count` are values of the caller: the name of
     // the pool of the receiving node, its ordinal there and the number of nodes the pool
     // assigns to. Values that are wrong hand other delegations to a verified node.
@@ -117,7 +136,7 @@ async fn given(node: &Node, request: Request) -> Result<Response, ApiError> {
                 .as_str()
                 .filter(|one| is_key_id(one))
                 .ok_or_else(|| missing("select"))?;
-            (asked_for(node, boot, one).await?, None)
+            (asked_for(node, boot, one, sealers).await?, None)
         }
         None => {
             let pool = select
@@ -142,6 +161,7 @@ async fn given(node: &Node, request: Request) -> Result<Response, ApiError> {
                 now_ms,
                 TRANSFER_DELEGATIONS,
                 ENVELOPE_WEIGHT,
+                sealers,
             )
         }
     };
@@ -157,17 +177,23 @@ async fn given(node: &Node, request: Request) -> Result<Response, ApiError> {
             deadline_ms: outgoing.deadline_ms,
             period_days: u8::try_from(outgoing.period_days).unwrap_or(u8::MAX),
             one_time: outgoing.one_time,
+            log_sealer: outgoing.log_sealer,
         })
         .collect();
     let envelope = match delegations.is_empty() {
         true => None,
-        false => Some(seal_transfer(
-            &node.keys,
-            &to,
-            node.now_ms(),
-            &delegations,
-            &node.random()?,
-        )?),
+        false => {
+            let random = Secret::<[u8; HYBRID_ESEED_BYTES]>::try_from_fn(|bytes| {
+                node.platform.fill_random(bytes)
+            })?;
+            Some(seal_transfer(
+                &node.keys,
+                &to,
+                node.now_ms(),
+                &delegations,
+                random.expose_secret(),
+            )?)
+        }
     };
     count(&node.counts.transfers_given);
     Ok(json_ok(&Given {
@@ -182,14 +208,14 @@ async fn taken(node: &Node, request: Request) -> Result<Response, ApiError> {
     let boot = node.boot().ok_or(ProtocolError::NotBooted)?;
     // 1. The giving node passes verification, in a role that holds delegations.
     let from = verified_peer(node, boot, body.object("from")?)?;
-    // 2. The envelope names this node and the verified node, opens with the sealing key of
-    // this node, and carries the signature of the verified node.
-    let delegations = open_transfer(&node.keys, &from, body.object("envelope")?)?;
+    // 2. The envelope names this node and the verified node, opens with a sealing key of this
+    // node, and carries the signature of the verified node.
+    let delegations = open_transfer(&node.keys, from.binding(), body.object("envelope")?)?;
     drop(body);
     // 3. A delegation whose deadline passed is not taken. A delegation the node does not hold
-    // is created with the values it came with. Of one it holds, the delegation of the later
-    // command of the device stays: both come from a command of the device, so neither has a
-    // deadline later than a command gave.
+    // is created with the values it came with, its log sealer among them. Of one it holds,
+    // the delegation of the later command of the device stays: both come from a command of
+    // the device, so neither has a deadline later than a command gave.
     let now_ms = node.now_ms();
     let (mut taken, mut kept) = (0usize, 0usize);
     for delegation in delegations {
@@ -198,6 +224,7 @@ async fn taken(node: &Node, request: Request) -> Result<Response, ApiError> {
             user_id: delegation.user_id,
             sign_pk: delegation.sign_pk,
             log_pk: delegation.log_pk,
+            log_sealer: delegation.log_sealer.map(HeldLogSealer::new),
             name_key: name_key(&delegation.user_key),
             user_key: delegation.user_key,
             deadline_ms: delegation.deadline_ms,

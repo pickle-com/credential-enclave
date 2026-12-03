@@ -7,6 +7,8 @@
 //!                            -> Ed25519 key pair, public key sign_pk
 //! log decryption private   = HKDF(ikm = MK, salt = none, info = "pickle.secure.v1.log", 32)
 //!                            -> X25519 private key, public key log_pk
+//! hybrid log seed          = HKDF(ikm = MK, salt = none, info = "pickle.secure.v1.log-hybrid", 32)
+//!                            -> X-Wing key pair, public key log_hybrid_pk         (1,216 bytes)
 //! user key UK              = HKDF(ikm = MK, salt = none, info = "pickle.secure.v1.user-key", 32)
 //! key_id                   = hex(the first 8 bytes of SHA-256(sign_pk))                (16 characters)
 //!
@@ -18,11 +20,15 @@
 //! ```
 //!
 //! HKDF is HKDF-SHA256 (RFC 5869), and "salt = none" is the salt of length zero. The X25519
-//! private key is the 32 bytes HKDF gave, as they are: the X25519 function clamps them.
+//! private key is the 32 bytes HKDF gave, as they are: the X25519 function clamps them. The
+//! hybrid log seed is the private key of the KEM of the hybrid seal ([`crate::seal`]), as it
+//! is.
 //!
 //! A node never receives the master key. It receives the user key and the two public keys
 //! (`sign_pk`, `log_pk`) from the device, and the log name key in the place of the user key in
-//! an `off` command. A node that received the user key computes the log name key from it.
+//! an `off` command. A device whose secure program makes hybrid seals sends the hybrid log
+//! public key (`log_hybrid_pk`) with them. A node that received the user key computes the log
+//! name key from it.
 
 use ed25519_dalek::SigningKey;
 use hkdf::Hkdf;
@@ -32,6 +38,7 @@ use zeroize::Zeroizing;
 
 use crate::encoding::{b64u, hex, is_hex, Signed};
 use crate::purpose;
+use crate::seal::{HybridPrivate, HYBRID_PUBLIC_BYTES};
 pub use crate::secret::NodeKeys;
 use crate::secret::Secret;
 
@@ -92,6 +99,7 @@ pub fn name_key(user_key: &Secret<[u8; 32]>) -> Secret<[u8; 32]> {
 pub struct AccountKeys {
     sign: SigningKey,
     log_private: StaticSecret,
+    log_hybrid: HybridPrivate,
     user_key: Zeroizing<[u8; 32]>,
 }
 
@@ -101,6 +109,11 @@ impl AccountKeys {
         AccountKeys {
             sign: SigningKey::from_bytes(&hkdf_sha256(master_key, &[], purpose::SIGN)),
             log_private: StaticSecret::from(*hkdf_sha256(master_key, &[], purpose::LOG)),
+            log_hybrid: HybridPrivate::from_seed(&hkdf_sha256(
+                master_key,
+                &[],
+                purpose::LOG_HYBRID,
+            )),
             user_key: hkdf_sha256(master_key, &[], purpose::USER_KEY),
         }
     }
@@ -123,6 +136,16 @@ impl AccountKeys {
     /// The log decryption public key (X25519).
     pub fn log_pk(&self) -> [u8; 32] {
         PublicKey::from(&self.log_private).to_bytes()
+    }
+
+    /// The hybrid log decryption private key (X-Wing): the key pair of the hybrid log seed.
+    pub fn log_hybrid_private(&self) -> &HybridPrivate {
+        &self.log_hybrid
+    }
+
+    /// The hybrid log decryption public key (X-Wing): 1,216 bytes.
+    pub fn log_hybrid_pk(&self) -> [u8; HYBRID_PUBLIC_BYTES] {
+        self.log_hybrid.public()
     }
 
     /// `key_id` of the account signing public key.

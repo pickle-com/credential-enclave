@@ -9,8 +9,13 @@
 //! Every value a node or a device would draw from a random source is derived here from a fixed
 //! label, so a run always writes the committed file. The cases whose signatures are made with
 //! random bytes (the proofs of releases, operator signatures and attestation documents) are
-//! read from `protocol/tests/fixtures/verification-cases.json`, and this binary computes the
+//! read from `protocol/tests/fixtures/verification-cases.json` and
+//! `protocol/tests/fixtures/verification-cases-hybrid.json`, and this binary computes the
 //! verdict of each of them.
+//!
+//! The section `hybrid` holds the formats of the hybrid seal. Every other section holds the
+//! classical formats: what a node whose binding states no hybrid sealing key and a device
+//! that makes no hybrid seal exchange.
 //!
 //! ```text
 //! cargo run -p credential-enclave-protocol --bin vectors            # writes protocol/vectors.json
@@ -28,21 +33,24 @@ use credential_enclave_protocol::attestation::local_document;
 use credential_enclave_protocol::binding::{Binding, Env, LogStore, Role};
 use credential_enclave_protocol::command::{
     deposit_payload, off_payload, open_command, open_reply, renew_payload, reply, seal_command,
-    set_payload, Addressed, Reply,
+    seal_command_hybrid, set_payload, Addressed, Reply,
 };
 use credential_enclave_protocol::encoding::{b64u, b64u_decode, hex, to_json, Signed};
-use credential_enclave_protocol::keys::{record_key, AccountKeys, NodeKeys};
+use credential_enclave_protocol::keys::{hkdf_sha256, record_key, AccountKeys, NodeKeys};
 use credential_enclave_protocol::log::{
     body_hash, current_setting, event_name, family_prefix, list_request, list_statement, open_body,
     open_list_request, open_list_statement, prefix, read_event_name, read_setting_name, rtime,
-    seal_body, setting_name, setting_records, tag, Family, Listed, Setting,
+    seal_body, setting_name, setting_records, tag, Family, Listed, LogSealer, Setting,
 };
 use credential_enclave_protocol::record::{record_aad, Kind, Record, CUSTODY, VAULT_PROVIDER};
 use credential_enclave_protocol::release::{
     operator_approval_bytes, read_statement, verify_operator_signature, verify_proof,
     ApprovalError, ReleaseKind, ReleaseStatement, Repository, Trust,
 };
-use credential_enclave_protocol::seal::hpke_seal;
+use credential_enclave_protocol::seal::{
+    hpke_open_hybrid, hpke_seal, hpke_seal_hybrid, hybrid_decapsulate, hybrid_encapsulate,
+    HybridPrivate, HYBRID_KEM,
+};
 use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::statement::{oauth_begin, open_oauth_begin};
 use credential_enclave_protocol::totp::totp;
@@ -50,10 +58,10 @@ use credential_enclave_protocol::transfer::{open_transfer, seal_transfer, Transf
 use credential_enclave_protocol::vault::{
     device_plaintext, is_host, is_name, is_one_time_value, is_phone, is_stored_value,
     operator_app_password_plaintext, operator_password_plaintext, operator_secret_plaintext,
-    padded_length, released_aad, seal_released, HeldOneTime, NamedSecret, OneTime, Origin, Reach,
-    Receiver, SealTo,
+    padded_length, released_aad, seal_released, seal_released_hybrid, HeldOneTime, NamedSecret,
+    OneTime, Origin, Reach, Receiver, SealTo, SealToHybrid,
 };
-use credential_enclave_protocol::verification::{verify_node, Verifier};
+use credential_enclave_protocol::verification::{verify_node, Unverified, VerifiedNode, Verifier};
 use credential_enclave_protocol::{limits, purpose, ProtocolError, FORMAT, VERSION};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -70,6 +78,11 @@ const DAY_MS: u64 = limits::DAY_MS;
 /// The cases whose signatures are made with random bytes.
 const VERIFICATION_CASES: &str = include_str!("../../tests/fixtures/verification-cases.json");
 
+/// The cases of a node whose binding states a hybrid sealing key, whose signatures are made
+/// with random bytes.
+const HYBRID_VERIFICATION_CASES: &str =
+    include_str!("../../tests/fixtures/verification-cases-hybrid.json");
+
 /// A fixed 32-byte value for a label. The seed text is the one the test vectors of the
 /// releases before this structure were made with, so the master key of this file and the
 /// values computed from it are the ones a deployed node computed.
@@ -84,6 +97,15 @@ fn fixed_prefix<const N: usize>(label: &str) -> [u8; N] {
     let mut output = [0u8; N];
     output.copy_from_slice(&fixed(label)[..N]);
     output
+}
+
+/// A fixed 64-byte value for a label, the randomness of one hybrid seal: the fixed value of
+/// `label + " 1"` with the fixed value of `label + " 2"` behind it.
+fn fixed_eseed(label: &str) -> [u8; 64] {
+    let mut eseed = [0u8; 64];
+    eseed[..32].copy_from_slice(&fixed(&format!("{label} 1")));
+    eseed[32..].copy_from_slice(&fixed(&format!("{label} 2")));
+    eseed
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -107,14 +129,52 @@ fn account() -> AccountKeys {
 }
 
 fn node_keys() -> NodeKeys {
-    NodeKeys::from_random(&fixed("node sign seed"), &fixed("node seal private"))
+    NodeKeys::from_random(
+        &fixed("node sign seed"),
+        &fixed("node seal private"),
+        &fixed("node seal hybrid seed"),
+    )
+}
+
+/// A node that is neither the node of the cases nor the receiving one.
+fn stranger_node_keys() -> NodeKeys {
+    NodeKeys::from_random(
+        &fixed("another node sign seed"),
+        &fixed("another node seal private"),
+        &fixed("another node seal hybrid seed"),
+    )
 }
 
 fn receiving_node_keys() -> NodeKeys {
     NodeKeys::from_random(
         &fixed("receiving node sign seed"),
         &fixed("receiving node seal private"),
+        &fixed("receiving node seal hybrid seed"),
     )
+}
+
+/// The binding of the node of `keys` when it states no hybrid sealing key: the binding of the
+/// sections that hold the classical formats.
+fn classical_binding(keys: &NodeKeys, env: Env, role: Role, log: &LogStore) -> Binding {
+    Binding {
+        seal_hybrid_hash: None,
+        ..Binding::of(keys, env, role, log)
+    }
+}
+
+/// The node of a binding that states no hybrid sealing key, as a node that verified it holds
+/// it: a seal to it is classical.
+fn classical_node(binding: &Binding) -> VerifiedNode {
+    VerifiedNode::from_verified_binding(binding.clone(), &json!({}))
+        .expect("a binding without a hybrid sealing key asks for no key of the material")
+}
+
+/// The 64 random bytes of the seal of a transfer whose seal is classical: that seal reads the
+/// first 32, the `hpke_seed` of the case.
+fn classical_random(hpke_seed: &[u8; 32]) -> [u8; 64] {
+    let mut random = [0u8; 64];
+    random[..32].copy_from_slice(hpke_seed);
+    random
 }
 
 fn log_store() -> LogStore {
@@ -294,7 +354,7 @@ fn record_section() -> Value {
 fn binding_section() -> Value {
     let keys = node_keys();
     let log = log_store();
-    let binding = Binding::of(&keys, Env::Prod, Role::Call, &log);
+    let binding = classical_binding(&keys, Env::Prod, Role::Call, &log);
     let bytes = binding.to_bytes();
     assert_eq!(Binding::from_bytes(&bytes).as_ref(), Some(&binding));
 
@@ -474,7 +534,7 @@ fn log_section() -> Value {
     let content =
         seal_body(&account.log_pk(), &events, &hpke_seed).expect("the content of a case is made");
     assert_eq!(
-        open_body(account.log_private(), &content).expect("the content of a case opens"),
+        open_body(&account, &content).expect("the content of a case opens"),
         events
     );
     let body = json!({
@@ -934,6 +994,7 @@ fn command_section() -> Value {
         node: &node_id,
         challenge: &challenge,
         nonce: &nonces[index],
+        hybrid: false,
     };
     let payloads: Vec<(&str, Vec<u8>)> = vec![
         ("renew", renew_payload(&account, &to(0)).to_vec()),
@@ -1363,8 +1424,9 @@ fn transfer_section() -> Value {
     let giving = node_keys();
     let receiving = receiving_node_keys();
     let log = log_store();
-    let from = Binding::of(&giving, Env::Prod, Role::Call, &log);
-    let to = Binding::of(&receiving, Env::Prod, Role::Reserve, &log);
+    let from = classical_binding(&giving, Env::Prod, Role::Call, &log);
+    let to = classical_binding(&receiving, Env::Prod, Role::Reserve, &log);
+    let to_node = classical_node(&to);
     let first = account();
     let second = AccountKeys::derive(&fixed("another master key"));
     let held = HeldOneTime {
@@ -1385,6 +1447,7 @@ fn transfer_section() -> Value {
             deadline_ms: TIME_MS + 30 * DAY_MS,
             period_days: 30,
             one_time: vec![held],
+            log_sealer: None,
         },
         TransferDelegation {
             user_id: "user-0002".to_string(),
@@ -1394,10 +1457,12 @@ fn transfer_section() -> Value {
             deadline_ms: TIME_MS + DAY_MS,
             period_days: 1,
             one_time: Vec::new(),
+            log_sealer: None,
         },
     ];
     let hpke_seed = fixed("transfer hpke seed");
-    let envelope = seal_transfer(&giving, &to, TIME_MS, &delegations, &hpke_seed)
+    let random = classical_random(&hpke_seed);
+    let envelope = seal_transfer(&giving, &to_node, TIME_MS, &delegations, &random)
         .expect("the transfer of a case is made");
     let taken = open_transfer(&receiving, &from, &envelope).expect("the transfer of a case opens");
     assert_eq!(taken.len(), delegations.len());
@@ -1423,11 +1488,8 @@ fn transfer_section() -> Value {
             open_transfer(keys, from, &envelope).expect_err("a refused transfer does not open");
         json!({"name": name, "envelope": envelope, "code": code(error)})
     };
-    let stranger = NodeKeys::from_random(
-        &fixed("another node sign seed"),
-        &fixed("another node seal private"),
-    );
-    let from_stranger = Binding::of(&stranger, Env::Prod, Role::Call, &log);
+    let stranger = stranger_node_keys();
+    let from_stranger = classical_binding(&stranger, Env::Prod, Role::Call, &log);
     let mut earlier = envelope.clone();
     earlier["v"] = json!(3);
     let refused: Vec<Value> = vec![
@@ -1449,7 +1511,7 @@ fn transfer_section() -> Value {
             &receiving,
             &from,
             {
-                let mut forged = seal_transfer(&stranger, &to, TIME_MS, &[], &hpke_seed)
+                let mut forged = seal_transfer(&stranger, &to_node, TIME_MS, &[], &random)
                     .expect("the transfer of a case is made");
                 forged["from"] = json!(from.node());
                 forged
@@ -1637,10 +1699,8 @@ fn operator_approval_section() -> Value {
     json!({ "cases": cases, "refused_statements": refused })
 }
 
-fn verification_section() -> Value {
-    let cases: Value =
-        serde_json::from_str(VERIFICATION_CASES).expect("the file of the cases is JSON");
-    let stated = &cases["trust"];
+/// The trust a file of cases names.
+fn trust_of_cases(stated: &Value) -> Trust {
     let bytes = |value: &Value| b64u_decode(value.as_str().unwrap_or_default()).expect("base64url");
     let list = |key: &str| -> Vec<Vec<u8>> {
         stated[key]
@@ -1654,7 +1714,7 @@ fn verification_section() -> Value {
             .unwrap_or_default()
             .to_string()
     };
-    let trust = Trust::new(
+    Trust::new(
         list("nitro_roots"),
         stated["certificate_authorities"]
             .as_array()
@@ -1676,7 +1736,29 @@ fn verification_section() -> Value {
             .map(|keys| keys.iter().map(|key| bytes(&key["public"])).collect())
             .unwrap_or_default(),
     )
-    .expect("the trust of the cases reads");
+    .expect("the trust of the cases reads")
+}
+
+/// The verdict of the verification of the node of a case: `verifier` and `material` of the
+/// case, with the trust of its file.
+fn verdict_of(case: &Value, trust: &Trust) -> Result<VerifiedNode, Unverified> {
+    let verifier = &case["verifier"];
+    let log = LogStore::from_value(&verifier["log"]).expect("the log store of a case reads");
+    let verifier = Verifier {
+        trust,
+        env: Env::parse(verifier["env"].as_str().unwrap_or_default())
+            .expect("the env of a case is an env"),
+        log: &log,
+        format: verifier["format"].as_u64().unwrap_or_default(),
+        local: verifier["local"].as_bool().unwrap_or_default(),
+    };
+    verify_node(&case["material"], &verifier)
+}
+
+fn verification_section() -> Value {
+    let cases: Value =
+        serde_json::from_str(VERIFICATION_CASES).expect("the file of the cases is JSON");
+    let trust = trust_of_cases(&cases["trust"]);
     let cases_of = |key: &str| cases[key].as_array().cloned().unwrap_or_default();
     let name_of = |case: &Value| case["name"].as_str().unwrap_or_default().to_string();
 
@@ -1737,23 +1819,13 @@ fn verification_section() -> Value {
         .collect();
 
     let judged = |case: &Value| {
-        let verifier = &case["verifier"];
-        let log = LogStore::from_value(&verifier["log"]).expect("the log store of a case reads");
-        let verifier = Verifier {
-            trust: &trust,
-            env: Env::parse(verifier["env"].as_str().unwrap_or_default())
-                .expect("the env of a case is an env"),
-            log: &log,
-            format: verifier["format"].as_u64().unwrap_or_default(),
-            local: verifier["local"].as_bool().unwrap_or_default(),
-        };
-        let verdict = verify_node(&case["material"], &verifier);
+        let verdict = verdict_of(case, &trust);
         json!({
             "name": case["name"],
             "verifier": case["verifier"],
             "material": case["material"],
             "condition": verdict.as_ref().map_or_else(|unverified| unverified.condition(), |_| ""),
-            "binding_text": verdict.ok().map(|binding| text(&binding.to_bytes())),
+            "binding_text": verdict.ok().map(|node| text(&node.binding().to_bytes())),
         })
     };
     let mut nodes: Vec<Value> = cases_of("nodes")
@@ -1769,7 +1841,7 @@ fn verification_section() -> Value {
     // and checks the placement.
     let keys = node_keys();
     let log = log_store();
-    let local = |role: Role, env: Env, log: &LogStore| json!({"document": b64u(&local_document(&Binding::of(&keys, env, role, log).to_bytes()))});
+    let local = |role: Role, env: Env, log: &LogStore| json!({"document": b64u(&local_document(&classical_binding(&keys, env, role, log).to_bytes()))});
     let verifier = json!({"env": "local", "log": log.to_value(), "format": FORMAT, "local": true});
     let elsewhere = LogStore::new("credential-log-example", "us-west-2", "000000000000", 32)
         .expect("the log store of a case has its form");
@@ -2408,6 +2480,816 @@ fn one_time_section() -> Value {
     json!({ "cases": cases, "transferred": held })
 }
 
+/// The KEM of the hybrid seal: a key pair from its seed, and one encapsulation.
+fn hybrid_kem_section() -> Value {
+    let seed = fixed("hybrid kem seed");
+    let private = HybridPrivate::from_seed(&seed);
+    let public = private.public();
+    let eseed = fixed_eseed("hybrid kem eseed");
+    let (enc, shared_secret) =
+        hybrid_encapsulate(&public, &eseed).expect("the encapsulation of a case is made");
+    let decapsulated =
+        hybrid_decapsulate(&private, &enc).expect("the encapsulation of a case is opened");
+    assert_eq!(*decapsulated, *shared_secret);
+    json!({
+        "name": HYBRID_KEM,
+        "seed": b64u(&seed),
+        "public": b64u(&public),
+        "eseed": b64u(&eseed),
+        "enc": b64u(&enc),
+        "shared_secret": b64u(shared_secret.as_slice()),
+    })
+}
+
+/// The hybrid seal of one message, and the seals that do not open.
+fn hybrid_seal_section() -> Value {
+    let recipient_seed = fixed("hybrid seal recipient seed");
+    let recipient = HybridPrivate::from_seed(&recipient_seed);
+    let recipient_public = recipient.public();
+    let sealed = |name: &str, info: &str, aad: &str, plaintext: &[u8]| {
+        let eseed = fixed_eseed(&format!("hybrid seal {name} eseed"));
+        let (enc, ct) = hpke_seal_hybrid(
+            &recipient_public,
+            info.as_bytes(),
+            aad.as_bytes(),
+            plaintext,
+            &eseed,
+        )
+        .expect("the seal of a case is made");
+        let opened = hpke_open_hybrid(&recipient, &enc, info.as_bytes(), aad.as_bytes(), &ct)
+            .expect("the seal of a case opens");
+        assert_eq!(opened.as_slice(), plaintext);
+        (eseed, enc, ct)
+    };
+    let case = |name: &str, info: &str, aad: &str, plaintext: &[u8]| {
+        let (eseed, enc, ct) = sealed(name, info, aad, plaintext);
+        json!({
+            "name": name,
+            "recipient_seed": b64u(&recipient_seed),
+            "recipient_public": b64u(&recipient_public),
+            "info_text": info,
+            "aad_text": aad,
+            "eseed": b64u(&eseed),
+            "plaintext": b64u(plaintext),
+            "enc": b64u(&enc),
+            "ct": b64u(&ct),
+        })
+    };
+    let (info, aad) = ("the info of a seal", "the aad of a seal");
+    let cases = vec![
+        case("a message", info, aad, b"the plaintext of a seal"),
+        case(
+            "a message without an aad",
+            info,
+            "",
+            b"the plaintext of a seal",
+        ),
+        case("no message", info, aad, b""),
+    ];
+
+    let (_, enc, ct) = sealed("refused", info, aad, b"the plaintext of a seal");
+    let other_seed = fixed("another hybrid seal recipient seed");
+    let refused = |name: &str, seed: &[u8; 32], info: &str, aad: &str, enc: &[u8], ct: &[u8]| {
+        let error = hpke_open_hybrid(
+            &HybridPrivate::from_seed(seed),
+            enc,
+            info.as_bytes(),
+            aad.as_bytes(),
+            ct,
+        )
+        .map(|_| ())
+        .expect_err("a refused seal does not open");
+        json!({
+            "name": name,
+            "recipient_seed": b64u(seed),
+            "info_text": info,
+            "aad_text": aad,
+            "enc": b64u(enc),
+            "ct": b64u(ct),
+            "code": code(error),
+        })
+    };
+    let refused = vec![
+        refused(
+            "another aad",
+            &recipient_seed,
+            info,
+            "another aad",
+            &enc,
+            &ct,
+        ),
+        refused(
+            "another info",
+            &recipient_seed,
+            "another info",
+            aad,
+            &enc,
+            &ct,
+        ),
+        refused("another recipient", &other_seed, info, aad, &enc, &ct),
+        refused(
+            "an enc of 1,119 bytes",
+            &recipient_seed,
+            info,
+            aad,
+            &enc[..1_119],
+            &ct,
+        ),
+        refused(
+            "a ciphertext without its last byte",
+            &recipient_seed,
+            info,
+            aad,
+            &enc,
+            &ct[..ct.len() - 1],
+        ),
+    ];
+    json!({ "cases": cases, "refused": refused })
+}
+
+/// The hybrid log decryption key of an account.
+fn hybrid_account_section() -> Value {
+    let master_key = fixed("master key");
+    let account = AccountKeys::derive(&master_key);
+    let log_hybrid_seed = hkdf_sha256(&master_key, &[], purpose::LOG_HYBRID);
+    assert_eq!(
+        HybridPrivate::from_seed(&log_hybrid_seed).public(),
+        account.log_hybrid_pk()
+    );
+    json!({
+        "master_key": b64u(&master_key),
+        "info_text": purpose::LOG_HYBRID,
+        "log_hybrid_seed": b64u(log_hybrid_seed.as_slice()),
+        "log_hybrid_pk": b64u(&account.log_hybrid_pk()),
+    })
+}
+
+/// The log sealer of the cases: the one a node makes for the account of the cases.
+fn log_sealer() -> ([u8; 64], LogSealer) {
+    let eseed = fixed_eseed("log sealer eseed");
+    let sealer = LogSealer::new(&account().log_hybrid_pk(), &eseed)
+        .expect("the log sealer of the cases is made");
+    (eseed, sealer)
+}
+
+/// The content of a record in its hybrid form: a log sealer and the contents it seals.
+fn hybrid_log_body_section() -> Value {
+    let account = account();
+    let log_hybrid_seed = hkdf_sha256(&fixed("master key"), &[], purpose::LOG_HYBRID);
+    let (eseed, sealer) = log_sealer();
+    let body_secret = sealer.body_secret().expose_secret();
+    let sealed = |label: &str, events: &[Value]| {
+        let salt: [u8; 16] = fixed_prefix(&format!("{label} salt"));
+        let body = sealer
+            .seal_body(events, &salt)
+            .expect("the content of a case is made");
+        assert_eq!(
+            open_body(&account, &body).expect("the content of a case opens"),
+            events
+        );
+        (salt, body)
+    };
+    let case = |name: &str, label: &str, events: Vec<Value>| {
+        let (salt, body) = sealed(label, &events);
+        json!({
+            "name": name,
+            "salt": b64u(&salt),
+            "events": events,
+            "plaintext_text": text(&to_json(&json!({"v": VERSION, "events": events}))),
+            "record_key": b64u(hkdf_sha256(body_secret, &salt, purpose::LOG_BODY_KEY).as_slice()),
+            "body": b64u(&body),
+            "body_hash": body_hash(&body),
+        })
+    };
+    let request = json!({
+        "t": "provider_request",
+        "time_ms": TIME_MS,
+        "record_id": b64u(&fixed_prefix::<16>("oauth record id")),
+        "context": "calendar: list the events of today",
+        "provider": "google",
+        "definitions": "definitions-v1",
+        "definitions_sha256": sha256_hex(b"the bytes of a definition release"),
+        "method": "GET",
+        "host": "www.googleapis.com",
+        "path": "/calendar/v3/calendars/primary/events",
+        "query": "maxResults=10",
+        "body_bytes": 0,
+        "body_sha256": "",
+    });
+    let refresh = json!({"t": "token_refresh", "time_ms": TIME_MS + 1, "provider": "google"});
+    let cases = vec![
+        case(
+            "the first content of a sealer",
+            "log body",
+            vec![request.clone()],
+        ),
+        case(
+            "another content of the same sealer",
+            "second log body",
+            vec![refresh.clone(), request.clone()],
+        ),
+    ];
+
+    let (_, good) = sealed("log body", std::slice::from_ref(&request));
+    let refused = |name: &str, body: Vec<u8>| {
+        let error = open_body(&account, &body).expect_err("a refused content does not open");
+        json!({"name": name, "body": b64u(&body), "code": code(error)})
+    };
+    let mut other_salt = good.clone();
+    other_salt[32 + 1_120] ^= 1;
+    let other_account = AccountKeys::derive(&fixed("another master key"));
+    let elsewhere = LogSealer::new(
+        &other_account.log_hybrid_pk(),
+        &fixed_eseed("another log sealer eseed"),
+    )
+    .expect("the log sealer of a case is made")
+    .seal_body(
+        std::slice::from_ref(&request),
+        &fixed_prefix("log body salt"),
+    )
+    .expect("the content of a case is made");
+    let refused = vec![
+        refused("another salt than the one of the content", other_salt),
+        refused(
+            "a content that ends inside its salt",
+            good[..32 + 1_120 + 8].to_vec(),
+        ),
+        refused(
+            "a content sealed to the hybrid log public key of another account",
+            elsewhere,
+        ),
+    ];
+    json!({
+        "log_hybrid_seed": b64u(log_hybrid_seed.as_slice()),
+        "log_hybrid_pk": b64u(&account.log_hybrid_pk()),
+        "info_text": purpose::LOG_BODY,
+        "exporter_context_text": purpose::LOG_BODY_SECRET,
+        "record_key_info_text": purpose::LOG_BODY_KEY,
+        "eseed": b64u(&eseed),
+        "enc": b64u(sealer.enc()),
+        "body_secret": b64u(body_secret),
+        "cases": cases,
+        "refused": refused,
+    })
+}
+
+/// The binding of a node that states a hybrid sealing key.
+fn hybrid_binding_section() -> Value {
+    let keys = node_keys();
+    let log = log_store();
+    let binding = Binding::of(&keys, Env::Prod, Role::Call, &log);
+    let bytes = binding.to_bytes();
+    assert_eq!(Binding::from_bytes(&bytes).as_ref(), Some(&binding));
+    let seal_hybrid = keys.seal_hybrid_public();
+
+    let refused = |name: &str, stated: Value| {
+        let mut value: Value = serde_json::from_slice(&bytes).expect("a binding is JSON");
+        value["seal_hybrid_hash"] = stated;
+        let changed = to_json(&value);
+        assert_eq!(Binding::from_bytes(&changed), None, "{name}");
+        json!({"name": name, "binding_text": text(&changed)})
+    };
+    let hash = b64u(&Sha256::digest(seal_hybrid));
+    let refused: Vec<Value> = vec![
+        refused("a seal_hybrid_hash of 31 bytes", json!(b64u(&[7u8; 31]))),
+        refused(
+            "a seal_hybrid_hash with a padding character",
+            json!(format!("{hash}=")),
+        ),
+        refused("a seal_hybrid_hash that is no text", Value::Null),
+    ];
+    json!({
+        "node_sign_seed": b64u(&fixed("node sign seed")),
+        "node_seal_private": b64u(&fixed("node seal private")),
+        "node_seal_hybrid_seed": b64u(&fixed("node seal hybrid seed")),
+        "sign": b64u(&keys.sign_public()),
+        "seal": b64u(&keys.seal_public()),
+        "seal_hybrid": b64u(&seal_hybrid),
+        "seal_hybrid_hash": hash,
+        "node": keys.node(),
+        "env": Env::Prod.as_str(),
+        "role": Role::Call.as_str(),
+        "log": log.to_value(),
+        "format": FORMAT,
+        "binding_text": text(&bytes),
+        "local_document_text": text(&local_document(&bytes)),
+        "refused": refused,
+    })
+}
+
+/// The rule of the hybrid sealing key in the verification of a node.
+fn hybrid_verification_section() -> Value {
+    let cases: Value =
+        serde_json::from_str(HYBRID_VERIFICATION_CASES).expect("the file of the cases is JSON");
+    let trust = trust_of_cases(&cases["trust"]);
+    let judged = |case: &Value| {
+        let verdict = verdict_of(case, &trust);
+        json!({
+            "name": case["name"],
+            "verifier": case["verifier"],
+            "material": case["material"],
+            "condition": verdict.as_ref().map_or_else(|unverified| unverified.condition(), |_| ""),
+            "binding_text": verdict.as_ref().ok().map(|node| text(&node.binding().to_bytes())),
+            "seal_hybrid": verdict.ok().and_then(|node| node.seal_hybrid().map(|key| b64u(key))),
+        })
+    };
+    let mut nodes: Vec<Value> = cases["nodes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|case| {
+            let node = judged(&case);
+            assert_eq!(node["condition"], case["condition"], "{}", case["name"]);
+            assert_eq!(node["seal_hybrid"], case["seal_hybrid"], "{}", case["name"]);
+            node
+        })
+        .collect();
+
+    // The same rule at a development node, which reads the document of a development node.
+    let keys = node_keys();
+    let log = log_store();
+    let seal_hybrid = keys.seal_hybrid_public();
+    let other = stranger_node_keys().seal_hybrid_public();
+    let with_hash = Binding::of(&keys, Env::Local, Role::Reserve, &log);
+    let without_hash = classical_binding(&keys, Env::Local, Role::Reserve, &log);
+    let local = |binding: &Binding, seal_hybrid: Option<Value>| {
+        let mut material = json!({"document": b64u(&local_document(&binding.to_bytes()))});
+        if let Some(seal_hybrid) = seal_hybrid {
+            material["seal_hybrid"] = seal_hybrid;
+        }
+        material
+    };
+    let key = b64u(&seal_hybrid);
+    let verifier = json!({"env": "local", "log": log.to_value(), "format": FORMAT, "local": true});
+    for (name, material, condition, returned) in [
+        (
+            "a development node with the hybrid sealing key its binding states",
+            local(&with_hash, Some(json!(key))),
+            "",
+            Some(&seal_hybrid),
+        ),
+        (
+            "attestation: a development node without the hybrid sealing key its binding states",
+            local(&with_hash, None),
+            "attestation",
+            None,
+        ),
+        (
+            "attestation: a development node with the hybrid sealing key of another node",
+            local(&with_hash, Some(json!(b64u(&other)))),
+            "attestation",
+            None,
+        ),
+        (
+            "attestation: a hybrid sealing key of 1,215 bytes",
+            local(&with_hash, Some(json!(b64u(&seal_hybrid[..1_215])))),
+            "attestation",
+            None,
+        ),
+        (
+            "attestation: a hybrid sealing key with a padding character",
+            local(&with_hash, Some(json!(format!("{key}=")))),
+            "attestation",
+            None,
+        ),
+        (
+            "attestation: a hybrid sealing key that is no text",
+            local(&with_hash, Some(Value::Null)),
+            "attestation",
+            None,
+        ),
+        (
+            "a development node whose binding states no hybrid sealing key, with a key in its material",
+            local(&without_hash, Some(json!(key))),
+            "",
+            None,
+        ),
+        (
+            "a development node whose binding states no hybrid sealing key, with a text that is no key in its material",
+            local(&without_hash, Some(json!("no key"))),
+            "",
+            None,
+        ),
+    ] {
+        let node = judged(&json!({
+            "name": name,
+            "verifier": verifier,
+            "material": material,
+        }));
+        assert_eq!(node["condition"], condition, "{name}");
+        assert_eq!(node["seal_hybrid"], json!(returned.map(|key| b64u(key))), "{name}");
+        nodes.push(node);
+    }
+
+    json!({
+        "trust": cases["trust"],
+        "nodes": nodes,
+    })
+}
+
+/// The commands of the section `command` for a node whose binding states a hybrid sealing key:
+/// under the hybrid seal, and with the hybrid log public key of the account.
+fn hybrid_command_section() -> Value {
+    let account = account();
+    let node = node_keys();
+    let other_node = receiving_node_keys();
+    let node_id = node.node();
+    let challenge = b64u(&fixed_prefix::<16>("challenge"));
+
+    let sealed = |payload: &[u8], to: &NodeKeys, label: &str| {
+        seal_command_hybrid(
+            &account,
+            &node_id,
+            &to.seal_hybrid_public(),
+            payload,
+            &fixed_eseed(&format!("{label} hybrid eseed")),
+        )
+        .expect("the envelope of a case is made")
+    };
+    let signed_text = |envelope: &Value| {
+        let bytes =
+            |key: &str| b64u_decode(envelope[key].as_str().unwrap_or_default()).expect("base64url");
+        node.open_hybrid(
+            &bytes("enc"),
+            purpose::COMMAND_SEAL.as_bytes(),
+            node_id.as_bytes(),
+            &bytes("ct"),
+        )
+        .map(|signed| text(signed.expose_secret()))
+        .expect("the envelope of a case opens")
+    };
+
+    let seen = Setting::on(4_503_599_627_370_001, 30);
+    let deposited = one_time_object(
+        "one-time value id",
+        json!(["shop.example"]),
+        "900101-1234567",
+    );
+    let nonces: [[u8; 16]; 5] = [
+        fixed_prefix("renew nonce"),
+        fixed_prefix("set nonce"),
+        fixed_prefix("set again nonce"),
+        fixed_prefix("off nonce"),
+        fixed_prefix("deposit nonce"),
+    ];
+    let to = |index: usize| Addressed {
+        user_id: USER_ID,
+        node: &node_id,
+        challenge: &challenge,
+        nonce: &nonces[index],
+        hybrid: true,
+    };
+    let payloads: Vec<(&str, Vec<u8>)> = vec![
+        ("renew", renew_payload(&account, &to(0)).to_vec()),
+        (
+            "set, from the state without a setting",
+            set_payload(&account, &to(1), None, 30, 4_503_599_627_370_001).to_vec(),
+        ),
+        (
+            "set, from a setting the screen showed",
+            set_payload(&account, &to(2), Some(&seen), 7, 1_234_567_890_123).to_vec(),
+        ),
+        (
+            "off",
+            off_payload(&account, &to(3), 2_345_678_901_234).to_vec(),
+        ),
+        (
+            "deposit",
+            deposit_payload(&account, &to(4), &deposited).to_vec(),
+        ),
+    ];
+    let cases: Vec<Value> = payloads
+        .iter()
+        .map(|(name, payload)| {
+            let envelope = sealed(payload, &node, name);
+            let opened = open_command(&node, &envelope).expect("the command of a case opens");
+            assert!(opened.body.is_ok(), "{name}");
+            json!({
+                "name": name,
+                "command": opened.command,
+                "eseed": b64u(&fixed_eseed(&format!("{name} hybrid eseed"))),
+                "payload_text": text(payload),
+                "sig": b64u(&account.sign_detached(purpose::COMMAND, payload)),
+                "signed_text": signed_text(&envelope),
+                "envelope": envelope,
+            })
+        })
+        .collect();
+
+    // Envelopes a node answers with a failure response: the checks 1 and 2.
+    let renew = &payloads[0].1;
+    let refused = |name: &str, envelope: Value| {
+        let error = open_command(&node, &envelope).expect_err("a refused command does not open");
+        json!({"name": name, "envelope": envelope, "code": code(error)})
+    };
+    let good = sealed(renew, &node, "refused");
+    let mut other_kem = good.clone();
+    other_kem["kem"] = json!("x25519");
+    let mut unnamed = good.clone();
+    unnamed
+        .as_object_mut()
+        .expect("an envelope is an object")
+        .remove("kem");
+    let mut named = seal_command(
+        &account,
+        &node_id,
+        &node.seal_public(),
+        renew,
+        &fixed("refused hpke seed"),
+    )
+    .expect("the envelope of a case is made");
+    named["kem"] = json!(HYBRID_KEM);
+    let refused: Vec<Value> = vec![
+        refused("the name of another KEM", other_kem),
+        refused("a hybrid seal in an envelope that names no KEM", unnamed),
+        refused("a classical seal in an envelope that names the KEM", named),
+        refused(
+            "an envelope sealed to the hybrid key of another node under the name of this node",
+            sealed(renew, &other_node, "refused"),
+        ),
+    ];
+
+    // Commands a node answers with a signed reply that states a failure: check 6.
+    let changed = |stated: Value| {
+        let mut command: Value = serde_json::from_slice(renew).expect("a payload is JSON");
+        command["log_hybrid_pk"] = stated;
+        to_json(&command)
+    };
+    let replied = |name: &str, payload: Vec<u8>| {
+        let envelope = sealed(&payload, &node, "replied");
+        let opened = open_command(&node, &envelope).expect("the command opens");
+        let error = opened.body.expect_err("the form of the command is wrong");
+        json!({
+            "name": name,
+            "envelope": envelope,
+            "payload_text": text(&payload),
+            "command": opened.command,
+            "nonce": opened.nonce,
+            "code": code(error),
+        })
+    };
+    let log_hybrid_pk = account.log_hybrid_pk();
+    let replied: Vec<Value> = vec![
+        replied(
+            "a log_hybrid_pk of 1,215 bytes",
+            changed(json!(b64u(&log_hybrid_pk[..1_215]))),
+        ),
+        replied(
+            "a log_hybrid_pk no hybrid seal can be made for",
+            changed(json!(b64u(&[0xffu8; 1216]))),
+        ),
+    ];
+
+    json!({
+        "master_key": b64u(&fixed("master key")),
+        "node_sign_seed": b64u(&fixed("node sign seed")),
+        "node_seal_private": b64u(&fixed("node seal private")),
+        "node_seal_hybrid_seed": b64u(&fixed("node seal hybrid seed")),
+        "node": node_id,
+        "node_seal_hybrid": b64u(&node.seal_hybrid_public()),
+        "user_id": USER_ID,
+        "challenge": challenge,
+        "log_hybrid_pk": b64u(&log_hybrid_pk),
+        "info_text": purpose::COMMAND_SEAL,
+        "aad_text": node_id,
+        "signed_context_text": purpose::COMMAND,
+        "cases": cases,
+        "refused": refused,
+        "replied": replied,
+    })
+}
+
+/// The delegation transfer to a node whose binding states a hybrid sealing key: under the
+/// hybrid seal, with the log sealer of a delegation.
+fn hybrid_transfer_section() -> Value {
+    let giving = node_keys();
+    let receiving = receiving_node_keys();
+    let log = log_store();
+    let from = Binding::of(&giving, Env::Prod, Role::Call, &log);
+    let to = Binding::of(&receiving, Env::Prod, Role::Reserve, &log);
+    let to_seal_hybrid = receiving.seal_hybrid_public();
+    let to_node = VerifiedNode::from_verified_binding(
+        to.clone(),
+        &json!({"seal_hybrid": b64u(&to_seal_hybrid)}),
+    )
+    .expect("the material of a case holds the hybrid sealing key of its binding");
+    let first = account();
+    let second = AccountKeys::derive(&fixed("another master key"));
+    let held = HeldOneTime {
+        one_time: OneTime::from_value(&one_time_object(
+            "one-time value id",
+            json!("any"),
+            "900101-1234567",
+        ))
+        .expect("the one-time value of a case has its form"),
+        deposited_ms: TIME_MS - 60_000,
+    };
+    let (_, sealer) = log_sealer();
+    let delegations = vec![
+        TransferDelegation {
+            user_id: USER_ID.to_string(),
+            sign_pk: first.sign_pk(),
+            log_pk: first.log_pk(),
+            user_key: first.user_key(),
+            deadline_ms: TIME_MS + 30 * DAY_MS,
+            period_days: 30,
+            one_time: vec![held],
+            log_sealer: Some(sealer.clone()),
+        },
+        TransferDelegation {
+            user_id: "user-0002".to_string(),
+            sign_pk: second.sign_pk(),
+            log_pk: second.log_pk(),
+            user_key: second.user_key(),
+            deadline_ms: TIME_MS + DAY_MS,
+            period_days: 1,
+            one_time: Vec::new(),
+            log_sealer: None,
+        },
+    ];
+    let eseed = fixed_eseed("transfer hybrid eseed");
+    let envelope = seal_transfer(&giving, &to_node, TIME_MS, &delegations, &eseed)
+        .expect("the transfer of a case is made");
+    let taken = open_transfer(&receiving, &from, &envelope).expect("the transfer of a case opens");
+    assert_eq!(taken.len(), delegations.len());
+    let carried: Vec<Option<&[u8; 1120]>> = taken
+        .iter()
+        .map(|taken| taken.log_sealer.as_ref().map(LogSealer::enc))
+        .collect();
+    assert_eq!(carried, [Some(sealer.enc()), None]);
+
+    let aad = format!("{}\n{}", from.node(), to.node());
+    let bytes =
+        |key: &str| b64u_decode(envelope[key].as_str().unwrap_or_default()).expect("base64url");
+    let signed = receiving
+        .open_hybrid(
+            &bytes("enc"),
+            purpose::TRANSFER_SEAL.as_bytes(),
+            aad.as_bytes(),
+            &bytes("ct"),
+        )
+        .expect("the transfer of a case opens");
+    let signed_value: Value =
+        serde_json::from_slice(signed.expose_secret()).expect("the signed transfer is JSON");
+    let payload =
+        b64u_decode(signed_value["payload"].as_str().unwrap_or_default()).expect("base64url");
+
+    let refused = |name: &str, envelope: Value| {
+        let error = open_transfer(&receiving, &from, &envelope)
+            .expect_err("a refused transfer does not open");
+        json!({"name": name, "envelope": envelope, "code": code(error)})
+    };
+    let mut other_kem = envelope.clone();
+    other_kem["kem"] = json!("x25519");
+    let mut unnamed = envelope.clone();
+    unnamed
+        .as_object_mut()
+        .expect("an envelope is an object")
+        .remove("kem");
+    // A payload of another form, signed by the giving node and sealed to the receiving one.
+    let resealed = |change: &dyn Fn(&mut Value)| {
+        let mut body: Value = serde_json::from_slice(&payload).expect("a payload is JSON");
+        change(&mut body);
+        let changed = to_json(&body);
+        let signed = to_json(&json!({
+            "payload": b64u(&changed),
+            "sig": b64u(&giving.sign_detached(purpose::TRANSFER, &changed)),
+        }));
+        let (enc, ct) = hpke_seal_hybrid(
+            &to_seal_hybrid,
+            purpose::TRANSFER_SEAL.as_bytes(),
+            aad.as_bytes(),
+            &signed,
+            &eseed,
+        )
+        .expect("the envelope of a case is sealed");
+        json!({
+            "v": VERSION,
+            "from": from.node(),
+            "to": to.node(),
+            "enc": b64u(&enc),
+            "ct": b64u(&ct),
+            "kem": HYBRID_KEM,
+        })
+    };
+    let refused: Vec<Value> = vec![
+        refused("the name of another KEM", other_kem),
+        refused("a hybrid seal in an envelope that names no KEM", unnamed),
+        refused(
+            "a log_sender whose enc has 1,119 bytes",
+            resealed(&|body| {
+                body["delegations"][0]["log_sender"]["enc"] = json!(b64u(&sealer.enc()[..1_119]))
+            }),
+        ),
+        refused(
+            "a log_sender without its secret",
+            resealed(&|body| {
+                body["delegations"][0]["log_sender"] = json!({"enc": b64u(sealer.enc())})
+            }),
+        ),
+    ];
+
+    json!({
+        "from_sign_seed": b64u(&fixed("node sign seed")),
+        "from_seal_private": b64u(&fixed("node seal private")),
+        "from_seal_hybrid_seed": b64u(&fixed("node seal hybrid seed")),
+        "to_sign_seed": b64u(&fixed("receiving node sign seed")),
+        "to_seal_private": b64u(&fixed("receiving node seal private")),
+        "to_seal_hybrid_seed": b64u(&fixed("receiving node seal hybrid seed")),
+        "to_seal_hybrid": b64u(&to_seal_hybrid),
+        "from": from.node(),
+        "to": to.node(),
+        "from_binding_text": text(&from.to_bytes()),
+        "to_binding_text": text(&to.to_bytes()),
+        "time_ms": TIME_MS,
+        "eseed": b64u(&eseed),
+        "payload_text": text(&payload),
+        "signed_context_text": purpose::TRANSFER,
+        "signed_text": text(signed.expose_secret()),
+        "info_text": purpose::TRANSFER_SEAL,
+        "aad_text": aad,
+        "envelope": envelope,
+        "refused": refused,
+    })
+}
+
+/// A value `vault/release` hands out to a caller that names `seal_to_hybrid`.
+fn hybrid_vault_release_section() -> Value {
+    let private = fixed("release receiver private key");
+    let seed = fixed("release receiver hybrid seed");
+    let receiver = Receiver::from_random_hybrid(&private, &seed);
+    let stated = receiver
+        .seal_to_hybrid()
+        .expect("the receiver of the case names a hybrid key");
+    let seal_to_hybrid = SealToHybrid::parse(&stated).expect("the key of a case can be sealed to");
+    let id = b64u(&fixed_prefix::<16>("released record id"));
+    let (field, origin, value) = (
+        "password",
+        "https://shop.example",
+        "correct horse battery staple",
+    );
+    let eseed = fixed_eseed("release hybrid eseed");
+    let sealed = seal_released_hybrid(
+        &seal_to_hybrid,
+        USER_ID,
+        &id,
+        field,
+        &Origin::parse(origin).expect("the origin of a case has its form"),
+        &Secret::new(value.to_string()),
+        &eseed,
+    )
+    .expect("the value of a case is sealed");
+    let opened = receiver
+        .open(USER_ID, &id, field, origin, &sealed)
+        .expect("the value of a case opens");
+    assert_eq!(opened.as_slice(), value.as_bytes());
+
+    let key = seal_to_hybrid.public_key();
+    let seal_to_hybrid_texts: Vec<Value> = [
+        stated.clone(),
+        b64u(&[0xffu8; 1216]),
+        b64u(&key[..1_215]),
+        format!("{stated}="),
+        receiver.seal_to(),
+        String::new(),
+    ]
+    .into_iter()
+    .map(|stated| json!({"text": stated, "valid": SealToHybrid::parse(&stated).is_some()}))
+    .collect();
+    json!({
+        "seal_to_hybrid_seed": b64u(&seed),
+        "seal_to_hybrid": stated,
+        "user_id": USER_ID,
+        "id": id,
+        "field": field,
+        "origin": origin,
+        "info_text": purpose::VAULT_RELEASE,
+        "aad_text": text(&released_aad(USER_ID, &id, field, origin)),
+        "eseed": b64u(&eseed),
+        "value": b64u(value.as_bytes()),
+        "value_text": value,
+        "sealed": serde_json::to_value(&sealed).expect("a sealed value is JSON"),
+        "seal_to_hybrid_texts": seal_to_hybrid_texts,
+    })
+}
+
+/// The formats of the hybrid seal.
+fn hybrid_section() -> Value {
+    json!({
+        "description": "The formats of the hybrid seal: HPKE (RFC 9180) in base mode with the KEM MLKEM768-X25519 (X-Wing, KEM id 0x647a), HKDF-SHA256 (KDF id 0x0001) and ChaCha20-Poly1305 (AEAD id 0x0003). The JSON of the formats names the KEM `mlkem768-x25519`. The private key of a hybrid key pair is its 32-byte seed, used as it is: a key that ends with `_seed` holds it. The public key of a pair has 1,216 bytes and `enc` has 1,120 bytes. An `eseed` is the 64 random bytes of one encapsulation: the first 32 are the randomness of the ML-KEM-768 encapsulation and the last 32 the X25519 private key of the sender, so a sealing with that `eseed` gives the `enc` and the `ct` of the case. The `info` and the `aad` of a hybrid seal are those of the classical seal of the same place. The other sections of this file hold the classical formats: what a node whose binding states no `seal_hybrid_hash` and a device that makes no hybrid seal exchange. The cases under `verification` hold signatures that are made with random bytes: they are read from protocol/tests/fixtures/verification-cases-hybrid.json, and their verdicts are computed when this file is written. Every other value is derived from a label and is the same on every run.",
+        "kem": hybrid_kem_section(),
+        "seal": hybrid_seal_section(),
+        "account": hybrid_account_section(),
+        "log_body": hybrid_log_body_section(),
+        "binding": hybrid_binding_section(),
+        "verification": hybrid_verification_section(),
+        "command": hybrid_command_section(),
+        "transfer": hybrid_transfer_section(),
+        "vault_release": hybrid_vault_release_section(),
+    })
+}
+
 /// The whole file.
 fn vectors() -> Value {
     json!({
@@ -2433,6 +3315,7 @@ fn vectors() -> Value {
         "vault_release": vault_release_section(),
         "vault_totp": vault_totp_section(),
         "one_time": one_time_section(),
+        "hybrid": hybrid_section(),
     })
 }
 

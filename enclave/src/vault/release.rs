@@ -11,6 +11,11 @@
 //! the value is no plaintext on its way through the host program and the gateway. A TOTP seed
 //! never leaves: what leaves is the code the node computes from it.
 //!
+//! A caller names an X25519 public key (`seal_to`) and, when it knows the hybrid seal, an
+//! X-Wing public key as well (`seal_to_hybrid`). The node seals the value to the hybrid key
+//! when the call names one, and its answer states the KEM then. Every other call gets the
+//! classical seal to `seal_to`.
+//!
 //! | Source of the value | `field` | What is handed out | Event |
 //! | --- | --- | --- | --- |
 //! | a record of kind `vault_password` | `password` | `value` of the plaintext | `secret_release` |
@@ -41,8 +46,11 @@ use axum::response::Response;
 use credential_enclave_protocol::encoding::b64u_decode_array;
 use credential_enclave_protocol::keys::is_key_id;
 use credential_enclave_protocol::record::{Kind, VAULT_PROVIDER};
+use credential_enclave_protocol::seal::HYBRID_ESEED_BYTES;
+use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::vault::{
-    read_member, released_member, seal_released, totp_code, NamedSecret, Origin, SealTo, FIELD,
+    read_member, released_member, seal_released, seal_released_hybrid, totp_code, NamedSecret,
+    Origin, SealTo, SealToHybrid, SealedValue, FIELD,
 };
 use credential_enclave_protocol::ProtocolError;
 use serde_json::{json, Value};
@@ -63,6 +71,79 @@ const KINDS: [Kind; 4] = [
 pub async fn release(State(node): State<Arc<Node>>, request: Request) -> Response {
     let outcome = released(&node, request).await;
     respond_use(&node, outcome)
+}
+
+/// The keys a call names for the seal of its value: `seal_to` and, in the call of a caller
+/// that knows the hybrid seal, `seal_to_hybrid`.
+struct Sealing {
+    seal_to: SealTo,
+    seal_to_hybrid: Option<SealToHybrid>,
+}
+
+impl Sealing {
+    /// Reads the keys of a call. `seal_to` is required. `seal_to_hybrid`, when the call holds
+    /// that key, is the base64url of 1,216 bytes a hybrid seal can be made for.
+    fn of(body: &JsonBody) -> Result<Sealing, ApiError> {
+        let seal_to = SealTo::parse(body.text("seal_to")?)
+            .ok_or_else(|| ApiError::invalid("seal_to is missing or invalid"))?;
+        let seal_to_hybrid = match body.get("seal_to_hybrid") {
+            None => None,
+            Some(stated) => Some(
+                stated
+                    .as_str()
+                    .and_then(SealToHybrid::parse)
+                    .ok_or_else(|| ApiError::invalid("seal_to_hybrid is invalid"))?,
+            ),
+        };
+        Ok(Sealing {
+            seal_to,
+            seal_to_hybrid,
+        })
+    }
+
+    /// Seals `value` for the caller: the hybrid seal to `seal_to_hybrid` when the call names
+    /// that key, and the classical seal to `seal_to` otherwise. `id` is the `id` of the record
+    /// or of the one-time value.
+    fn seal(
+        &self,
+        node: &Node,
+        user_id: &str,
+        id: &str,
+        field: &str,
+        origin: &Origin,
+        value: &Secret<String>,
+    ) -> Result<SealedValue, ApiError> {
+        let sealed = match &self.seal_to_hybrid {
+            Some(seal_to_hybrid) => {
+                let eseed = Secret::<[u8; HYBRID_ESEED_BYTES]>::try_from_fn(|bytes| {
+                    node.platform.fill_random(bytes)
+                })?;
+                seal_released_hybrid(
+                    seal_to_hybrid,
+                    user_id,
+                    id,
+                    field,
+                    origin,
+                    value,
+                    eseed.expose_secret(),
+                )?
+            }
+            None => {
+                let random =
+                    Secret::<[u8; 32]>::try_from_fn(|bytes| node.platform.fill_random(bytes))?;
+                seal_released(
+                    &self.seal_to,
+                    user_id,
+                    id,
+                    field,
+                    origin,
+                    value,
+                    random.expose_secret(),
+                )?
+            }
+        };
+        Ok(sealed)
+    }
 }
 
 /// The `key_id` and the `id` of the one-time value a call names with `one_time`.
@@ -94,8 +175,7 @@ async fn released(node: &Node, request: Request) -> Result<Response, ApiError> {
     let field = body.text("field")?.to_string();
     let origin = Origin::parse(body.text("origin")?)
         .ok_or_else(|| ApiError::invalid("origin is missing or invalid"))?;
-    let seal_to = SealTo::parse(body.text("seal_to")?)
-        .ok_or_else(|| ApiError::invalid("seal_to is missing or invalid"))?;
+    let sealing = Sealing::of(&body)?;
 
     let Some((key_id, id)) = named else {
         // 3 to 5. A record: its kind and the field the call asks for belong together.
@@ -149,15 +229,7 @@ async fn released(node: &Node, request: Request) -> Result<Response, ApiError> {
         };
         drop(plaintext);
         // 11
-        let sealed = seal_released(
-            &seal_to,
-            &user_id,
-            &record.id,
-            &field,
-            &origin,
-            &value,
-            &node.random()?,
-        )?;
+        let sealed = sealing.seal(node, &user_id, &record.id, &field, &origin, &value)?;
         return Ok(json_ok(&Released { sealed, log_item }));
     };
 
@@ -194,15 +266,7 @@ async fn released(node: &Node, request: Request) -> Result<Response, ApiError> {
         ));
     }
     // 11. The first time the node hands the value out is its first use on this node.
-    let sealed = seal_released(
-        &seal_to,
-        &user_id,
-        &id,
-        &field,
-        &origin,
-        &value.value,
-        &node.random()?,
-    )?;
+    let sealed = sealing.seal(node, &user_id, &id, &field, &origin, &value.value)?;
     one_time::note_use(node, &view, &id);
     Ok(json_ok(&Released { sealed, log_item }))
 }

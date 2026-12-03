@@ -25,6 +25,8 @@ account signing seed     = HKDF(ikm = MK, salt = none, info = "pickle.secure.v1.
                            -> Ed25519 key pair, public key sign_pk
 log decryption private   = HKDF(ikm = MK, salt = none, info = "pickle.secure.v1.log", 32)
                            -> X25519 private key, public key log_pk
+hybrid log seed          = HKDF(ikm = MK, salt = none, info = "pickle.secure.v1.log-hybrid", 32)
+                           -> X-Wing key pair, public key log_hybrid_pk              (1,216 bytes)
 user key UK              = HKDF(ikm = MK, salt = none, info = "pickle.secure.v1.user-key", 32)
 key_id                   = hex(the first 8 bytes of SHA-256(sign_pk))                (16 characters)
 
@@ -35,17 +37,78 @@ log name key NK          = HKDF(ikm = UK, salt = none, info = "pickle.secure.v4.
 node identifier          = b64u(node signing public key)                             (43 characters)
 ```
 
-HKDF is HKDF-SHA256 (RFC 5869), and "salt = none" is the salt of length zero. A node never
-receives the master key. It receives the user key and the two public keys (`sign_pk`, `log_pk`)
-from the device.
+HKDF is HKDF-SHA256 (RFC 5869), and "salt = none" is the salt of length zero. The hybrid log
+seed is the private key of an X-Wing key pair, as it is (below). A node never receives the
+master key. It receives the user key and the public keys of the account from the device:
+`sign_pk`, `log_pk` and, in the commands of a secure program that makes hybrid seals,
+`log_hybrid_pk`.
 
-A node makes two key pairs when its process starts, inside the enclave: an Ed25519 signing key
-and an X25519 sealing key. Both live as long as the node process.
+A node makes three key pairs when its process starts, inside the enclave: an Ed25519 signing
+key, an X25519 sealing key and an X-Wing hybrid sealing key. They live as long as the node
+process.
 
 Encryption that only its recipient opens is HPKE (RFC 9180) in base mode, one message per seal,
-with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305 (`seal.rs`). A seal is `enc`
-(32 bytes) and `ct` (the ciphertext with its 16-byte tag). Every use has an `info` and an `aad`
-of its own.
+with HKDF-SHA256 (KDF id `0x0001`), ChaCha20-Poly1305 (AEAD id `0x0003`) and one of two KEMs
+(`seal.rs`):
+
+| Seal | KEM | Recipient key | `enc` |
+| --- | --- | --- | --- |
+| classical | DHKEM(X25519, HKDF-SHA256), KEM id `0x0020` | an X25519 public key, 32 bytes | 32 bytes |
+| hybrid | `MLKEM768-X25519` (X-Wing), KEM id `0x647a` | an X-Wing public key, 1,216 bytes | 1,120 bytes |
+
+A seal is `enc` and `ct` (the ciphertext with its 16-byte tag). Every use has an `info` and an
+`aad` of its own, and the hybrid seal of a use has the `info` and the `aad` of its classical
+seal: the KEM id is part of every value the key schedule of HPKE derives, so the two never give
+the same key. Where a seal is written as JSON, `"kem":"mlkem768-x25519"` beside `enc` and `ct`
+names the hybrid seal, a seal without `kem` is the classical one, and a reader takes no seal of
+another `kem`.
+
+The KEM of the hybrid seal joins ML-KEM-768 (FIPS 203) and X25519: its shared secret stays
+secret as long as one of the two does. The private key of an X-Wing key pair is its 32-byte
+seed, used as it is: it does not pass through the key derivation of HPKE. The public key is the
+ML-KEM-768 encapsulation key (1,184 bytes) with the X25519 public key behind it, and `enc` is
+the ML-KEM-768 ciphertext (1,088 bytes) with the X25519 public key of the sender behind it. One
+hybrid seal takes 64 random bytes: 32 for the encapsulation of ML-KEM-768 and, behind them, the
+32 of the X25519 private key of the sender. A hybrid seal can be made for a public key whose
+first 1,184 bytes pass the check of an ML-KEM-768 encapsulation key (FIPS 203 section 7.2), and
+for no other: the 32 bytes behind them are an X25519 public key whatever they are.
+
+**What the hybrid seal is for, and where it ends.** A classical seal that is recorded today
+opens later for whoever can then compute an X25519 private key from its public key. A hybrid
+seal stays closed to that party as long as ML-KEM-768 holds, and to a party that breaks
+ML-KEM-768 as long as X25519 holds. Four seals have a hybrid form: the envelope of a command,
+which carries the user key, the envelope of a delegation transfer, the content of a record of
+the credential log, and a vault value that is handed out. The sections below state when each of
+them is hybrid. This is where it ends:
+
+- **Both ends have to know the hybrid seal.** A seal is hybrid when the party that makes it and
+  the party it is for are both of a release that knows the hybrid seal. A node that states a
+  hybrid sealing key still opens the classical envelope of a command and of a delegation
+  transfer, because a secure program and a node of an earlier release make no other, and it
+  seals a vault value classically for a caller that names no hybrid key. So the seal is
+  classical wherever a node or a secure program of an earlier release is one of the two ends.
+  What a carrier cannot do is take the hybrid seal of a command, of a delegation transfer or of
+  a content of the credential log away on the way: a party that makes hybrid seals makes no
+  classical one for a node whose binding states a hybrid sealing key, the binding is inside the
+  attestation document, and the key a log sealer is made for is inside the signed and sealed
+  payload of a command.
+- **A vault value that is handed out is sealed to the keys its call names.** That call is not
+  signed. A carrier that takes `seal_to_hybrid` out of it gets the classical seal, as a carrier
+  that puts a key of its own into `seal_to` gets the value: the caller and every carrier of that
+  call are the operator domain. The hybrid seal of that value is closed to a party that records
+  the call and its answer and changes neither.
+- **What was sealed classically stays so.** A content of the credential log that a node sealed
+  classically stays in the log store under that seal for its retention of 365 days, and an
+  envelope that was recorded on its way stays a classical envelope.
+- **Signatures are as they were.** The signatures of the account signing key and of the node
+  signing key, the attestation document, the proof of a release and the operator signature are
+  classical. A signature has to be forged at the time it is verified, so a recording made
+  today is of no use against one.
+- **The credential record is as it was.** It has no key exchange: its key comes from the user
+  key through HKDF, and its cipher is ChaCha20-Poly1305.
+- **A log sealer serves many contents.** A node keeps the value that opens the hybrid contents
+  it sealed for a key in its memory, which it does not do for classical contents (the
+  credential log, below).
 
 ## The credential record (`record.rs`)
 
@@ -82,12 +145,20 @@ The binding is the value a node puts into its attestation document.
 ```text
 binding = UTF-8(JSON {"v":4,"sign":b64u(node signing public key),"seal":b64u(node sealing public key),
                       "env":"prod","role":"call",
-                      "log":{"name":"...","region":"...","account":"...","buckets":n},"format":4})
+                      "log":{"name":"...","region":"...","account":"...","buckets":n},"format":4,
+                      "seal_hybrid_hash":b64u(SHA-256(node hybrid sealing public key))})
 ```
 
 `env` (`prod`, `dev` or `alpha`), `role` (`call` or `reserve`) and `log` are the values
 a node received at boot, and `format` is the format number of the credential log in the source
 of the node program. A node does not change its binding after boot.
+
+`seal_hybrid_hash` is the last key. The hybrid sealing public key of a node is 1,216 bytes and
+a binding is at most 512 bytes, so the binding states the SHA-256 of the key, and the key
+itself travels beside the attestation document (below). The binding of a node of a release
+before the hybrid sealing key does not hold `seal_hybrid_hash` and ends with `"format":4}`: a
+seal to such a node is a classical seal. A binding whose `seal_hybrid_hash` is not the
+base64url of 32 bytes is no binding.
 
 | Key of `log` | Form |
 | --- | --- |
@@ -117,7 +188,6 @@ takes no log store whose name is longer than 49 characters: the name of a hashed
 characters longer, and Amazon S3 allows 63.
 
 A node writes the record of the events of a call to the hashed bucket of the key. It writes a
-A node writes the record of the events of a call to the hashed bucket of the key. It writes a
 setting record to both buckets, as one object of one name and one content: to the hashed bucket
 first, and to the numbered bucket once the hashed bucket confirmed it, so no setting record a
 node from `v3.1.0` on makes stands in the numbered bucket alone. A setting record one of the two
@@ -143,8 +213,9 @@ node of this release therefore runs only where every node is of `v3.1.0` or late
 
 The attestation document of a node is the document its Nitro Secure Module made once, when the
 node finished booting, with the binding as its `user_data`. It shows that the private keys of
-the two public keys of the binding were made inside the enclave of the measurement the document
-states. The verification checks the COSE signature, the certificate chain up to a Nitro root of
+the public keys the binding states (the signing key, the sealing key and, by its SHA-256, the
+hybrid sealing key) were made inside the enclave of the measurement the document states. The
+verification checks the COSE signature, the certificate chain up to a Nitro root of
 `protocol/trust/` at the time the document states, that the enclave does not run in debug mode
 (no PCR of the measurement is all zero), and the form of the binding.
 
@@ -152,17 +223,32 @@ The **verification material** of a node is what the operator domain carries to a
 
 ```json
 {"document": "<b64u of the attestation document>", "proof": {the proof of its node release},
- "operator_signature": {the operator signature of that node release}}
+ "operator_signature": {the operator signature of that node release},
+ "seal_hybrid": "<b64u of the hybrid sealing public key of the node, 1,216 bytes>"}
 ```
+
+`seal_hybrid` is the value a node returns beside its attestation document. The material of a
+node whose binding states no `seal_hybrid_hash` needs none.
 
 A node passes only when every condition holds:
 
 | Condition | What is checked |
 | --- | --- |
-| attestation | the document passes the verification above |
+| attestation | the document passes the verification above, and the material keeps the rule of the hybrid sealing key (below) |
 | proof | the proof verifies for the kind `node`, and `pcr0`, `pcr1` and `pcr2` of its release statement are the measurement of the document |
 | operator signature | the operator signature verifies for that release statement and the env of the verifier |
 | placement | `env`, `log` and `format` of the binding are those of the verifier |
+
+**The rule of the hybrid sealing key.** When the binding of the document states
+`seal_hybrid_hash`, `seal_hybrid` of the material is the base64url of 1,216 bytes whose SHA-256
+is that value. A material without `seal_hybrid`, with a value of another form or another
+length, or with bytes of another SHA-256 verifies no node. When the binding states no
+`seal_hybrid_hash`, `seal_hybrid` of the material is not read, whatever it holds: the node has
+no hybrid sealing key, and a seal to it is classical. A verifier that makes hybrid seals seals
+to a node that passed with a hybrid sealing key with the hybrid seal only. So whoever carries
+the material cannot make a verifier seal classically to a node that states a hybrid sealing
+key: the hash is inside the document AWS signed, and a material without the key of that hash
+fails.
 
 A device hands a user key to a node, and a node hands a delegation to another node, only after
 this verification. The conditions are the same on both ways. What is carried proves itself, so
@@ -284,10 +370,17 @@ signed   = UTF-8(JSON {"payload": b64u(payload),
 envelope = JSON {"v":4,"node":"<node>","enc":b64u,"ct":b64u}
            HPKE seal: recipient = the sealing public key of that node,
                       info = UTF-8("pickle.secure.v4.command"), aad = UTF-8(<node>), plaintext = signed
+envelope = JSON {"v":4,"node":"<node>","enc":b64u,"ct":b64u,"kem":"mlkem768-x25519"}
+           hybrid HPKE seal: recipient = the hybrid sealing public key of that node,
+                      the same info, aad and plaintext
 ```
 
 The operator domain carries the envelope. It can neither make a command nor read the key inside
-one. A command is one of:
+one. The envelope without `kem` is the classical seal, and the envelope with `kem` the hybrid
+seal. A secure program that makes hybrid seals seals the commands for a node whose binding
+states a hybrid sealing key with the hybrid seal only. A node opens both, so a secure program
+of an earlier release goes on sending the classical envelope. A node takes no envelope whose
+`kem` is another value (`invalid_request`). A command is one of:
 
 ```json
 {"v":4,"type":"renew","user_id":"...","node":"<node>","challenge":"...","nonce":"...",
@@ -305,6 +398,13 @@ one. A command is one of:
 and `set` carry the user key. `off` carries the log name key in its place. `challenge` is a
 value the node gave out just before: a node takes a command once, and only with a challenge of
 its own, so a kept command cannot be delivered later.
+
+`renew`, `set` and `off` can carry the hybrid log public key of the account directly behind
+`log_pk`: `"log_hybrid_pk":b64u(1,216 bytes)`. A secure program that makes hybrid seals writes
+it into a command for a node whose binding states a hybrid sealing key, and into no other
+command. A node that receives it seals the contents of the records of the key to it (the
+credential log, below). A command whose `log_hybrid_pk` is not the base64url of 1,216 bytes a
+hybrid seal can be made for is `invalid_request`.
 
 The node answers a command whose signature verified with a reply it signs:
 
@@ -327,11 +427,34 @@ signed   = UTF-8(JSON {"payload": b64u(payload),
 envelope = JSON {"v":4,"from":"<giving node>","to":"<receiving node>","enc":b64u,"ct":b64u}
            HPKE seal: recipient = the sealing public key of the receiving node,
                       info = UTF-8("pickle.secure.v4.transfer"), aad = UTF-8(from + "\n" + to), plaintext = signed
+envelope = JSON {"v":4,"from":"<giving node>","to":"<receiving node>","enc":b64u,"ct":b64u,
+                 "kem":"mlkem768-x25519"}
+           hybrid HPKE seal: recipient = the hybrid sealing public key of the receiving node,
+                      the same info, aad and plaintext
 ```
 
 Both nodes verified each other first. The giving node writes the deadline and the period of a
 delegation as they are, so a transfer does not move a deadline. A transfer carries at most
 1,000 delegations.
+
+The giving node makes the hybrid envelope for a receiving node whose binding states a hybrid
+sealing key, and the classical envelope for every other one: a node of an earlier release opens
+no other. A node opens both, and takes no envelope whose `kem` is another value
+(`invalid_request`).
+
+Inside a hybrid envelope, and inside no other, a delegation whose giving node holds a log
+sealer (the credential log, below) carries it behind `one_time`:
+
+```text
+"log_sender":{"enc":b64u(1,120 bytes),"secret":b64u(the 32 bytes of body_secret)}
+```
+
+The delegation a transfer creates on the receiving node gets that log sealer, and the node goes
+on sealing the contents of the records of the key with it. A delegation the receiving node
+holds already keeps the log sealer it has, and stays without one when it has none. A classical
+envelope carries no log sealer: a value that opens contents sealed with the hybrid seal does
+not travel under the classical one. A node that holds a delegation without a log sealer writes
+the classical content until a command of the device gives it the hybrid log public key.
 
 ## Which node holds the delegation of an account (`assignment.rs`)
 
@@ -390,14 +513,32 @@ thing how often, so a device shows a record whose content it was not given.
 begin with the record made last. A record has no signature of the node that wrote it and no
 value that points at an earlier record, so a device reads a record after that node is gone.
 
-**The content** of a record is its events, encrypted for the log decryption key of the key:
+**The content** of a record is its events, encrypted for a log decryption key of the key. It
+has one of two forms:
 
 ```text
 plaintext = UTF-8(JSON {"v":4,"events":[event, ...]})
+
+the classical form
 content   = enc (32 bytes) || ct
             HPKE seal: recipient = the log decryption public key log_pk,
                        info = UTF-8("pickle.secure.v4.log-body"), aad = no bytes
+
+the hybrid form
+enc, context = HPKE SetupBaseS(recipient = the hybrid log public key log_hybrid_pk,
+                               info = UTF-8("pickle.secure.v4.log-body")),
+               with the KEM of the hybrid seal
+body_secret  = context.Export(UTF-8("pickle.secure.v4.log-body-secret"), 32)
+record key   = HKDF(ikm = body_secret, salt = salt, info = "pickle.secure.v4.log-body-key", 32)
+content      = 32 zero bytes || enc (1,120 bytes) || salt (16 random bytes) || ct
+               ct = ChaCha20-Poly1305(record key, nonce = 12 zero bytes, aad = no bytes, plaintext)
 ```
+
+A content that begins with 32 zero bytes has the hybrid form, and every other content the
+classical form: the classical content begins with the X25519 public key of its sender, and no
+sender makes one that is all zero. The format number of the credential log is 4 for both. A
+secure program of a release before the hybrid form does not open a hybrid content, and shows
+its record by the values of its name, as it shows a record whose content it was not given.
 
 An event is a JSON object with `t` (the name of its kind) and `time_ms` (the node time at which
 the node made the event). The event of a call that opens or makes a credential record holds
@@ -423,6 +564,49 @@ an event is one the node verified itself, so a reader of the log can show the tw
 The calls of the vault make events of their own kinds, by the same rules: among them
 `secret_release` and `totp_code` (a value or a code handed out, with the origin the caller
 stated).
+
+**The log sealer** is what a node makes from `log_hybrid_pk` of a command: `enc` and
+`body_secret` of one HPKE sender. The node keeps the log sealer with the delegation of the key,
+and it does not keep the public key. A node seals every content of a key whose delegation has a
+log sealer in the hybrid form, with a fresh `salt` each: setting records and event records
+alike. It seals every content of a key whose delegation has none in the classical form. A
+device opens the HPKE receiver of an `enc` once with the hybrid log decryption key, exports
+`body_secret`, and opens every content that carries that `enc` with it. No two contents share a
+record key, also when several nodes hold one log sealer.
+
+The log sealer of a `renew`, `set` or `off` command is:
+
+- for a command that states `log_hybrid_pk`: the log sealer of the delegation of that key the
+  node holds, when `log_pk` of that delegation is `log_pk` of the command and the node sealed
+  fewer than 128 contents with it. Otherwise it is a log sealer the node makes from
+  `log_hybrid_pk` of the command;
+- for a command that does not state `log_hybrid_pk`: the log sealer of the delegation of that
+  key the node holds, when it holds one. So the command of a secure program of an earlier
+  release leaves a log sealer in place.
+
+A node seals the content of the record a command writes with the log sealer of that command,
+and in the classical form, to `log_pk` of the command, when the command has none. A `renew` and
+a `set` leave the log sealer of the command with the delegation they put in place. An `off`
+erases the delegation and its log sealer: the node seals the record of the `off` with the log
+sealer of the command, which is the one of the erased delegation or one it made from
+`log_hybrid_pk` of the command, and holds it no longer than the command lasts. So the record of
+an `off` has the hybrid form whenever the node held a log sealer or the command states
+`log_hybrid_pk`.
+
+A `renew` or a `set` that states `log_hybrid_pk` replaces a log sealer, and nothing else does:
+a node does not keep the public key, so it makes no log sealer by itself. A log sealer that
+sealed 128 contents therefore stays in use until the next such command, and 128 is not the most
+contents of one log sealer: it is the count from which the next such command replaces it. Every
+node counts the contents it sealed itself, and a log sealer a delegation transfer brought
+begins at zero on the node that received it.
+
+One encapsulation serves many contents, so `body_secret` is in the memory of every node that
+holds the log sealer, for as long as it holds it. Whoever reads the memory of a node reads the
+contents that were sealed with the log sealers the node holds then, on that node and on every
+other node that held them. The classical form has no such value: its key is made for one
+content and dropped, so the memory of a node opens no classical content the node sealed before.
+The memory that holds a log sealer holds the user key of the same delegation as well, which
+opens the credential records themselves.
 
 **The setting of a delegation** at a time is computed from every setting record of the key:
 without a record the key has no setting and its delegation is off. Otherwise the setting of the
@@ -610,7 +794,13 @@ node is reached.
 
 - **A value that is handed out**, and a code computed from a TOTP seed, leave a node sealed to
   a key the caller named for that one call: HPKE with the info `pickle.secure.v4.vault-release`
-  and the AAD `UTF-8(user_id + "\n" + id + "\n" + field + "\n" + origin)`. The seal changes
+  and the AAD `UTF-8(user_id + "\n" + id + "\n" + field + "\n" + origin)`. The caller names an
+  X25519 public key (`seal_to`) and, when it makes hybrid seals, an X-Wing public key as well
+  (`seal_to_hybrid`). A node seals to the X-Wing key when the call names one, and its answer
+  states the KEM: `{"enc": b64u(1,120 bytes), "ct": b64u, "kem": "mlkem768-x25519"}`. Every
+  other call gets the classical seal to `seal_to`: `{"enc": b64u(32 bytes), "ct": b64u}`. A node
+  of a release before the hybrid seal does not read `seal_to_hybrid` and answers with the
+  classical seal, so a caller opens an answer by the `kem` it states. The seal changes
   where the value is in the clear on its way. It does not change who can read it: the caller is
   the operator domain, and the origin is what the caller stated. The node writes that origin
   into the record of the use.

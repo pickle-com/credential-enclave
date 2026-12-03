@@ -4,7 +4,7 @@
 //! | Kept | Until |
 //! | --- | --- |
 //! | The keys of the node, its binding and its attestation document | the node ends |
-//! | Delegations, one per `key_id`, with the one-time values left with them | the deadline passed, an off command, a setting read as not `on` |
+//! | Delegations, one per `key_id`, with the one-time values left with them and the log sealer of each | the deadline passed, an off command, a setting read as not `on` |
 //! | Challenges the node issued | used by a command, or 300 seconds after they were issued |
 //! | Authorizations in progress | used by the call that completes them, 600 seconds after they began, or the delegation of their `key_id` is gone |
 //! | Refresh responses, signed-in IMAP connections | the times of `crate::api::refresh` and `crate::mail_sessions` |
@@ -23,11 +23,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use credential_enclave_protocol::assignment::assign;
 use credential_enclave_protocol::binding::{Binding, Env, LogStore, Role};
 use credential_enclave_protocol::definitions::Definitions;
+use credential_enclave_protocol::log::{LogSealer, BODY_SALT_BYTES};
 use credential_enclave_protocol::release::Trust;
 use credential_enclave_protocol::secret::{NodeKeys, Secret};
 use credential_enclave_protocol::vault::HeldOneTime;
 use credential_enclave_protocol::ProtocolError;
 use hyper::body::Bytes;
+use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::clock::Clock;
@@ -36,7 +38,7 @@ use crate::limits::{Limits, Memory, ACCOUNT_DELEGATIONS, KEY_AUTHORIZATIONS};
 use crate::mail_sessions::MailSessions;
 use crate::oauth::{PkceVerifier, ProviderError};
 use crate::platform::{PlatformError, SharedPlatform};
-use crate::store::Store;
+use crate::store::{BodySeal, Store};
 use crate::vault::one_time::{Held, TRANSFER_WEIGHT};
 
 /// How long a node remembers a challenge it issued: 300 seconds. The operator domain cannot
@@ -55,6 +57,16 @@ const DEFINITION_RELEASES: usize = 8;
 pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Delegations a node looks at under one hold of the lock of its delegations.
 const SELECT_STEP: usize = 256;
+/// The contents a node sealed with one log sealer from which a renew command or a set command
+/// that states the hybrid log public key of the account replaces the sealer: 128. One sealer
+/// serves many contents so that a device opens the records of a page with few decapsulations.
+/// A node does not keep the hybrid log public key, so only such a command replaces a sealer:
+/// a sealer that reached this count stays in use until the next one, and the count is no
+/// bound of the contents one `body_secret` opens.
+pub const LOG_SEALER_CONTENTS: u64 = 128;
+/// No fewer bytes than the log sealer of a delegation takes in the payload of a transfer: the
+/// base64url of its 1,120 bytes and of its 32 bytes, with the names of their keys.
+const LOG_SENDER_WEIGHT: usize = 1_600;
 
 /// A lock around state of the node. It is held around changes of the state it guards and
 /// around nothing else: no call waits, and no byte of a provider is read, under one.
@@ -70,11 +82,48 @@ pub fn lock<T>(lock: &NodeLock<T>) -> MutexGuard<'_, T> {
     lock.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The log sealer of a delegation as a node holds it: the sealer, and the count of the contents
+/// this node sealed with it. The count is this node's: a sealer that arrived in a transfer
+/// begins at zero here.
+pub struct HeldLogSealer {
+    sealer: LogSealer,
+    sealed: AtomicU64,
+}
+
+impl HeldLogSealer {
+    /// Takes a sealer no content was sealed with on this node.
+    pub fn new(sealer: LogSealer) -> Arc<HeldLogSealer> {
+        Arc::new(HeldLogSealer {
+            sealer,
+            sealed: AtomicU64::new(0),
+        })
+    }
+
+    /// The content of a record of `events` in its hybrid form, and one more content in the
+    /// count of this sealer. `salt` is 16 fresh random bytes.
+    pub fn seal_body(
+        &self,
+        events: &[Value],
+        salt: &[u8; BODY_SALT_BYTES],
+    ) -> Result<Vec<u8>, ProtocolError> {
+        self.sealed.fetch_add(1, Ordering::Relaxed);
+        self.sealer.seal_body(events, salt)
+    }
+
+    /// The contents this node sealed with the sealer.
+    pub fn sealed(&self) -> u64 {
+        self.sealed.load(Ordering::Relaxed)
+    }
+}
+
 /// One delegation: the user key a device handed to this node for a time.
 pub struct Delegation {
     pub user_id: String,
     pub sign_pk: [u8; 32],
     pub log_pk: [u8; 32],
+    /// The log sealer of the delegation: with one, the node seals the contents of the records
+    /// of the key in their hybrid form, and without one to `log_pk`.
+    pub log_sealer: Option<Arc<HeldLogSealer>>,
     pub user_key: Secret<[u8; 32]>,
     pub name_key: Secret<[u8; 32]>,
     /// The node time at which the node erases the user key.
@@ -99,6 +148,8 @@ pub struct View {
     pub user_id: String,
     pub sign_pk: [u8; 32],
     pub log_pk: [u8; 32],
+    /// The log sealer of the delegation ([`Delegation::log_sealer`]).
+    pub log_sealer: Option<Arc<HeldLogSealer>>,
     pub user_key: Secret<[u8; 32]>,
     pub name_key: Secret<[u8; 32]>,
     pub instance: u64,
@@ -107,15 +158,39 @@ pub struct View {
     pub hashed_alone: bool,
 }
 
+impl View {
+    /// What the node seals the content of a record of the key with.
+    pub fn body_seal(&self) -> BodySeal<'_> {
+        BodySeal {
+            log_pk: &self.log_pk,
+            log_sealer: self.log_sealer.as_deref(),
+        }
+    }
+}
+
 /// The values of a delegation a command or a transfer brings.
 pub struct Incoming {
     pub user_id: String,
     pub sign_pk: [u8; 32],
     pub log_pk: [u8; 32],
+    /// The log sealer the delegation gets: the log sealer of a command, or the one a transfer
+    /// carries. `None` leaves a delegation the node holds with the sealer it has.
+    pub log_sealer: Option<Arc<HeldLogSealer>>,
     pub user_key: Secret<[u8; 32]>,
     pub name_key: Secret<[u8; 32]>,
     pub deadline_ms: u64,
     pub period_days: u64,
+}
+
+impl Incoming {
+    /// What the node seals the content of a record of the command that brings the delegation
+    /// with.
+    pub fn body_seal(&self) -> BodySeal<'_> {
+        BodySeal {
+            log_pk: &self.log_pk,
+            log_sealer: self.log_sealer.as_deref(),
+        }
+    }
 }
 
 /// A delegation as it leaves in a transfer.
@@ -128,14 +203,21 @@ pub struct Outgoing {
     pub period_days: u64,
     /// The one-time values left with the delegation, as a transfer carries them.
     pub one_time: Vec<HeldOneTime>,
+    /// The log sealer of the delegation, in a transfer that carries log sealers.
+    pub log_sealer: Option<LogSealer>,
 }
 
 impl Outgoing {
     /// No fewer bytes than this delegation takes in the payload of a transfer: its keys and
-    /// numbers, its `user_id`, and its one-time values.
+    /// numbers, its `user_id`, its one-time values and its log sealer.
     pub fn weight(&self) -> usize {
+        let log_sender = match self.log_sealer {
+            Some(_) => LOG_SENDER_WEIGHT,
+            None => 0,
+        };
         (320 + self.user_id.len())
             .saturating_add(self.one_time.len().saturating_mul(TRANSFER_WEIGHT))
+            .saturating_add(log_sender)
     }
 }
 
@@ -183,7 +265,8 @@ impl DelegationTable {
     }
 
     /// Removes the delegation of `key_id`. Dropping it overwrites its two keys and its
-    /// one-time values with zeros.
+    /// one-time values with zeros, and the secret of its log sealer when the last call that
+    /// took the sealer ends.
     fn remove(&mut self, key_id: &str) -> bool {
         match self.by_key.remove(key_id) {
             Some(delegation) => {
@@ -237,6 +320,7 @@ impl DelegationTable {
                 user_id: incoming.user_id,
                 sign_pk: incoming.sign_pk,
                 log_pk: incoming.log_pk,
+                log_sealer: incoming.log_sealer,
                 user_key: incoming.user_key,
                 name_key: incoming.name_key,
                 deadline_ms: incoming.deadline_ms,
@@ -270,6 +354,7 @@ impl Delegations {
             user_id: delegation.user_id.clone(),
             sign_pk: delegation.sign_pk,
             log_pk: delegation.log_pk,
+            log_sealer: delegation.log_sealer.clone(),
             user_key: delegation.user_key.clone(),
             name_key: delegation.name_key.clone(),
             instance: delegation.instance,
@@ -286,10 +371,28 @@ impl Delegations {
         }
     }
 
+    /// The log sealer of the delegation of `key_id` with the `log_pk` of that delegation, when
+    /// the node holds a delegation of the key `sign_pk` there that has a log sealer.
+    pub fn log_sealer(
+        &self,
+        key_id: &str,
+        sign_pk: &[u8; 32],
+        now_ms: u64,
+    ) -> Option<(Arc<HeldLogSealer>, [u8; 32])> {
+        let mut table = lock(&self.0);
+        table.expire(key_id, now_ms);
+        let delegation = table.by_key.get(key_id)?;
+        if delegation.sign_pk != *sign_pk {
+            return None;
+        }
+        Some((delegation.log_sealer.clone()?, delegation.log_pk))
+    }
+
     /// Puts the delegation of a renew command or a set command in place. A delegation of the
-    /// same key the node holds takes the values of the command and keeps its one-time values.
-    /// A delegation of another key under the same `key_id` is replaced whole. Returns whether
-    /// a delegation of another key was replaced.
+    /// same key the node holds takes the values of the command and keeps its one-time values,
+    /// and it keeps its log sealer when the command brings none. A delegation of another key
+    /// under the same `key_id` is replaced whole. Returns whether a delegation of another key
+    /// was replaced.
     ///
     /// A delegation that would be the ninth of its `user_id` is not made, and the delegations
     /// the node holds stay as they are: making room would let an account end its own
@@ -314,6 +417,9 @@ impl Delegations {
                 if let Some(delegation) = table.by_key.get_mut(key_id) {
                     delegation.user_id = incoming.user_id;
                     delegation.log_pk = incoming.log_pk;
+                    if incoming.log_sealer.is_some() {
+                        delegation.log_sealer = incoming.log_sealer;
+                    }
                     delegation.user_key = incoming.user_key;
                     delegation.name_key = incoming.name_key;
                     delegation.deadline_ms = incoming.deadline_ms;
@@ -398,21 +504,23 @@ impl Delegations {
     }
 
     /// The delegation of `key_id` as it leaves in a transfer, when the node holds one whose
-    /// deadline has not passed.
-    pub fn outgoing(&self, key_id: &str, now_ms: u64) -> Option<Outgoing> {
+    /// deadline has not passed. It leaves with its log sealer in a transfer that carries log
+    /// sealers (`sealers`).
+    pub fn outgoing(&self, key_id: &str, now_ms: u64, sealers: bool) -> Option<Outgoing> {
         let mut table = lock(&self.0);
         table.expire(key_id, now_ms);
         table
             .by_key
             .get(key_id)
-            .map(|delegation| outgoing(delegation, now_ms))
+            .map(|delegation| outgoing(delegation, now_ms, sealers))
     }
 
     /// Chooses the delegations a transfer hands to the node of `ordinal` of `pool`: the node
     /// goes through its delegations in the order of their `key_id`, from behind `after`, and
     /// takes those whose deadline has not passed and whose account `assign` gives to that
     /// ordinal, `most` at the most and no more than `weight` bytes of them
-    /// ([`Outgoing::weight`]). The second value is the last `key_id` it looked at when
+    /// ([`Outgoing::weight`]). They leave with their log sealers in a transfer that carries
+    /// log sealers (`sealers`). The second value is the last `key_id` it looked at when
     /// delegations are left to look at, and `None` when it looked at all of them.
     #[allow(clippy::too_many_arguments)]
     pub fn select(
@@ -424,6 +532,7 @@ impl Delegations {
         now_ms: u64,
         most: usize,
         weight: usize,
+        sealers: bool,
     ) -> (Vec<Outgoing>, Option<String>) {
         let mut chosen: Vec<Outgoing> = Vec::new();
         let mut weighed = 0usize;
@@ -437,7 +546,7 @@ impl Delegations {
                 if delegation.deadline_ms > now_ms
                     && assign(pool, &delegation.user_id, count) == Some(ordinal)
                 {
-                    let outgoing = outgoing(delegation, now_ms);
+                    let outgoing = outgoing(delegation, now_ms, sealers);
                     // The first delegation is taken whatever it weighs: a transfer of
                     // nothing would not move on.
                     if !chosen.is_empty() && weighed.saturating_add(outgoing.weight()) > weight {
@@ -494,8 +603,8 @@ impl Delegations {
     }
 
     /// Takes one delegation of a transfer. A delegation the node does not hold is created
-    /// with the values it came with: a transfer gives no delegation a deadline that no command
-    /// of the device gave.
+    /// with the values it came with, its log sealer among them: a transfer gives no delegation
+    /// a deadline that no command of the device gave.
     ///
     /// Of a delegation the node holds already, the one of the later command of the device
     /// stays ([`commanded_ms`]), with its deadline and its period as they are. The later
@@ -504,6 +613,10 @@ impl Delegations {
     /// the later command, it would keep the user key beyond the period the user set, until a
     /// call reads the setting, and that reading would then move the deadline forward to a time
     /// before the one the later command gave.
+    ///
+    /// A delegation the node holds already keeps the log sealer it has, and stays without one
+    /// when it has none: the log sealer of a transfer goes to the delegation the transfer
+    /// creates and to no other.
     pub fn take(&self, key_id: &str, incoming: Incoming, now_ms: u64) -> Taken {
         if incoming.deadline_ms <= now_ms {
             return Taken::Refused;
@@ -605,7 +718,7 @@ fn commanded_ms(deadline_ms: u64, period_days: u64) -> u64 {
     deadline_ms.saturating_sub(period_days.saturating_mul(DAY_MS))
 }
 
-fn outgoing(delegation: &Delegation, now_ms: u64) -> Outgoing {
+fn outgoing(delegation: &Delegation, now_ms: u64, sealers: bool) -> Outgoing {
     Outgoing {
         user_id: delegation.user_id.clone(),
         sign_pk: delegation.sign_pk,
@@ -619,6 +732,11 @@ fn outgoing(delegation: &Delegation, now_ms: u64) -> Outgoing {
             .filter(|held| held.is_held(now_ms))
             .map(Held::transferred)
             .collect(),
+        log_sealer: delegation
+            .log_sealer
+            .as_ref()
+            .filter(|_| sealers)
+            .map(|held| held.sealer.clone()),
     }
 }
 
@@ -1088,6 +1206,9 @@ pub struct Boot {
     pub binding_bytes: Vec<u8>,
     /// The attestation document of the node.
     pub document: Vec<u8>,
+    /// The hybrid sealing public key of the node, base64url: the key whose SHA-256 the binding
+    /// states. It travels beside the document in the verification material of the node.
+    pub seal_hybrid: String,
 }
 
 /// The connections from callers a node holds at once.
@@ -1156,7 +1277,7 @@ pub struct Node {
 }
 
 impl Node {
-    /// Starts a node: creates its two key pairs from the random source of the platform. The
+    /// Starts a node: creates its three key pairs from the random source of the platform. The
     /// keys are gone when the node ends.
     pub fn start(
         platform: SharedPlatform,
@@ -1169,7 +1290,13 @@ impl Node {
     ) -> Result<Node, PlatformError> {
         let sign_seed = Secret::<[u8; 32]>::try_from_fn(|bytes| platform.fill_random(bytes))?;
         let seal_private = Secret::<[u8; 32]>::try_from_fn(|bytes| platform.fill_random(bytes))?;
-        let keys = NodeKeys::from_random(sign_seed.expose_secret(), seal_private.expose_secret());
+        let seal_hybrid_seed =
+            Secret::<[u8; 32]>::try_from_fn(|bytes| platform.fill_random(bytes))?;
+        let keys = NodeKeys::from_random(
+            sign_seed.expose_secret(),
+            seal_private.expose_secret(),
+            seal_hybrid_seed.expose_secret(),
+        );
         let started_ms = clock.now_ms();
         Ok(Node {
             platform,

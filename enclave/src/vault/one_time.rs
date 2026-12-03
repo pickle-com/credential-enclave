@@ -190,7 +190,14 @@ pub async fn deposit(
     // 4. The record of the deposit, and the setting of the key at the same time.
     let events = [deposit];
     let (written, read) = tokio::join!(
-        store::write_events(node, boot, key_id, &view.name_key, &view.log_pk, &events),
+        store::write_events(
+            node,
+            boot,
+            key_id,
+            &view.name_key,
+            view.body_seal(),
+            &events
+        ),
         store::read_setting(node, boot, key_id, &view.name_key, store::Buckets::BOTH),
     );
     // 5. A node keeps a value only with a delegation whose setting is `on`.

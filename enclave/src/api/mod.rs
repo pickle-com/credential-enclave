@@ -24,12 +24,12 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{on, MethodFilter, MethodRouter};
 use axum::Router;
-use credential_enclave_protocol::binding::{Binding, Role};
+use credential_enclave_protocol::binding::Role;
 use credential_enclave_protocol::encoding::{b64u_decode, wipe_json};
 use credential_enclave_protocol::log::{is_event_kind, name_tail, Family};
 use credential_enclave_protocol::record::{Kind, Record};
 use credential_enclave_protocol::secret::Secret;
-use credential_enclave_protocol::verification::{verify_node, Verifier};
+use credential_enclave_protocol::verification::{verify_node, Unverified, VerifiedNode, Verifier};
 use credential_enclave_protocol::{is_valid_context, is_valid_name, ProtocolError, FORMAT};
 use hyper::body::{Body as HttpBody, Bytes};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -1005,21 +1005,27 @@ impl FrameRequest {
     }
 }
 
-/// Verifies another node by its verification material and returns its binding: the
-/// conditions a device verifies a node by, with the env, the log store and the format number
-/// of this node. A development node reads the document of a development node and checks the
-/// placement. A failure is `peer_unverified` with the name of the condition that failed.
+/// Verifies another node by its verification material and returns it, with its binding and
+/// its hybrid sealing key: the conditions a device verifies a node by, with the env, the log
+/// store and the format number of this node. A development node reads the document of a
+/// development node and checks the placement. A failure is `peer_unverified` with the name of
+/// the condition that failed.
 ///
 /// The node remembers a document that passed, by the SHA-256 of its bytes, and does not
-/// verify the same bytes again: a node gives out one document while it runs.
-pub fn verified_peer(node: &Node, boot: &Boot, material: &Value) -> Result<Binding, ApiError> {
+/// verify the same bytes again: a node gives out one document while it runs. The hybrid
+/// sealing key of a node travels beside its document, so the node judges the rule of that key
+/// on every material, also on one whose document it remembers: a material that carries a
+/// remembered document without the key its binding states, or with another key, is
+/// `peer_unverified` with the condition `attestation`.
+pub fn verified_peer(node: &Node, boot: &Boot, material: &Value) -> Result<VerifiedNode, ApiError> {
+    let unverified = |unverified: Unverified| ApiError::unverified(unverified.condition());
     let sha256: Option<[u8; 32]> = material
         .get("document")
         .and_then(Value::as_str)
         .and_then(|document| b64u_decode(document).ok())
         .map(|document| Sha256::digest(&document).into());
     if let Some(binding) = sha256.and_then(|sha256| node.documents.get(&sha256)) {
-        return Ok(binding);
+        return VerifiedNode::from_verified_binding(binding, material).map_err(unverified);
     }
     let verifier = Verifier {
         trust: &node.trust,
@@ -1028,12 +1034,11 @@ pub fn verified_peer(node: &Node, boot: &Boot, material: &Value) -> Result<Bindi
         format: FORMAT,
         local: node.platform.name() == "local",
     };
-    let binding = verify_node(material, &verifier)
-        .map_err(|unverified| ApiError::unverified(unverified.condition()))?;
+    let verified = verify_node(material, &verifier).map_err(unverified)?;
     if let Some(sha256) = sha256 {
-        node.documents.put(sha256, binding.clone());
+        node.documents.put(sha256, verified.binding().clone());
     }
-    Ok(binding)
+    Ok(verified)
 }
 
 /// The record of a call: the checks of its outside that need no key.
@@ -1195,7 +1200,7 @@ impl<'a> Use<'a> {
                 self.boot,
                 &view.key_id,
                 &view.name_key,
-                &view.log_pk,
+                view.body_seal(),
                 &events
             ),
             store::read_setting(node, self.boot, &view.key_id, &view.name_key, from),
@@ -1214,7 +1219,7 @@ impl<'a> Use<'a> {
                         self.boot,
                         &view.key_id,
                         &view.name_key,
-                        &view.log_pk,
+                        view.body_seal(),
                         &unused,
                     )
                     .await;
@@ -1242,7 +1247,7 @@ impl<'a> Use<'a> {
                     self.boot,
                     &view.key_id,
                     &view.name_key,
-                    &view.log_pk,
+                    view.body_seal(),
                     &unused,
                 )
                 .await;

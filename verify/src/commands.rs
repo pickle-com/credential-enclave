@@ -131,6 +131,15 @@ fn node(material: &str, env: Env, log: &LogStore) -> Result<End, End> {
             ),
         );
         line(&mut report, "node format", &binding.format.to_string());
+        // The SHA-256 of the hybrid sealing public key the binding states. The condition
+        // `attestation` judges whether the material carries the key of that hash.
+        line(
+            &mut report,
+            "node seal hybrid",
+            &binding
+                .seal_hybrid_hash
+                .map_or_else(|| "none".to_string(), |hash| hex(&hash)),
+        );
     }
     if let Some(pcrs) = &examined.pcrs {
         for (name, pcr) in ["pcr0", "pcr1", "pcr2"].into_iter().zip(pcrs) {

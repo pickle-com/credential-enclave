@@ -73,8 +73,15 @@ async fn discarded(node: &Node, request: Request) -> Result<Response, ApiError> 
         return Ok(json_ok(&nothing));
     }
     // 3
-    let written =
-        store::write_events(node, boot, &key_id, &view.name_key, &view.log_pk, &events).await;
+    let written = store::write_events(
+        node,
+        boot,
+        &key_id,
+        &view.name_key,
+        view.body_seal(),
+        &events,
+    )
+    .await;
     match written {
         Some(log_item) => Ok(json_ok(&Discarded {
             discarded: events.len(),

@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+use credential_enclave_protocol::encoding::{b64u_decode, hex};
 use serde_json::Value;
 
 fn vectors() -> Value {
@@ -43,12 +44,12 @@ fn run(arguments: &[&str]) -> (i32, String, String) {
 fn a_node_is_judged_by_its_material_and_the_values_of_the_verifier() {
     let vectors = vectors();
     let mut judged = 0;
-    for (index, case) in vectors["verification"]["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
+    // The cases of nodes whose bindings state no hybrid sealing key, and behind them the
+    // cases of the rule of the hybrid sealing key.
+    let cases = [&vectors["verification"], &vectors["hybrid"]["verification"]]
+        .into_iter()
+        .flat_map(|section| section["nodes"].as_array().unwrap());
+    for (index, case) in cases.enumerate() {
         let verifier = &case["verifier"];
         let material = file(
             &format!("material-{index}.json"),
@@ -87,6 +88,19 @@ fn a_node_is_judged_by_its_material_and_the_values_of_the_verifier() {
                     output.contains("attestation         not checked"),
                     "{output}"
                 );
+                // The hash of the hybrid sealing key the binding states, or `none`.
+                let binding: Value =
+                    serde_json::from_str(case["binding_text"].as_str().unwrap()).unwrap();
+                let stated = binding["seal_hybrid_hash"]
+                    .as_str()
+                    .map(|hash| hex(&b64u_decode(hash).unwrap()));
+                assert!(
+                    output.contains(&format!(
+                        "node seal hybrid    {}",
+                        stated.as_deref().unwrap_or("none")
+                    )),
+                    "{name}\n{output}"
+                );
             } else {
                 assert!(
                     output.contains(&format!("not verified: {condition}: ")),
@@ -102,7 +116,7 @@ fn a_node_is_judged_by_its_material_and_the_values_of_the_verifier() {
             );
         }
     }
-    assert!(judged >= 3);
+    assert!(judged >= 11);
 }
 
 #[test]

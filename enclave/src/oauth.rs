@@ -2762,6 +2762,7 @@ pub mod tests {
             user_id: "user-1".to_string(),
             sign_pk: [1; 32],
             log_pk: [2; 32],
+            log_sealer: None,
             user_key: Secret::new([3; 32]),
             name_key: Secret::new([6; 32]),
             instance: 1,

@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn an_oauth_begin_statement_names_the_key_it_is_bound_to() {
-        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32]);
+        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32], &[0x23; 32]);
         let signed = oauth_begin(
             &keys,
             "user-1",
@@ -118,7 +118,7 @@ mod tests {
         );
         let body = open_oauth_begin(&keys.sign_public(), &signed).unwrap();
         assert_eq!(body.sign_pk, b64u(&[7u8; 32]));
-        let other = NodeKeys::from_random(&[0x12; 32], &[0x22; 32]);
+        let other = NodeKeys::from_random(&[0x12; 32], &[0x22; 32], &[0x23; 32]);
         assert_eq!(
             open_oauth_begin(&other.sign_public(), &signed),
             Err(ProtocolError::BadSignature)

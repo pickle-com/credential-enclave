@@ -29,7 +29,10 @@ use zeroize::Zeroizing;
 
 use crate::encoding::{b64u, b64u_decode, b64u_decode_array, to_json, wipe_json};
 use crate::record::Kind;
-use crate::seal::{hpke_open, hpke_seal, is_usable_seal_key};
+use crate::seal::{
+    hpke_open, hpke_open_hybrid, hpke_seal, hpke_seal_hybrid, is_usable_hybrid_key,
+    is_usable_seal_key, HybridPrivate, HYBRID_ESEED_BYTES, HYBRID_KEM, HYBRID_PUBLIC_BYTES,
+};
 use crate::secret::Secret;
 use crate::{limits, purpose, ProtocolError};
 
@@ -622,11 +625,39 @@ impl SealTo {
     }
 }
 
-/// A value under the seal of [`seal_released`]: `{"enc": b64u(32 bytes), "ct": b64u}`.
+/// The public key a call of `vault/release` names with `seal_to_hybrid`: an X-Wing public key
+/// a hybrid seal can be made for. Only [`SealToHybrid::parse`] creates one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealToHybrid(Box<[u8; HYBRID_PUBLIC_BYTES]>);
+
+impl SealToHybrid {
+    /// Reads `seal_to_hybrid`: the base64url of 1,216 bytes that are a key a hybrid seal can
+    /// be made for ([`is_usable_hybrid_key`]). `None` for every other text.
+    pub fn parse(text: &str) -> Option<SealToHybrid> {
+        let key = b64u_decode(text).ok()?;
+        let key = Box::<[u8; HYBRID_PUBLIC_BYTES]>::try_from(key.into_boxed_slice()).ok()?;
+        is_usable_hybrid_key(&key).then_some(SealToHybrid(key))
+    }
+
+    /// The 1,216 bytes of the key.
+    pub fn public_key(&self) -> &[u8; HYBRID_PUBLIC_BYTES] {
+        &self.0
+    }
+}
+
+/// A value a call of `vault/release` hands out, under its seal.
+///
+/// ```text
+/// {"enc": b64u(32 bytes), "ct": b64u}                               the classical seal ([`seal_released`])
+/// {"enc": b64u(1,120 bytes), "ct": b64u, "kem": "mlkem768-x25519"}  the hybrid seal ([`seal_released_hybrid`])
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedValue {
     pub enc: String,
     pub ct: String,
+    /// The KEM of a hybrid seal. A classical seal does not state it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem: Option<String>,
 }
 
 /// The HPKE AAD of a value `vault/release` hands out:
@@ -664,32 +695,87 @@ pub fn seal_released(
     Ok(SealedValue {
         enc: b64u(&enc),
         ct: b64u(&ct),
+        kem: None,
     })
 }
 
-/// The receiver of a value `vault/release` hands out: the X25519 key pair the caller makes
-/// for one call. It names the public key with `seal_to` and opens `sealed` of the response
-/// with the private key.
+/// Seals a value to the hybrid key the caller of `vault/release` named with `seal_to_hybrid`:
+/// the hybrid seal ([`crate::seal`]) with the info, the AAD and the plaintext of
+/// [`seal_released`]. `eseed` is 64 fresh random bytes. The result states the KEM.
+///
+/// A node answers a call that names `seal_to_hybrid` with this seal, and every other call with
+/// the classical one.
+pub fn seal_released_hybrid(
+    to: &SealToHybrid,
+    user_id: &str,
+    id: &str,
+    field: &str,
+    origin: &Origin,
+    value: &Secret<String>,
+    eseed: &[u8; HYBRID_ESEED_BYTES],
+) -> Result<SealedValue, ProtocolError> {
+    let (enc, ct) = hpke_seal_hybrid(
+        to.public_key(),
+        purpose::VAULT_RELEASE.as_bytes(),
+        &released_aad(user_id, id, field, origin.as_str()),
+        value.expose_secret().as_bytes(),
+        eseed,
+    )?;
+    Ok(SealedValue {
+        enc: b64u(&enc),
+        ct: b64u(&ct),
+        kem: Some(HYBRID_KEM.to_string()),
+    })
+}
+
+/// The receiver of a value `vault/release` hands out: the key pairs the caller makes for one
+/// call. It names the X25519 public key with `seal_to` and, when it made an X-Wing key pair as
+/// well, the public key of that pair with `seal_to_hybrid`, and it opens `sealed` of the
+/// response with the private key of the seal the response states.
 ///
 /// A node does not use this type: it holds the private key of no caller. The generator of the
 /// test vectors and the tests use it in the place of the caller.
-pub struct Receiver(StaticSecret);
+pub struct Receiver {
+    private: StaticSecret,
+    hybrid: Option<HybridPrivate>,
+}
 
 impl Receiver {
-    /// The key pair whose private key is these 32 bytes.
+    /// The receiver of a caller that names `seal_to` only: the X25519 key pair whose private
+    /// key is these 32 bytes.
     pub fn from_random(private: &[u8; 32]) -> Receiver {
-        Receiver(StaticSecret::from(*private))
+        Receiver {
+            private: StaticSecret::from(*private),
+            hybrid: None,
+        }
     }
 
-    /// `seal_to` of the call: the base64url of the public key.
+    /// The receiver of a caller that names `seal_to_hybrid` as well: the X25519 key pair of
+    /// `private` and the X-Wing key pair of `hybrid_seed`.
+    pub fn from_random_hybrid(private: &[u8; 32], hybrid_seed: &[u8; 32]) -> Receiver {
+        Receiver {
+            private: StaticSecret::from(*private),
+            hybrid: Some(HybridPrivate::from_seed(hybrid_seed)),
+        }
+    }
+
+    /// `seal_to` of the call: the base64url of the X25519 public key.
     pub fn seal_to(&self) -> String {
-        b64u(&PublicKey::from(&self.0).to_bytes())
+        b64u(&PublicKey::from(&self.private).to_bytes())
+    }
+
+    /// `seal_to_hybrid` of the call: the base64url of the X-Wing public key. `None` for a
+    /// caller that names `seal_to` only.
+    pub fn seal_to_hybrid(&self) -> Option<String> {
+        self.hybrid.as_ref().map(|hybrid| b64u(&hybrid.public()))
     }
 
     /// Opens `sealed` of the response to the call that asked for `field` of the record or the
-    /// one-time value `id` of `user_id` at `origin`. Every failure is `open_failed`: a
-    /// ciphertext that was sealed to another key, or for another account, id, field or
-    /// origin, does not open.
+    /// one-time value `id` of `user_id` at `origin`: a response without `kem` with the X25519
+    /// private key, and one whose `kem` is `mlkem768-x25519` with the X-Wing private key.
+    /// Every failure is `open_failed`: a ciphertext that was sealed to another key, or for
+    /// another account, id, field or origin, does not open, and neither does a response of a
+    /// KEM the caller named no key for.
     pub fn open(
         &self,
         user_id: &str,
@@ -700,13 +786,13 @@ impl Receiver {
     ) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
         let enc = b64u_decode(&sealed.enc).map_err(|_| ProtocolError::OpenFailed)?;
         let ct = b64u_decode(&sealed.ct).map_err(|_| ProtocolError::OpenFailed)?;
-        hpke_open(
-            &self.0,
-            &enc,
-            purpose::VAULT_RELEASE.as_bytes(),
-            &released_aad(user_id, id, field, origin),
-            &ct,
-        )
+        let info = purpose::VAULT_RELEASE.as_bytes();
+        let aad = released_aad(user_id, id, field, origin);
+        match (sealed.kem.as_deref(), &self.hybrid) {
+            (None, _) => hpke_open(&self.private, &enc, info, &aad, &ct),
+            (Some(HYBRID_KEM), Some(hybrid)) => hpke_open_hybrid(hybrid, &enc, info, &aad, &ct),
+            (Some(_), _) => Err(ProtocolError::OpenFailed),
+        }
     }
 }
 
@@ -1036,6 +1122,11 @@ mod tests {
         }
         assert!(SealTo::parse(&b64u(&[0u8; 32])).is_none());
         assert!(SealTo::parse("AQ").is_none());
+        // The classical answer has the two keys it always had.
+        assert_eq!(
+            serde_json::to_value(&sealed).unwrap(),
+            json!({"enc": sealed.enc, "ct": sealed.ct})
+        );
         assert_eq!(
             released_member(Kind::VaultPassword, "password"),
             Some("value")
@@ -1058,6 +1149,97 @@ mod tests {
             .expose_secret(),
             "287082"
         );
+    }
+
+    #[test]
+    fn a_value_released_to_a_hybrid_key_states_its_kem_and_opens_with_that_key_only() {
+        let receiver = Receiver::from_random_hybrid(&[0x21; 32], &[0x22; 32]);
+        let to = SealToHybrid::parse(&receiver.seal_to_hybrid().unwrap()).unwrap();
+        let origin = Origin::parse("https://pay.shop.example:8443").unwrap();
+        let value = Secret::new("hunter2-password".to_string());
+        let sealed = seal_released_hybrid(
+            &to,
+            "user-1",
+            "record-id",
+            "password",
+            &origin,
+            &value,
+            &[7u8; 64],
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&sealed).unwrap(),
+            json!({"enc": sealed.enc, "ct": sealed.ct, "kem": "mlkem768-x25519"})
+        );
+        assert_eq!(b64u_decode(&sealed.enc).unwrap().len(), 1_120);
+        let open = |receiver: &Receiver, origin: &str, sealed: &SealedValue| {
+            receiver
+                .open("user-1", "record-id", "password", origin, sealed)
+                .map(|opened| opened.to_vec())
+        };
+        assert_eq!(
+            open(&receiver, origin.as_str(), &sealed).unwrap(),
+            b"hunter2-password"
+        );
+        // Another origin, and the receivers that hold no key for this seal: one that named
+        // `seal_to` only, and one of another hybrid key.
+        assert_eq!(
+            open(&receiver, "shell", &sealed),
+            Err(ProtocolError::OpenFailed)
+        );
+        assert_eq!(
+            open(
+                &Receiver::from_random(&[0x21; 32]),
+                origin.as_str(),
+                &sealed
+            ),
+            Err(ProtocolError::OpenFailed)
+        );
+        assert_eq!(
+            open(
+                &Receiver::from_random_hybrid(&[0x21; 32], &[0x23; 32]),
+                origin.as_str(),
+                &sealed
+            ),
+            Err(ProtocolError::OpenFailed)
+        );
+        // A hybrid seal under the name of no KEM, and under the name of another one.
+        let unnamed = SealedValue {
+            kem: None,
+            ..sealed.clone()
+        };
+        assert_eq!(
+            open(&receiver, origin.as_str(), &unnamed),
+            Err(ProtocolError::OpenFailed)
+        );
+        let other = SealedValue {
+            kem: Some("x25519".to_string()),
+            ..sealed.clone()
+        };
+        assert_eq!(
+            open(&receiver, origin.as_str(), &other),
+            Err(ProtocolError::OpenFailed)
+        );
+        // The receiver of a caller that named both keys opens a classical answer as well: a
+        // node that does not read `seal_to_hybrid` answers with one.
+        let classical = seal_released(
+            &SealTo::parse(&receiver.seal_to()).unwrap(),
+            "user-1",
+            "record-id",
+            "password",
+            &origin,
+            &value,
+            &[7u8; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            open(&receiver, origin.as_str(), &classical).unwrap(),
+            b"hunter2-password"
+        );
+        // `seal_to_hybrid` is the base64url of 1,216 bytes a hybrid seal can be made for.
+        assert!(SealToHybrid::parse(&b64u(&[0xffu8; 1216])).is_none());
+        assert!(SealToHybrid::parse(&receiver.seal_to()).is_none());
+        assert!(SealToHybrid::parse("AQ").is_none());
     }
 
     #[test]

@@ -25,8 +25,8 @@ use axum::Router;
 use credential_enclave_protocol::attestation::local_document;
 use credential_enclave_protocol::binding::Role;
 use credential_enclave_protocol::command::{
-    deposit_payload, off_payload, open_reply, renew_payload, seal_command, set_payload, Addressed,
-    Reply as CommandReply,
+    deposit_payload, off_payload, open_reply, renew_payload, seal_command, seal_command_hybrid,
+    set_payload, Addressed, Reply as CommandReply,
 };
 use credential_enclave_protocol::definitions::Definitions;
 use credential_enclave_protocol::encoding::{b64u, to_json, Signed};
@@ -1141,10 +1141,11 @@ impl Harness {
         self.node.keys.node()
     }
 
-    /// The verification material of this node, as a caller gives it to another node.
+    /// The verification material of this node, as a caller gives it to another node: the
+    /// document and the hybrid sealing key of the answer of `GET /v4/attestation`.
     pub async fn material(&self) -> Value {
         let attested = self.get("/v4/attestation").await.json();
-        json!({"document": attested["document"]})
+        json!({"document": attested["document"], "seal_hybrid": attested["seal_hybrid"]})
     }
 
     /// Moves the node time forward.
@@ -1168,14 +1169,30 @@ impl Harness {
 pub struct Device {
     pub user_id: String,
     pub keys: AccountKeys,
+    /// Whether the secure program of the device knows the hybrid form. Such a program seals
+    /// its commands to the hybrid sealing key of the node and states the hybrid log public
+    /// key of the account in them. A program of a release without the hybrid form seals to
+    /// the sealing key of the binding and states no such key.
+    pub hybrid: bool,
 }
 
 impl Device {
-    /// The device of the account `user_id` whose master key is `seed` 32 times.
+    /// The device of the account `user_id` whose master key is `seed` 32 times, with a secure
+    /// program of a release without the hybrid form.
     pub fn new(user_id: &str, seed: u8) -> Device {
         Device {
             user_id: user_id.to_string(),
             keys: AccountKeys::derive(&[seed; 32]),
+            hybrid: false,
+        }
+    }
+
+    /// The device of the account `user_id` whose master key is `seed` 32 times, with a secure
+    /// program that knows the hybrid form.
+    pub fn hybrid(user_id: &str, seed: u8) -> Device {
+        Device {
+            hybrid: true,
+            ..Device::new(user_id, seed)
         }
     }
 
@@ -1232,21 +1249,31 @@ impl Device {
         let node = harness.node_id();
         let mut nonce = [0u8; 16];
         kernel_random(&mut nonce).unwrap();
-        let mut seed = [0u8; 32];
+        let mut seed = [0u8; 64];
         kernel_random(&mut seed).unwrap();
         let to = Addressed {
             user_id: &self.user_id,
             node: &node,
             challenge: challenge["challenge"].as_str().unwrap(),
             nonce: &nonce,
+            hybrid: self.hybrid,
         };
-        seal_command(
-            &self.keys,
-            &node,
-            &harness.node.keys.seal_public(),
-            &payload(&to),
-            &seed,
-        )
+        match self.hybrid {
+            true => seal_command_hybrid(
+                &self.keys,
+                &node,
+                &harness.node.keys.seal_hybrid_public(),
+                &payload(&to),
+                &seed,
+            ),
+            false => seal_command(
+                &self.keys,
+                &node,
+                &harness.node.keys.seal_public(),
+                &payload(&to),
+                seed.first_chunk().unwrap(),
+            ),
+        }
         .unwrap()
     }
 
@@ -1304,6 +1331,22 @@ impl Device {
         reply.setting.unwrap()
     }
 
+    /// One use of the delegation of this key at the node of `harness`: the node makes a
+    /// credential record of a value under the user key, and stores the record of that act
+    /// first. Returns the content of the record of the act.
+    pub async fn use_once(&self, harness: &Harness) -> Vec<u8> {
+        let stored = harness
+            .post(
+                "/v4/store",
+                json!({"user_id": self.user_id, "key_id": self.key_id(),
+                       "kind": "vault_password", "value": "generated-pw"}),
+            )
+            .await;
+        assert_eq!(stored.status, 200, "{}", stored.json());
+        let written = harness.log.written_of(&self.key_id());
+        written.last().unwrap().body.clone()
+    }
+
     /// The first event of the record of events the node wrote last for this key.
     pub fn last_event(&self, harness: &Harness) -> Value {
         let events = self.events(harness);
@@ -1355,7 +1398,7 @@ impl Device {
     }
 
     /// The records of events the node wrote for this key: what the name of each states, and
-    /// its events as the device opens them.
+    /// its events as the device opens them, whichever of the two forms their content has.
     pub fn events(&self, harness: &Harness) -> Vec<(EventRecord, Vec<Value>)> {
         let key_id = self.key_id();
         harness
@@ -1364,11 +1407,21 @@ impl Device {
             .into_iter()
             .filter_map(|written| {
                 let record = read_event_name(&key_id, &self.keys.name_key(), &written.name)?;
-                let events = open_body(self.keys.log_private(), &written.body).unwrap();
+                let events = open_body(&self.keys, &written.body).unwrap();
                 Some((record, events))
             })
             .collect()
     }
+}
+
+/// `enc` of the content of a record in its hybrid form: the 1,120 bytes behind its 32 zero
+/// bytes. `None` for a content in the classical form, which begins with an X25519 public key.
+pub fn hybrid_enc(body: &[u8]) -> Option<Vec<u8>> {
+    let (front, rest) = body.split_at_checked(32)?;
+    if front != [0u8; 32] {
+        return None;
+    }
+    rest.get(..1120).map(<[u8]>::to_vec)
 }
 
 /// What the stand-in of the mail service does besides answering as a mail server does.

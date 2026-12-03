@@ -8,7 +8,7 @@
 #
 # The list is every function of the node source that names `expose_secret`. The bytes of a
 # secret are read through `Secret::expose_secret` and through nothing else: the field of
-# `Secret` and the two private keys of `NodeKeys` are private to protocol/src/secret.rs. For
+# `Secret` and the three private keys of `NodeKeys` are private to protocol/src/secret.rs. For
 # that file the list holds the functions that touch those private fields. So the list is every
 # place of the node program that can read a secret, and a reader sees all of them in
 # egress/secret-access.tsv.
@@ -34,8 +34,8 @@
 #
 #   record      a credential record: the ciphertext of a credential under the user key, which
 #               goes to the operator domain
-#   peer-node   a delegation and the one-time values that belong to it, sealed to a node that
-#               passed the verification
+#   peer-node   a delegation with the one-time values and the log sealer that belong to it,
+#               sealed to a node that passed the verification
 #   provider    a request that carries an OAuth token, to an address the provider definitions
 #               name for that provider
 #   mail        a mail connection that uses a mail app password, to the address of that mail
@@ -133,9 +133,10 @@ secret_uses() {
 }
 
 # The functions of the secret module itself that touch the private fields: the field of
-# `Secret` and the two private keys of `NodeKeys`.
+# `Secret` and the three private keys of `NodeKeys`.
 secret_fields() {
-    functions_matching protocol/src/secret.rs '(self|secret)[.]0|self[.](sign|seal)[^(_a-z]'
+    functions_matching protocol/src/secret.rs \
+        '(self|secret)[.]0|self[.](sign|seal|seal_hybrid)[^(_a-z]'
 }
 
 # Prints `file:line` for every line after the test module of the file `$1` that is neither

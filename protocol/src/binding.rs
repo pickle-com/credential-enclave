@@ -4,12 +4,19 @@
 //! ```text
 //! binding = UTF-8(JSON {"v":4,"sign":b64u(node signing public key),"seal":b64u(node sealing public key),
 //!                       "env":"prod","role":"call",
-//!                       "log":{"name":"...","region":"...","account":"...","buckets":n},"format":4})
+//!                       "log":{"name":"...","region":"...","account":"...","buckets":n},"format":4,
+//!                       "seal_hybrid_hash":b64u(SHA-256(node hybrid sealing public key))})
 //! ```
 //!
 //! `env`, `role` and `log` are the values a node received at boot, and `format` is the format
 //! number of the credential log in the source of the node program. A node does not change its
 //! binding after boot, so the binding a verifier read holds for as long as the node runs.
+//!
+//! `seal_hybrid_hash` is the last key, and the binding of a node that has no hybrid sealing
+//! key does not hold it: the binding of such a node ends with `"format":4}`. The hybrid sealing
+//! public key is 1,216 bytes and a binding is at most 512, so the binding states the SHA-256 of
+//! the key and the key itself travels beside the attestation document
+//! ([`crate::verification`]).
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -259,8 +266,8 @@ fn hashed(numbered: &str) -> String {
     format!("{front}-{numbered}")
 }
 
-/// What a binding states: the two public keys of a node, its env, its role, its log store and
-/// the format number of the records it writes.
+/// What a binding states: the public keys of a node, its env, its role, its log store and the
+/// format number of the records it writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
     /// The node signing public key (Ed25519). Its base64url form is the node identifier.
@@ -272,11 +279,15 @@ pub struct Binding {
     pub log: LogStore,
     /// The format number of the credential log the node writes.
     pub format: u64,
+    /// The SHA-256 of the node hybrid sealing public key (X-Wing, 1,216 bytes). `None` for a
+    /// node that has no such key: a seal to that node is a classical seal.
+    pub seal_hybrid_hash: Option<[u8; 32]>,
 }
 
 impl Binding {
     /// The binding of a node with the keys `keys` that received `env`, `role` and `log` at
-    /// boot. Its format number is the one of this source.
+    /// boot. Its format number is the one of this source, and it states the hybrid sealing
+    /// key of `keys`.
     pub fn of(keys: &NodeKeys, env: Env, role: Role, log: &LogStore) -> Binding {
         Binding {
             sign: keys.sign_public(),
@@ -285,6 +296,7 @@ impl Binding {
             role,
             log: log.clone(),
             format: FORMAT,
+            seal_hybrid_hash: Some(Sha256::digest(keys.seal_hybrid_public()).into()),
         }
     }
 
@@ -294,9 +306,11 @@ impl Binding {
     }
 
     /// The bytes of the binding: the JSON object with its seven keys in the order the format
-    /// writes them. They are at most 512 bytes long.
+    /// writes them and, behind them, `seal_hybrid_hash` when the binding states one. They are
+    /// at most 512 bytes long for a log store whose `region` is at most 163 characters: 284
+    /// bytes and the characters of the region, and 65 bytes more with `seal_hybrid_hash`.
     pub fn to_bytes(&self) -> Vec<u8> {
-        to_json(&serde_json::json!({
+        let mut binding = serde_json::json!({
             "v": VERSION,
             "sign": b64u(&self.sign),
             "seal": b64u(&self.seal),
@@ -304,14 +318,19 @@ impl Binding {
             "role": self.role.as_str(),
             "log": self.log.to_value(),
             "format": self.format,
-        }))
+        });
+        if let (Some(hash), Some(object)) = (&self.seal_hybrid_hash, binding.as_object_mut()) {
+            object.insert("seal_hybrid_hash".to_string(), Value::from(b64u(hash)));
+        }
+        to_json(&binding)
     }
 
     /// Reads a binding: at most 512 bytes of a JSON object in which `v` is 4, `sign` and
     /// `seal` are the base64url of 32 bytes, `env` is an env value, `role` a role value, `log`
-    /// a log store and `format` an integer. Every other value is `None`. Keys the protocol
-    /// does not define are ignored, so a later node release can add a key and an earlier
-    /// reader still reads the binding.
+    /// a log store, `format` an integer and `seal_hybrid_hash`, when the object holds that
+    /// key, the base64url of 32 bytes. Every other value is `None`. Keys the protocol does not
+    /// define are ignored, so a later node release can add a key and an earlier reader still
+    /// reads the binding.
     pub fn from_bytes(binding: &[u8]) -> Option<Binding> {
         if binding.len() > limits::BINDING_BYTES {
             return None;
@@ -324,6 +343,10 @@ impl Binding {
         if format > limits::INTEGER_MAX {
             return None;
         }
+        let seal_hybrid_hash = match value.get("seal_hybrid_hash") {
+            None => None,
+            Some(hash) => Some(b64u_decode_array::<32>(hash.as_str()?).ok()?),
+        };
         Some(Binding {
             sign: b64u_decode_array::<32>(value.get("sign")?.as_str()?).ok()?,
             seal: b64u_decode_array::<32>(value.get("seal")?.as_str()?).ok()?,
@@ -331,6 +354,7 @@ impl Binding {
             role: Role::parse(value.get("role")?.as_str()?)?,
             log: LogStore::from_value(value.get("log")?)?,
             format,
+            seal_hybrid_hash,
         })
     }
 }
@@ -445,8 +469,13 @@ mod tests {
 
     #[test]
     fn a_binding_reads_back_and_passes_over_keys_it_does_not_know() {
-        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32]);
-        let binding = Binding::of(&keys, Env::Prod, Role::Call, &log());
+        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32], &[0x23; 32]);
+        // The binding of a node without a hybrid sealing key: the bytes a node of a release
+        // before that key wrote.
+        let binding = Binding {
+            seal_hybrid_hash: None,
+            ..Binding::of(&keys, Env::Prod, Role::Call, &log())
+        };
         let bytes = binding.to_bytes();
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
@@ -507,6 +536,53 @@ mod tests {
             " ".repeat(512)
         );
         assert_eq!(Binding::from_bytes(long.as_bytes()), None);
+    }
+
+    #[test]
+    fn a_binding_states_the_hash_of_the_hybrid_sealing_key_behind_its_other_keys() {
+        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32], &[0x23; 32]);
+        let binding = Binding::of(&keys, Env::Prod, Role::Call, &log());
+        let hash: [u8; 32] = Sha256::digest(keys.seal_hybrid_public()).into();
+        assert_eq!(binding.seal_hybrid_hash, Some(hash));
+        let bytes = binding.to_bytes();
+        let classical = Binding {
+            seal_hybrid_hash: None,
+            ..binding.clone()
+        }
+        .to_bytes();
+        // The bytes of the binding without the key, with the key behind them.
+        assert_eq!(
+            String::from_utf8(bytes.clone()).unwrap(),
+            format!(
+                r#"{},"seal_hybrid_hash":"{}"}}"#,
+                String::from_utf8(classical.clone())
+                    .unwrap()
+                    .strip_suffix('}')
+                    .unwrap(),
+                b64u(&hash)
+            )
+        );
+        assert_eq!(bytes.len(), classical.len() + 65);
+        assert_eq!(Binding::from_bytes(&bytes), Some(binding));
+
+        // The longest binding a node of this source writes for a region name of 15 characters.
+        let longest =
+            LogStore::new(&"a".repeat(58), "ap-southeast-11", "000000000000", 10_000).unwrap();
+        let reserve = Binding::of(&keys, Env::Alpha, Role::Reserve, &longest).to_bytes();
+        assert_eq!(reserve.len(), 284 + 15 + 65);
+        assert!(reserve.len() <= limits::BINDING_BYTES);
+
+        // A key that is there has its form: the binding with another value is no binding.
+        let changed = |hash: Value| {
+            let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+            value["seal_hybrid_hash"] = hash;
+            Binding::from_bytes(&to_json(&value))
+        };
+        assert_eq!(changed(serde_json::json!(b64u(&[1u8; 31]))), None);
+        assert_eq!(changed(serde_json::json!(null)), None);
+        assert_eq!(changed(serde_json::json!(7)), None);
+        assert_eq!(changed(serde_json::json!("")), None);
+        assert!(changed(serde_json::json!(b64u(&[1u8; 32]))).is_some());
     }
 
     #[test]

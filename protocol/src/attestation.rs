@@ -791,7 +791,7 @@ mod tests {
     }
 
     fn binding(env: Env) -> Binding {
-        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32]);
+        let keys = NodeKeys::from_random(&[0x11; 32], &[0x22; 32], &[0x23; 32]);
         let log = LogStore::new("log-store", "us-west-2", "000000000000", 4).unwrap();
         Binding::of(&keys, env, Role::Call, &log)
     }

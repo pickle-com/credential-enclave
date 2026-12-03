@@ -8,11 +8,18 @@
 //! envelope = JSON {"v":4,"node":"<node>","enc":b64u,"ct":b64u}
 //!            HPKE seal: recipient = the sealing public key of that node,
 //!                       info = UTF-8("pickle.secure.v4.command"), aad = UTF-8(<node>), plaintext = signed
+//! envelope = JSON {"v":4,"node":"<node>","enc":b64u,"ct":b64u,"kem":"mlkem768-x25519"}
+//!            hybrid HPKE seal: recipient = the hybrid sealing public key of that node,
+//!                       the same info, aad and plaintext
 //! ```
 //!
 //! The secure program signs a command with the account signing key and seals it to the node
 //! that is to take it, so the operator domain, which carries the envelope, can neither make a
-//! command nor read the key inside one. A command is one of:
+//! command nor read the key inside one. The envelope without `kem` is the classical seal, and
+//! the envelope with `kem` the hybrid seal ([`crate::seal`]). A device seals the commands for a
+//! node whose binding states a hybrid sealing key with the hybrid seal only, and a node opens
+//! both: a device whose secure program makes no hybrid seal sends the classical envelope. A
+//! command is one of:
 //!
 //! ```json
 //! {"v":4,"type":"renew","user_id":"...","node":"<node>","challenge":"...","nonce":"...",
@@ -28,6 +35,11 @@
 //! `renew` moves the deadline of the delegation, `set` turns the delegation on and sets its
 //! period, `off` turns it off, and `deposit` leaves a one-time value with the node. `renew` and
 //! `set` carry the user key. `off` carries the log name key in its place.
+//!
+//! `renew`, `set` and `off` may carry the hybrid log public key of the account behind
+//! `log_pk`: `"log_hybrid_pk": b64u(1,216 bytes)`. A device writes it into a command for a
+//! node whose binding states a hybrid sealing key, and into no other command. A node that
+//! receives it seals the contents of the records of the key to it ([`crate::log::LogSealer`]).
 //!
 //! The node answers a command whose signature verified with a reply it signs, so the operator
 //! domain cannot make up the answer of a node:
@@ -47,7 +59,10 @@ use crate::encoding::{
 };
 use crate::keys::{key_id, AccountKeys, NodeKeys};
 use crate::log::Setting;
-use crate::seal::{hpke_seal, is_usable_seal_key};
+use crate::seal::{
+    hpke_seal, hpke_seal_hybrid, is_usable_hybrid_key, is_usable_seal_key, HYBRID_ESEED_BYTES,
+    HYBRID_KEM, HYBRID_PUBLIC_BYTES,
+};
 use crate::secret::Secret;
 use crate::vault::OneTime;
 use crate::{is_valid_name, limits, purpose, ProtocolError, VERSION};
@@ -92,16 +107,21 @@ pub struct Command {
 }
 
 /// What a command asks for.
+///
+/// `log_hybrid_pk` of `renew`, `set` and `off` is the hybrid log public key of the account,
+/// when the command carries it.
 #[derive(Debug)]
 pub enum Action {
     /// The renew command: move the deadline of the delegation.
     Renew {
         log_pk: [u8; 32],
+        log_hybrid_pk: Option<Box<[u8; HYBRID_PUBLIC_BYTES]>>,
         user_key: Secret<[u8; 32]>,
     },
     /// The set command: turn the delegation on with a period of `days` days.
     Set {
         log_pk: [u8; 32],
+        log_hybrid_pk: Option<Box<[u8; HYBRID_PUBLIC_BYTES]>>,
         user_key: Secret<[u8; 32]>,
         /// The setting the protected screen showed when the user acted on it. `None` for the
         /// state without a setting.
@@ -115,6 +135,7 @@ pub enum Action {
     /// The off command: turn the delegation off.
     Off {
         log_pk: [u8; 32],
+        log_hybrid_pk: Option<Box<[u8; HYBRID_PUBLIC_BYTES]>>,
         name_key: Secret<[u8; 32]>,
         first_gen: u64,
     },
@@ -132,7 +153,8 @@ pub enum Action {
 /// | --- | --- | --- |
 /// | 1 | `envelope.v` is 4 | `unsupported_version` |
 /// | 1 | `envelope.node` is the identifier of this node | `wrong_node` |
-/// | 2 | `enc` and `ct` are base64url and the envelope opens with the sealing key of this node | `open_failed` |
+/// | 1 | `envelope.kem`, when the envelope holds that key, is `mlkem768-x25519` | `invalid_request` |
+/// | 2 | `enc` and `ct` are base64url and the envelope opens with the sealing key of this node: the hybrid sealing key for an envelope with `kem`, the X25519 sealing key for one without | `open_failed` |
 /// | 3 | `signed` is a JSON object with the base64url texts `payload` and `sig`, the payload is a JSON object, its `type` is one of [`COMMANDS`] and its `sign_pk` the base64url of 32 bytes | `invalid_request` |
 /// | 3 | `v` of the command is 4 | `unsupported_version` |
 /// | 4 | `sig` is the signature of `sign_pk` over the payload bytes as carried | `bad_signature` |
@@ -144,7 +166,7 @@ pub enum Action {
 /// | Check | Rule | Failure |
 /// | --- | --- | --- |
 /// | 6 | `node` of the command is the identifier of this node | `wrong_node` |
-/// | 6 | `user_id` keeps the rule of the names, `challenge` is a text, `nonce` is the base64url of 16 to 64 bytes, and the keys of the type have their form: `log_pk` is the base64url of 32 bytes HPKE can seal to, `user_key` and `name_key` are the base64url of 32 bytes, `seen` is null or a setting, `days` is an integer, `first_gen` is an integer from 1 to below 2^52 | `invalid_request` |
+/// | 6 | `user_id` keeps the rule of the names, `challenge` is a text, `nonce` is the base64url of 16 to 64 bytes, and the keys of the type have their form: `log_pk` is the base64url of 32 bytes HPKE can seal to, `log_hybrid_pk`, when the command holds that key, is the base64url of 1,216 bytes a hybrid seal can be made for, `user_key` and `name_key` are the base64url of 32 bytes, `seen` is null or a setting, `days` is an integer, `first_gen` is an integer from 1 to below 2^52 | `invalid_request` |
 /// | 6 | `days` is from 1 to 30 | `bad_period` |
 ///
 /// The checks 5 (the `user_id` of the command is the account id of the request), 7 (the
@@ -162,12 +184,20 @@ pub fn open_command(keys: &NodeKeys, envelope: &Value) -> Result<OpenedCommand, 
     if text("node")? != node {
         return Err(ProtocolError::WrongNode);
     }
+    let hybrid = match object.get("kem") {
+        None => false,
+        Some(kem) if kem.as_str() == Some(HYBRID_KEM) => true,
+        Some(_) => return Err(INVALID),
+    };
     // 2
     let enc = b64u_decode(text("enc")?).map_err(|_| ProtocolError::OpenFailed)?;
     let ct = b64u_decode(text("ct")?).map_err(|_| ProtocolError::OpenFailed)?;
-    let signed = keys
-        .open(&enc, purpose::COMMAND_SEAL.as_bytes(), node.as_bytes(), &ct)
-        .map_err(|_| ProtocolError::OpenFailed)?;
+    let (info, aad) = (purpose::COMMAND_SEAL.as_bytes(), node.as_bytes());
+    let signed = match hybrid {
+        true => keys.open_hybrid(&enc, info, aad, &ct),
+        false => keys.open(&enc, info, aad, &ct),
+    }
+    .map_err(|_| ProtocolError::OpenFailed)?;
     // 3: the opened envelope holds a user key, so its parsed form is a secret as well.
     let outer =
         Secret::new(serde_json::from_slice::<Value>(signed.expose_secret()).map_err(|_| INVALID)?);
@@ -253,6 +283,17 @@ fn read_command(node: &str, kind: &str, command: &Value) -> Result<Command, Prot
         let log_pk: [u8; 32] = b64u_decode_array(text_of(command, "log_pk")?)?;
         is_usable_seal_key(&log_pk).then_some(log_pk).ok_or(INVALID)
     };
+    let log_hybrid_pk = || -> Result<Option<Box<[u8; HYBRID_PUBLIC_BYTES]>>, ProtocolError> {
+        let Some(stated) = command.get("log_hybrid_pk") else {
+            return Ok(None);
+        };
+        let key = b64u_decode(stated.as_str().ok_or(INVALID)?)?;
+        Box::<[u8; HYBRID_PUBLIC_BYTES]>::try_from(key.into_boxed_slice())
+            .ok()
+            .filter(|key| is_usable_hybrid_key(key))
+            .map(Some)
+            .ok_or(INVALID)
+    };
     let first_gen = || {
         command
             .get("first_gen")
@@ -263,10 +304,12 @@ fn read_command(node: &str, kind: &str, command: &Value) -> Result<Command, Prot
     let action = match kind {
         "renew" => Action::Renew {
             log_pk: log_pk()?,
+            log_hybrid_pk: log_hybrid_pk()?,
             user_key: key("user_key")?,
         },
         "set" => {
             let log_pk = log_pk()?;
+            let log_hybrid_pk = log_hybrid_pk()?;
             let user_key = key("user_key")?;
             let seen = match command.get("seen").ok_or(INVALID)? {
                 Value::Null => None,
@@ -279,6 +322,7 @@ fn read_command(node: &str, kind: &str, command: &Value) -> Result<Command, Prot
             }
             Action::Set {
                 log_pk,
+                log_hybrid_pk,
                 user_key,
                 seen,
                 days: days as u8,
@@ -287,6 +331,7 @@ fn read_command(node: &str, kind: &str, command: &Value) -> Result<Command, Prot
         }
         "off" => Action::Off {
             log_pk: log_pk()?,
+            log_hybrid_pk: log_hybrid_pk()?,
             name_key: key("name_key")?,
             first_gen: first_gen()?,
         },
@@ -424,6 +469,10 @@ pub struct Addressed<'a> {
     pub challenge: &'a str,
     /// The nonce of the device: 16 to 64 bytes.
     pub nonce: &'a [u8],
+    /// Whether the binding of the node states a hybrid sealing key. A `renew`, `set` or `off`
+    /// command for such a node carries the hybrid log public key of the account
+    /// (`log_hybrid_pk`).
+    pub hybrid: bool,
 }
 
 fn command_head(
@@ -442,6 +491,22 @@ fn command_head(
     command
 }
 
+/// Writes the log public keys of the account into a command: `log_pk` and, for a node whose
+/// binding states a hybrid sealing key, `log_hybrid_pk` behind it.
+fn insert_log_keys(
+    command: &mut serde_json::Map<String, Value>,
+    account: &AccountKeys,
+    to: &Addressed<'_>,
+) {
+    command.insert("log_pk".to_string(), Value::from(b64u(&account.log_pk())));
+    if to.hybrid {
+        command.insert(
+            "log_hybrid_pk".to_string(),
+            Value::from(b64u(&account.log_hybrid_pk())),
+        );
+    }
+}
+
 /// The bytes of a JSON object, with every string of the object overwritten afterwards: the
 /// object may hold a key.
 fn written(mut command: Value) -> Zeroizing<Vec<u8>> {
@@ -453,7 +518,7 @@ fn written(mut command: Value) -> Zeroizing<Vec<u8>> {
 /// The payload of a renew command, as the secure program writes it on the device.
 pub fn renew_payload(account: &AccountKeys, to: &Addressed<'_>) -> Zeroizing<Vec<u8>> {
     let mut command = command_head("renew", account, to);
-    command.insert("log_pk".to_string(), Value::from(b64u(&account.log_pk())));
+    insert_log_keys(&mut command, account, to);
     command.insert(
         "user_key".to_string(),
         Value::from(b64u(account.user_key_bytes().as_slice())),
@@ -471,7 +536,7 @@ pub fn set_payload(
     first_gen: u64,
 ) -> Zeroizing<Vec<u8>> {
     let mut command = command_head("set", account, to);
-    command.insert("log_pk".to_string(), Value::from(b64u(&account.log_pk())));
+    insert_log_keys(&mut command, account, to);
     command.insert(
         "user_key".to_string(),
         Value::from(b64u(account.user_key_bytes().as_slice())),
@@ -492,7 +557,7 @@ pub fn off_payload(
     first_gen: u64,
 ) -> Zeroizing<Vec<u8>> {
     let mut command = command_head("off", account, to);
-    command.insert("log_pk".to_string(), Value::from(b64u(&account.log_pk())));
+    insert_log_keys(&mut command, account, to);
     command.insert(
         "name_key".to_string(),
         Value::from(b64u(account.name_key_bytes().as_slice())),
@@ -513,10 +578,22 @@ pub fn deposit_payload(
     written(Value::Object(command))
 }
 
-/// Signs the payload of a command with the account signing key and seals it to a node, as the
-/// secure program does on the device after it verified that node. `node_seal_public` is the
-/// sealing public key of the binding of the node `node`, and `hpke_seed` is 32 fresh random
-/// bytes. A sealing key HPKE cannot seal to is `invalid_request`.
+/// The payload of a command with the signature of the account signing key over it: the bytes
+/// an envelope seals.
+fn signed_command(account: &AccountKeys, payload: &[u8]) -> Zeroizing<Vec<u8>> {
+    let signature = account.sign_detached(purpose::COMMAND, payload);
+    let payload_text = Zeroizing::new(b64u(payload));
+    Zeroizing::new(to_json(&serde_json::json!({
+        "payload": payload_text.as_str(),
+        "sig": b64u(&signature),
+    })))
+}
+
+/// Signs the payload of a command with the account signing key and seals it to a node with the
+/// classical seal, as the secure program does on the device after it verified a node whose
+/// binding states no hybrid sealing key. `node_seal_public` is the sealing public key of the
+/// binding of the node `node`, and `hpke_seed` is 32 fresh random bytes. A sealing key HPKE
+/// cannot seal to is `invalid_request`.
 pub fn seal_command(
     account: &AccountKeys,
     node: &str,
@@ -524,17 +601,11 @@ pub fn seal_command(
     payload: &[u8],
     hpke_seed: &[u8; 32],
 ) -> Result<Value, ProtocolError> {
-    let signature = account.sign_detached(purpose::COMMAND, payload);
-    let payload_text = Zeroizing::new(b64u(payload));
-    let signed = Zeroizing::new(to_json(&serde_json::json!({
-        "payload": payload_text.as_str(),
-        "sig": b64u(&signature),
-    })));
     let (enc, ct) = hpke_seal(
         node_seal_public,
         purpose::COMMAND_SEAL.as_bytes(),
         node.as_bytes(),
-        &signed,
+        &signed_command(account, payload),
         hpke_seed,
     )?;
     Ok(serde_json::json!({
@@ -542,6 +613,34 @@ pub fn seal_command(
         "node": node,
         "enc": b64u(&enc),
         "ct": b64u(&ct),
+    }))
+}
+
+/// Signs the payload of a command with the account signing key and seals it to a node with the
+/// hybrid seal, as the secure program does on the device after it verified a node whose
+/// binding states a hybrid sealing key. `node_seal_hybrid` is the hybrid sealing public key of
+/// the node `node`, as the verification returned it, and `eseed` is 64 fresh random bytes. A
+/// key no hybrid seal can be made for is `invalid_request`.
+pub fn seal_command_hybrid(
+    account: &AccountKeys,
+    node: &str,
+    node_seal_hybrid: &[u8; HYBRID_PUBLIC_BYTES],
+    payload: &[u8],
+    eseed: &[u8; HYBRID_ESEED_BYTES],
+) -> Result<Value, ProtocolError> {
+    let (enc, ct) = hpke_seal_hybrid(
+        node_seal_hybrid,
+        purpose::COMMAND_SEAL.as_bytes(),
+        node.as_bytes(),
+        &signed_command(account, payload),
+        eseed,
+    )?;
+    Ok(serde_json::json!({
+        "v": VERSION,
+        "node": node,
+        "enc": b64u(&enc),
+        "ct": b64u(&ct),
+        "kem": HYBRID_KEM,
     }))
 }
 
@@ -557,7 +656,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         Fixture {
-            node: NodeKeys::from_random(&[0x11; 32], &[0x22; 32]),
+            node: NodeKeys::from_random(&[0x11; 32], &[0x22; 32], &[0x23; 32]),
             account: AccountKeys::derive(&[0x33; 32]),
         }
     }
@@ -581,7 +680,19 @@ mod tests {
             node,
             challenge: CHALLENGE,
             nonce: &[0x66; 16],
+            hybrid: false,
         }
+    }
+
+    fn sealed_hybrid(fixture: &Fixture, payload: &[u8]) -> Value {
+        seal_command_hybrid(
+            &fixture.account,
+            &fixture.node.node(),
+            &fixture.node.seal_hybrid_public(),
+            payload,
+            &[0x56; 64],
+        )
+        .unwrap()
     }
 
     /// Seals a command whose JSON was changed after the device wrote it, signed again.
@@ -609,10 +720,16 @@ mod tests {
         assert_eq!(renew.key_id(), fixture.account.key_id());
         let command = renew.body.unwrap();
         assert_eq!(command.challenge, CHALLENGE);
-        let Action::Renew { log_pk, user_key } = command.action else {
+        let Action::Renew {
+            log_pk,
+            log_hybrid_pk,
+            user_key,
+        } = command.action
+        else {
             panic!("not a renew command");
         };
         assert_eq!(log_pk, fixture.account.log_pk());
+        assert_eq!(log_hybrid_pk, None);
         assert_eq!(
             user_key.expose_secret(),
             fixture.account.user_key().expose_secret()
@@ -730,6 +847,155 @@ mod tests {
             })),
             ProtocolError::BadSignature
         );
+    }
+
+    #[test]
+    fn a_node_opens_the_envelope_of_either_seal_and_of_no_other_kem() {
+        let fixture = fixture();
+        let node = fixture.node.node();
+        let to = Addressed {
+            hybrid: true,
+            ..addressed(&node)
+        };
+        let payload = renew_payload(&fixture.account, &to);
+        let envelope = sealed_hybrid(&fixture, &payload);
+        assert_eq!(envelope["kem"], "mlkem768-x25519");
+        assert_eq!(
+            b64u_decode(envelope["enc"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            1_120
+        );
+        let opened = open_command(&fixture.node, &envelope).unwrap();
+        assert_eq!(opened.sign_pk, fixture.account.sign_pk());
+        // The same command under the classical seal, as a device whose secure program makes
+        // no hybrid seal sends it.
+        let classical = sealed(&fixture, &payload);
+        assert!(classical.get("kem").is_none());
+        assert!(open_command(&fixture.node, &classical).is_ok());
+
+        let error = |envelope: &Value| {
+            open_command(&fixture.node, envelope)
+                .map(|_| ())
+                .unwrap_err()
+        };
+        // The name of another KEM, and a `kem` that is no text.
+        for kem in [
+            serde_json::json!("x25519"),
+            serde_json::json!("MLKEM768-X25519"),
+            serde_json::json!(""),
+            serde_json::json!(null),
+        ] {
+            let mut other = envelope.clone();
+            other["kem"] = kem;
+            assert_eq!(error(&other), ProtocolError::InvalidRequest);
+        }
+        // A seal under the name of the other one does not open.
+        let mut unnamed = envelope.clone();
+        unnamed.as_object_mut().unwrap().remove("kem");
+        assert_eq!(error(&unnamed), ProtocolError::OpenFailed);
+        let mut named = classical.clone();
+        named["kem"] = serde_json::json!("mlkem768-x25519");
+        assert_eq!(error(&named), ProtocolError::OpenFailed);
+        // Sealed to another hybrid key under the name of this node.
+        let elsewhere = seal_command_hybrid(
+            &fixture.account,
+            &node,
+            &crate::seal::HybridPrivate::from_seed(&[0x77; 32]).public(),
+            &payload,
+            &[0x56; 64],
+        )
+        .unwrap();
+        assert_eq!(error(&elsewhere), ProtocolError::OpenFailed);
+        // A key no hybrid seal can be made for.
+        assert_eq!(
+            seal_command_hybrid(
+                &fixture.account,
+                &node,
+                &[0xff; 1216],
+                &payload,
+                &[0x56; 64]
+            ),
+            Err(ProtocolError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn a_command_for_a_node_with_a_hybrid_sealing_key_carries_the_hybrid_log_public_key() {
+        let fixture = fixture();
+        let node = fixture.node.node();
+        let to = Addressed {
+            hybrid: true,
+            ..addressed(&node)
+        };
+        let stated = Some(Box::new(fixture.account.log_hybrid_pk()));
+        let renew = renew_payload(&fixture.account, &to);
+        // `log_hybrid_pk` stands behind `log_pk`, and a command for a node without a hybrid
+        // sealing key does not hold it.
+        let text = String::from_utf8(renew.to_vec()).unwrap();
+        assert!(text.contains(&format!(
+            r#""log_pk":"{}","log_hybrid_pk":"{}","user_key":""#,
+            b64u(&fixture.account.log_pk()),
+            b64u(&fixture.account.log_hybrid_pk())
+        )));
+        let plain = renew_payload(&fixture.account, &addressed(&node));
+        assert!(!String::from_utf8(plain.to_vec())
+            .unwrap()
+            .contains("log_hybrid_pk"));
+
+        // Either envelope carries it.
+        for envelope in [sealed_hybrid(&fixture, &renew), sealed(&fixture, &renew)] {
+            let Action::Renew { log_hybrid_pk, .. } = open_command(&fixture.node, &envelope)
+                .unwrap()
+                .body
+                .unwrap()
+                .action
+            else {
+                panic!("not a renew command");
+            };
+            assert_eq!(log_hybrid_pk, stated);
+        }
+        let set = set_payload(&fixture.account, &to, None, 30, 7);
+        let Action::Set { log_hybrid_pk, .. } =
+            open_command(&fixture.node, &sealed_hybrid(&fixture, &set))
+                .unwrap()
+                .body
+                .unwrap()
+                .action
+        else {
+            panic!("not a set command");
+        };
+        assert_eq!(log_hybrid_pk, stated);
+        let off = off_payload(&fixture.account, &to, 5);
+        let Action::Off { log_hybrid_pk, .. } =
+            open_command(&fixture.node, &sealed_hybrid(&fixture, &off))
+                .unwrap()
+                .body
+                .unwrap()
+                .action
+        else {
+            panic!("not an off command");
+        };
+        assert_eq!(log_hybrid_pk, stated);
+
+        // Another form of the key fails check 6, in a command that is answered with a reply.
+        for change in [
+            (|command: &mut Value| command["log_hybrid_pk"] = serde_json::json!(b64u(&[1u8; 32])))
+                as fn(&mut Value),
+            |command| command["log_hybrid_pk"] = serde_json::json!(b64u(&[1u8; 1217])),
+            |command| command["log_hybrid_pk"] = serde_json::json!(b64u(&[0xffu8; 1216])),
+            |command| command["log_hybrid_pk"] = serde_json::json!(null),
+            |command| command["log_hybrid_pk"] = serde_json::json!(7),
+        ] {
+            for payload in [&renew, &set, &off] {
+                let opened =
+                    open_command(&fixture.node, &changed(&fixture, payload, change)).unwrap();
+                assert_eq!(
+                    opened.body.map(|_| ()).unwrap_err(),
+                    ProtocolError::InvalidRequest
+                );
+            }
+        }
     }
 
     #[test]
@@ -852,7 +1118,7 @@ mod tests {
             open_reply(&fixture.node.sign_public(), &signed).unwrap(),
             stated
         );
-        let other = NodeKeys::from_random(&[0x12; 32], &[0x22; 32]);
+        let other = NodeKeys::from_random(&[0x12; 32], &[0x22; 32], &[0x23; 32]);
         assert_eq!(
             open_reply(&other.sign_public(), &signed),
             Err(ProtocolError::BadSignature)
