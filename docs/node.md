@@ -13,6 +13,14 @@ connections that come in on TCP port 8080 of the pod go to the node, and the con
 node opens go out through the host program. A TLS connection a node opens to the log store, to
 a provider or to a mail service ends inside the node, so the host program relays ciphertext.
 
+The key exchange groups a node offers on such a connection begin with the hybrid group
+X25519MLKEM768 (ML-KEM-768 together with X25519), and its first hello to a host carries a key
+share for that group and one for X25519. A server that knows the hybrid group agrees on it, and
+the keys of that session rest on both. Every other server agrees on a classical group, and that
+session is as it was before a node offered the hybrid group. So which of the two a connection
+gets is decided by the server, and a node refuses neither. The host program offers the same
+groups on the connection it opens for the credentials of the log store.
+
 Every call comes from the operator domain: the backend, or the host program itself. A device
 never connects to a node. What a device sends to a node (a command, a request for a list of
 record names) is sealed or signed on the device and carried by the backend, and what the node

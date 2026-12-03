@@ -14,10 +14,11 @@
 #
 # The build takes the files of the work tree, not a commit, so what is built here is no node
 # release. The builder is the toolchain image of the enclave build, fixed by digest. It holds
-# the C compiler and the C library headers the C parts of the `ring` crate need. The build runs
-# natively on linux/amd64 and linux/arm64: the Rust host target of this Alpine image is
-# {arch}-unknown-linux-musl, which links both programs statically. With `--platform` it builds
-# for the other architecture under the emulation of the Docker daemon.
+# the C compiler and the C library headers the C parts of the `ring` crate and of the
+# `aws-lc-sys` crate need. The build runs natively on linux/amd64 and linux/arm64: the Rust
+# host target of this Alpine image is {arch}-unknown-linux-musl, which links both programs
+# statically. With `--platform` it builds for the other architecture under the emulation of
+# the Docker daemon.
 FROM docker.io/library/rust@sha256:7cc1c22d77d9432f7fe012a70e6d3e555af54c2a6832700ed7d553f1769ae89f AS build
 
 # The release name is compiled into the node program: it is `release` of its `health` call.

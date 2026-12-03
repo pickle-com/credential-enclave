@@ -29,8 +29,13 @@
 #   - `rust-toolchain.toml` (the same Rust version as that image) and `Cargo.lock`;
 #   - the release profile of the workspace `Cargo.toml`;
 #   - the working directory, the path remapping and the environment below.
-# The build installs no package. The C parts of the `ring` crate need the headers of the C
-# library (`musl-dev`), which the image `toolchain` contains: the version is asserted below.
+# The build installs no package. Two packages of `Cargo.lock` have parts in C and in assembly:
+# `ring`, which the protocol crate verifies signatures with, and `aws-lc-sys`, the library
+# under the TLS of the node program. The build script of each compiles the sources its package
+# carries with the C compiler of the image `toolchain`, and they need the headers of the C
+# library (`musl-dev`), which that image contains: the version is asserted below. The build
+# script of `aws-lc-sys` takes no CMake, Go, Perl, NASM or bindgen for this target: the
+# package carries its assembly and its Rust bindings ready made.
 FROM toolchain AS build
 
 # The release name is compiled into the node program: it is `release` of its `health` call. The

@@ -71,6 +71,13 @@ a checksum is not used.
 | `nitro-cli`, and the kernel, the init program and the NSM driver it puts into an enclave image file | `nitro_cli` of `build/inputs.json`: the version of the package in the repository of the image `assembly` |
 | How the node program is compiled | `build/enclave.Dockerfile` and the release profile of `Cargo.toml` (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`, `strip = true`) |
 
+The C compiler compiles the parts in C and in assembly of two packages: `ring`, which the
+protocol crate verifies signatures with, and `aws-lc-sys`, the cryptographic library under the
+TLS of the node program. Both are compiled from the sources their packages carry, so
+`Cargo.lock` names them by checksum as it names every package. The build of `aws-lc-sys` takes
+the C compiler and the headers of the C library, and no CMake, Go, Perl, NASM or bindgen: the
+package carries its assembly and its Rust bindings ready made.
+
 ### The steps
 
 1. **Checks of the commit.** Every image of `build/inputs.json` is named by digest, every

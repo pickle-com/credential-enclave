@@ -12,7 +12,8 @@
 //!   `RoleSessionName`, `WebIdentityToken` (the content of the token file of the service
 //!   account of the pod) and `DurationSeconds=3600`. It reads `AccessKeyId`, `SecretAccessKey`,
 //!   `SessionToken` and `Expiration` from the XML of the response. The TLS of this request is
-//!   done by the host program, with the certificate authorities of `webpki-roots`.
+//!   done by the host program, with the certificate authorities of `webpki-roots`. Its hello
+//!   offers the hybrid key exchange group X25519MLKEM768 first, as the hello of a node does.
 //! - In the env `local` the host program gives the key of its environment: the session token
 //!   is the empty string, and the credentials end 3,600 seconds after they are given.
 //!
@@ -211,7 +212,7 @@ impl WebIdentity {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|_| "the TLS configuration cannot be built".to_string())?

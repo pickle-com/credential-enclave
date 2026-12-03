@@ -30,12 +30,15 @@ log = { version = "0.4", features = ["max_level_off"] }
 # The limit of open file descriptors of the node process (src/main.rs): the safe wrapper of
 # `getrlimit` and `setrlimit`. Its one dependency, libc, is already part of the program.
 rlimit = "0.10"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The TLS of the connections a node opens (src/egress.rs). The `aws-lc-rs` backend has the
+# hybrid key exchange X25519MLKEM768, and `prefer-post-quantum` makes it the first group a
+# node offers. The protocol crate keeps the `ring` backend for what it verifies itself.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 webpki-roots = "0.26"
 zeroize.workspace = true
 

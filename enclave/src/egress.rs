@@ -6,6 +6,13 @@
 //! time. A response that tells the node to go to another address is not followed, and a
 //! response is returned without decompression.
 //!
+//! The key exchange groups a node offers begin with the hybrid group X25519MLKEM768 (ML-KEM-768
+//! together with X25519), and the first hello a node sends to a host carries a key share for
+//! that group and one for X25519. A server that knows the hybrid group agrees on it, and the
+//! keys of that session then rest on both. A server that does not know it agrees on a
+//! classical group in the same round trip, and that session is as it was before the hybrid
+//! group was offered.
+//!
 //! Two kinds of requests leave through this module:
 //!
 //! - [`Egress::send_to_provider`]: a request with an OAuth token, a token request or a
@@ -784,10 +791,10 @@ impl Egress {
                   versions the program is built with: no input of a call reaches this place"
     )]
     fn build(clock: Arc<Clock>, roots: RootCertStore) -> Egress {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = ClientConfig::builder_with_details(provider, Arc::new(TlsTime(clock)))
             .with_safe_default_protocol_versions()
-            .expect("the ring provider supports the default TLS versions")
+            .expect("the aws-lc-rs provider supports the default TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
         let mail_connector = TlsConnector::from(Arc::new(config.clone()));
@@ -1088,6 +1095,180 @@ fn build_request(outbound: &OutboundRequest) -> Result<Request<OnceBody>, Egress
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestPlatform;
+
+    /// The key exchange group X25519MLKEM768 of TLS 1.3.
+    const X25519MLKEM768: u16 = 0x11ec;
+    /// The key exchange groups X25519, secp256r1 and secp384r1.
+    const X25519: u16 = 0x001d;
+    const SECP256R1: u16 = 0x0017;
+    const SECP384R1: u16 = 0x0018;
+
+    /// Reads a big-endian number of `width` bytes from the front of `bytes` and moves past it.
+    fn number(bytes: &mut &[u8], width: usize) -> usize {
+        let (head, rest) = bytes.split_at(width);
+        *bytes = rest;
+        head.iter()
+            .fold(0, |value, byte| value << 8 | usize::from(*byte))
+    }
+
+    /// Takes the vector at the front of `bytes` whose length is written in `width` bytes.
+    fn vector<'a>(bytes: &mut &'a [u8], width: usize) -> &'a [u8] {
+        let length = number(bytes, width);
+        let (head, rest) = bytes.split_at(length);
+        *bytes = rest;
+        head
+    }
+
+    /// The groups of the extension `supported_groups` of the client hello in `record` and the
+    /// groups of its key shares with the length of each share, in the order of the hello.
+    fn offered(record: &[u8]) -> (Vec<u16>, Vec<(u16, usize)>) {
+        let mut record = record;
+        assert_eq!(number(&mut record, 1), 22, "a handshake record");
+        number(&mut record, 2);
+        let mut message = vector(&mut record, 2);
+        assert!(record.is_empty(), "the hello is one record");
+        assert_eq!(number(&mut message, 1), 1, "a client hello");
+        let mut hello = vector(&mut message, 3);
+        // The version and the random, then the session id, the cipher suites and the
+        // compression methods.
+        number(&mut hello, 2);
+        hello = &hello[32..];
+        vector(&mut hello, 1);
+        vector(&mut hello, 2);
+        vector(&mut hello, 1);
+        let mut extensions = vector(&mut hello, 2);
+        let mut groups = Vec::new();
+        let mut shares = Vec::new();
+        while !extensions.is_empty() {
+            let kind = number(&mut extensions, 2);
+            let mut content = vector(&mut extensions, 2);
+            match kind {
+                // supported_groups
+                10 => {
+                    let mut list = vector(&mut content, 2);
+                    while !list.is_empty() {
+                        groups.push(number(&mut list, 2) as u16);
+                    }
+                }
+                // key_share
+                51 => {
+                    let mut list = vector(&mut content, 2);
+                    while !list.is_empty() {
+                        let group = number(&mut list, 2) as u16;
+                        shares.push((group, vector(&mut list, 2).len()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (groups, shares)
+    }
+
+    #[test]
+    fn the_first_hello_of_a_node_offers_the_hybrid_key_exchange_first() {
+        let platform = TestPlatform::default();
+        let egress = Egress::new(Arc::new(Clock::start(&platform).unwrap()));
+        // The connections to providers and to the log store, and the connections to mail
+        // services.
+        for connector in [&egress.connector, &egress.mail_connector] {
+            let mut connection = rustls::ClientConnection::new(
+                connector.config().clone(),
+                ServerName::try_from("provider.example").unwrap(),
+            )
+            .unwrap();
+            let mut hello = Vec::new();
+            connection.write_tls(&mut hello).unwrap();
+            let (groups, shares) = offered(&hello);
+            // The hybrid group is the first of the groups, and the classical groups follow.
+            assert_eq!(groups, [X25519MLKEM768, X25519, SECP256R1, SECP384R1]);
+            // The hello carries the share of the hybrid group (the ML-KEM-768 encapsulation
+            // key and the X25519 public key) and, for a server that does not know that group,
+            // the X25519 share.
+            assert_eq!(shares, [(X25519MLKEM768, 1184 + 32), (X25519, 32)]);
+        }
+    }
+
+    /// Completes in memory the handshake of a connection of a node with a server that knows
+    /// the key exchange groups `known`. Returns the group the two agreed on and the kind of
+    /// the handshake, which tells whether the server asked for a second hello.
+    fn agreed(
+        known: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> (rustls::NamedGroup, rustls::HandshakeKind) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["provider.example".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: known,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+
+        let platform = TestPlatform::default();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.der().clone()).unwrap();
+        let egress = Egress::with_test_roots(Arc::new(Clock::start(&platform).unwrap()), roots);
+        let mut client = rustls::ClientConnection::new(
+            egress.connector.config().clone(),
+            ServerName::try_from("provider.example").unwrap(),
+        )
+        .unwrap();
+
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut flight = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut flight).unwrap();
+            }
+            let mut flight = flight.as_slice();
+            while !flight.is_empty() {
+                server.read_tls(&mut flight).unwrap();
+                server.process_new_packets().unwrap();
+            }
+            let mut flight = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut flight).unwrap();
+            }
+            let mut flight = flight.as_slice();
+            while !flight.is_empty() {
+                client.read_tls(&mut flight).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+        (
+            client.negotiated_key_exchange_group().unwrap().name(),
+            client.handshake_kind().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_node_agrees_on_the_hybrid_key_exchange_where_the_server_knows_it() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        // A server that knows the hybrid group and the classical groups.
+        assert_eq!(
+            agreed(rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS.to_vec()),
+            (
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::HandshakeKind::Full
+            ),
+        );
+        // A server that knows classical groups only: the two agree on X25519 with the share
+        // of the first hello, so the server asks for no second hello.
+        assert_eq!(
+            agreed(vec![kx_group::X25519, kx_group::SECP256R1]),
+            (rustls::NamedGroup::X25519, rustls::HandshakeKind::Full),
+        );
+    }
 
     /// True when `waiting` does not get its place within a moment.
     async fn waits(waiting: &mut (impl Future<Output = Place> + Unpin)) -> bool {
