@@ -154,6 +154,12 @@ function equal(a, b) {
   return difference === 0;
 }
 
+/** Sets every element of the arrays to zero: an array that held a secret value does not keep it
+ *  after its work. */
+function wipe(...arrays) {
+  for (const array of arrays) array.fill(0);
+}
+
 /** Whether a value is a JSON object (an array is none). */
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);

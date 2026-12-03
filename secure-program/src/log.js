@@ -257,14 +257,71 @@ async function takeRecords(key, place, more, turn) {
   return taken;
 }
 
+// The parts of a hybrid content of a record behind its 32 zero bytes: the enc of the sealer of the
+// node (HYBRID_ENC_BYTES), the salt of the record, and the ciphertext, which ends with its tag.
+const LOG_BODY_SALT_BYTES = 16;
+const LOG_BODY_TAG_BYTES = 16;
+// The nonce of the ciphertext of a hybrid content: the key of a record seals exactly once.
+const LOG_BODY_NONCE = b64u(new Uint8Array(12));
+
+// The body secrets this runtime exported, by the key_id and the SHA-256 of the enc of their sealer.
+// A node seals the contents of many records with one sealer, so a run pays the decapsulation of
+// ML-KEM-768 once for all of them. The table lives in the memory of the runtime only, until the
+// session ends.
+const logBodySecrets = new Map();
+
+/** Drops the body secrets this runtime exported. */
+function forgetLogBodySecrets() {
+  logBodySecrets.clear();
+}
+
+/** The body secret (32 bytes, base64url) of the sealer whose encapsulation to the hybrid log key
+ *  of a key is enc: Export("pickle.secure.v4.log-body-secret", 32) of the HPKE receiver context of
+ *  enc with the info pickle.secure.v4.log-body. */
+function logBodySecret(key, enc) {
+  const name = key.keyId + "." + b64u(sha256(enc));
+  let secret = logBodySecrets.get(name);
+  if (secret === undefined) {
+    secret = hybridExport(
+      hybridLogKey(key), enc, utf8("pickle.secure.v4.log-body"), utf8("pickle.secure.v4.log-body-secret"));
+    logBodySecrets.set(name, secret);
+  }
+  return secret;
+}
+
+/** Whether the content of a record is a hybrid one: it begins with 32 zero bytes. A content sealed
+ *  with X25519 alone begins with the X25519 public key of its seal, which is not zero. */
+function isHybridBody(body) {
+  let mark = 0;
+  for (let i = 0; i < 32; i += 1) mark |= body[i];
+  return mark === 0;
+}
+
+/** The plaintext of a hybrid content of a record. The key of the record is HKDF-SHA256 of the body
+ *  secret of the sealer with the salt of the record and the info pickle.secure.v4.log-body-key,
+ *  and the ciphertext is ChaCha20-Poly1305 under that key with a nonce of 12 zero bytes and no
+ *  aad. Throws for a content that ends before the tag of its ciphertext or does not open. */
+function openHybridBody(key, body) {
+  const saltAt = 32 + HYBRID_ENC_BYTES;
+  const sealedAt = saltAt + LOG_BODY_SALT_BYTES;
+  if (body.length < sealedAt + LOG_BODY_TAG_BYTES) throw fail("crypto_failed", "log body");
+  const recordKey = native.hkdf(
+    "sha256", logBodySecret(key, body.subarray(32, saltAt)), b64u(body.subarray(saltAt, sealedAt)),
+    b64u(utf8("pickle.secure.v4.log-body-key")), 32);
+  return bytesOf(native.aeadOpen({
+    alg: "chacha20poly1305", key: recordKey, nonce: LOG_BODY_NONCE, ciphertext: b64u(body.subarray(sealedAt)),
+  }));
+}
+
 /** The events of one record from the content the backend gave (standard base64), or null: the
- *  SHA-256 of the bytes is the body_hash of the name, and the bytes open with the log decryption
- *  private key of the key into {"v":4,"events":[...]}. */
+ *  SHA-256 of the bytes is the body_hash of the name, and the bytes open into
+ *  {"v":4,"events":[...]}: a hybrid content with the hybrid log key of the key (openHybridBody),
+ *  any other content with the log decryption private key of the key. */
 function openBody(key, record, encoded) {
   const body = b64Bytes(encoded);
   if (body === null || body.length <= 32 || b64u(sha256(body)) !== record.body_hash) return null;
   try {
-    const plain = bytesOf(native.hpkeOpen({
+    const plain = isHybridBody(body) ? openHybridBody(key, body) : bytesOf(native.hpkeOpen({
       kem: "x25519", kdf: "sha256", aead: "chacha20poly1305", recipientPrivateKey: key.logSk,
       enc: b64u(body.subarray(0, 32)), info: b64u(utf8("pickle.secure.v4.log-body")),
       ciphertext: b64u(body.subarray(32)),

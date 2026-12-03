@@ -18,7 +18,7 @@ is recorded in the public ledger and approved by an operator signature.
 | `screens/contract.json` | For every protected screen, the values the program hands it and the actions it takes |
 | `build.mjs` | The assembly |
 | `check.mjs` | The checks |
-| `tests/` | The tests, the models they run the program in (`harness.mjs`, `earlier.mjs`, `parties.mjs`, `crypto.mjs`), the comparison with `protocol/vectors.json` (`vectors.mjs`) and the runner against a backend (`run-backend.mjs`) |
+| `tests/` | The tests, the models they run the program in (`harness.mjs`, `earlier.mjs`, `parties.mjs`, `crypto.mjs`), the comparison with `protocol/vectors.json` (`vectors.mjs`), the test vectors of the specifications the program computes by itself (`fixtures/`) and the runner against a backend (`run-backend.mjs`) |
 
 The modules whose names begin with `compat_` take what belongs to the structure before the
 rebuild: the app builds without protected screens, the master key items and the ledgers of the
@@ -60,6 +60,48 @@ An app build without protected screens has none. There the screens of these proc
 ones the backend serves, and a value entered on one is stored as a value that came through the
 operator domain ([What is in effect today](../README.md#what-is-in-effect-today)).
 
+## The hybrid seal
+
+The bridge of an app seals with X25519 alone. The hybrid seal of
+[the formats](../docs/protocol.md) has no primitive in the bridge, so the program computes it from
+what the bridge has (its random bytes, X25519, HMAC-SHA256, HKDF-SHA256 and ChaCha20-Poly1305):
+
+| Module | What it computes | Specification |
+| --- | --- | --- |
+| `src/sha3.js` | SHA3-256, SHA3-512, SHAKE128 and SHAKE256 | FIPS 202 |
+| `src/mlkem.js` | ML-KEM-768: the key pair of its seeds, the check of an encapsulation key, the encapsulation, and the decapsulation with the implicit rejection | FIPS 203 |
+| `src/hybrid.js` | The KEM `MLKEM768-X25519` (X-Wing), and the key schedule, the seal and the export of HPKE in base mode with that KEM | draft-connolly-cfrg-xwing-kem, RFC 9180 |
+
+The program seals a command with it for a node whose binding states a hybrid sealing key
+(`src/delegation.js`, after `src/verify.js` judged the key beside the attestation document), and
+opens with it the contents of the credential log that such a node sealed to the hybrid log key of
+the account (`src/log.js`). The transfer of the master key between two devices of an account
+(`src/transfer.js`) uses ML-KEM-768 without the seal: the requesting device offers a one-time
+encapsulation key, an approving device that reads one answers with an encapsulation to it, and the
+session key is then made from the X25519 shared secret of their agreement and the ML-KEM-768
+shared secret together. When one of the two devices runs a program of a release before version
+107, the session key is the one of the agreement alone, as in those releases.
+
+`tests/kem.test.mjs` compares the three modules with the test vectors of their specifications.
+The files of `tests/fixtures/` hold those vectors, each a subset of what its origin publishes. The
+member `origin` of a file names the source, the files it was made from with their SHA-256, and
+what was changed. `mlkem768-acvp.json` carries the notice of its source as well (`notice`): NIST
+lets a copy of that work be handed on with the notice kept whole.
+
+| File | Origin |
+| --- | --- |
+| `mlkem768-acvp.json` | The ACVP test vectors of NIST for ML-KEM (`usnistgov/ACVP-Server`: `ML-KEM-keyGen-FIPS203`, `ML-KEM-encapDecap-FIPS203`), the parameter set ML-KEM-768 |
+| `sha3-cavp.json` | The byte-oriented test vectors of SHA-3 and SHAKE of the Cryptographic Algorithm Validation Program of NIST |
+| `xwing-draft.json` | The test vectors of Appendix C of draft-connolly-cfrg-xwing-kem-11 |
+
+The seal as a whole, and what the program makes or reads with it (the hybrid log key of an
+account, the envelope of a command, the content of a record, the verification of a node), is
+compared with the section `hybrid` of `protocol/vectors.json`.
+
+An interpreter of JavaScript does not promise that the time of a computation is independent of the
+values it computes with. `src/mlkem.js` branches on no secret value and reads no table at one.
+What the interpreter of a device does with those steps is not in the hands of a source.
+
 ## The assembly
 
 ```
@@ -92,6 +134,10 @@ node secure-program/check.mjs --release 100    # every check, for the release of
 
 One test file runs in a few seconds: `node --test secure-program/tests/delegation.test.mjs`. The
 clock of the models is a value the tests move, and no test waits for real time.
+
+The tests that run this source beside the program of version 106 (the last release that makes no
+hybrid seal) read that program from its tag, `secure-program-v106`. A checkout without the tag
+skips them and says so.
 
 ## A run against a backend
 

@@ -1,7 +1,7 @@
 // Pickle secure program. Source: https://github.com/pickle-com/credential-enclave (secure-program/).
 (function () {
   "use strict";
-  const VERSION = 106;
+  const VERSION = 107;
   // ---- bytes.js ----
   // Bytes and their written forms. The bridge speaks base64url without padding; this module parses
   // and writes formats only (base64, UTF-8, hexadecimal, JSON).
@@ -157,6 +157,12 @@
     let difference = 0;
     for (let i = 0; i < a.length; i += 1) difference |= a[i] ^ b[i];
     return difference === 0;
+  }
+
+  /** Sets every element of the arrays to zero: an array that held a secret value does not keep it
+   *  after its work. */
+  function wipe(...arrays) {
+    for (const array of arrays) array.fill(0);
   }
 
   /** Whether a value is a JSON object (an array is none). */
@@ -565,6 +571,8 @@
       closeOpenScreen();
       forgetTransfer();
       forgetJudgedKey();
+      forgetHybridLogKeys();
+      forgetLogBodySecrets();
       if (has("screenOpen")) {
         native.publish({ state: { key_state: null, delegation: null, key_pending: null, named_secrets: null } });
       }
@@ -574,6 +582,882 @@
         await readTransferRequests(await judgeKey());
       }).then(noop, noop);
     }
+  }
+  // ---- sha3.js ----
+  // SHA-3 (FIPS 202) over byte arrays: SHA3-256, SHA3-512, SHAKE128 and SHAKE256. The bridge has
+  // none of them, so the program computes them. A lane of the state of Keccak-p[1600, 24] is two
+  // 32-bit words of an Int32Array, the low half first: every value the interpreter handles is a
+  // 32-bit integer.
+
+  // The round constants of the step iota, two words a round, from the linear feedback shift register
+  // of FIPS 202 (Algorithms 5 and 6): the bit 2^j - 1 of the constant of round r is rc(j + 7r).
+  const KECCAK_ROUND_WORDS = (function () {
+    const words = new Int32Array(48);
+    let register = 1;
+    for (let round = 0; round < 24; round += 1) {
+      for (let j = 0; j < 7; j += 1) {
+        const position = (1 << j) - 1;
+        if ((register & 1) === 1) words[2 * round + (position >> 5)] |= 1 << (position & 31);
+        register <<= 1;
+        if ((register & 0x100) !== 0) register ^= 0x171;
+      }
+    }
+    return words;
+  })();
+
+  /** Keccak-p[1600, 24] on a state of 50 words, in place. The lanes stay in local variables through
+   *  the rounds, which an interpreter reads several times faster than the elements of an array: the
+   *  lane (x, y) is the words 2 (5 y + x) and 2 (5 y + x) + 1 of a and of b. One round, by the steps
+   *  of FIPS 202 (3.2): theta adds to every lane of column x the value d of that column, the parity
+   *  of column x - 1 and the parity of column x + 1 rotated by one bit; rho rotates the lane (x, y)
+   *  by its offset (Table 2), and pi puts it at (y, 2 x + 3 y) of b; chi makes every lane of a from
+   *  three lanes of its row of b; iota adds the round constant to lane (0, 0). */
+  function keccakPermute(s) {
+    const constants = KECCAK_ROUND_WORDS;
+    let a0 = s[0];
+    let a1 = s[1];
+    let a2 = s[2];
+    let a3 = s[3];
+    let a4 = s[4];
+    let a5 = s[5];
+    let a6 = s[6];
+    let a7 = s[7];
+    let a8 = s[8];
+    let a9 = s[9];
+    let a10 = s[10];
+    let a11 = s[11];
+    let a12 = s[12];
+    let a13 = s[13];
+    let a14 = s[14];
+    let a15 = s[15];
+    let a16 = s[16];
+    let a17 = s[17];
+    let a18 = s[18];
+    let a19 = s[19];
+    let a20 = s[20];
+    let a21 = s[21];
+    let a22 = s[22];
+    let a23 = s[23];
+    let a24 = s[24];
+    let a25 = s[25];
+    let a26 = s[26];
+    let a27 = s[27];
+    let a28 = s[28];
+    let a29 = s[29];
+    let a30 = s[30];
+    let a31 = s[31];
+    let a32 = s[32];
+    let a33 = s[33];
+    let a34 = s[34];
+    let a35 = s[35];
+    let a36 = s[36];
+    let a37 = s[37];
+    let a38 = s[38];
+    let a39 = s[39];
+    let a40 = s[40];
+    let a41 = s[41];
+    let a42 = s[42];
+    let a43 = s[43];
+    let a44 = s[44];
+    let a45 = s[45];
+    let a46 = s[46];
+    let a47 = s[47];
+    let a48 = s[48];
+    let a49 = s[49];
+    for (let round = 0; round < 48; round += 2) {
+      // theta: the parity of every column.
+      const c0 = a0 ^ a10 ^ a20 ^ a30 ^ a40;
+      const c1 = a1 ^ a11 ^ a21 ^ a31 ^ a41;
+      const c2 = a2 ^ a12 ^ a22 ^ a32 ^ a42;
+      const c3 = a3 ^ a13 ^ a23 ^ a33 ^ a43;
+      const c4 = a4 ^ a14 ^ a24 ^ a34 ^ a44;
+      const c5 = a5 ^ a15 ^ a25 ^ a35 ^ a45;
+      const c6 = a6 ^ a16 ^ a26 ^ a36 ^ a46;
+      const c7 = a7 ^ a17 ^ a27 ^ a37 ^ a47;
+      const c8 = a8 ^ a18 ^ a28 ^ a38 ^ a48;
+      const c9 = a9 ^ a19 ^ a29 ^ a39 ^ a49;
+      // theta, rho and pi for the lanes of column 0.
+      const d0 = c8 ^ ((c2 << 1) | (c3 >>> 31));
+      const d1 = c9 ^ ((c3 << 1) | (c2 >>> 31));
+      a0 ^= d0;
+      a1 ^= d1;
+      const b0 = a0;
+      const b1 = a1;
+      a10 ^= d0;
+      a11 ^= d1;
+      const b32 = (a11 << 4) | (a10 >>> 28);
+      const b33 = (a10 << 4) | (a11 >>> 28);
+      a20 ^= d0;
+      a21 ^= d1;
+      const b14 = (a20 << 3) | (a21 >>> 29);
+      const b15 = (a21 << 3) | (a20 >>> 29);
+      a30 ^= d0;
+      a31 ^= d1;
+      const b46 = (a31 << 9) | (a30 >>> 23);
+      const b47 = (a30 << 9) | (a31 >>> 23);
+      a40 ^= d0;
+      a41 ^= d1;
+      const b28 = (a40 << 18) | (a41 >>> 14);
+      const b29 = (a41 << 18) | (a40 >>> 14);
+      // theta, rho and pi for the lanes of column 1.
+      const d2 = c0 ^ ((c4 << 1) | (c5 >>> 31));
+      const d3 = c1 ^ ((c5 << 1) | (c4 >>> 31));
+      a2 ^= d2;
+      a3 ^= d3;
+      const b20 = (a2 << 1) | (a3 >>> 31);
+      const b21 = (a3 << 1) | (a2 >>> 31);
+      a12 ^= d2;
+      a13 ^= d3;
+      const b2 = (a13 << 12) | (a12 >>> 20);
+      const b3 = (a12 << 12) | (a13 >>> 20);
+      a22 ^= d2;
+      a23 ^= d3;
+      const b34 = (a22 << 10) | (a23 >>> 22);
+      const b35 = (a23 << 10) | (a22 >>> 22);
+      a32 ^= d2;
+      a33 ^= d3;
+      const b16 = (a33 << 13) | (a32 >>> 19);
+      const b17 = (a32 << 13) | (a33 >>> 19);
+      a42 ^= d2;
+      a43 ^= d3;
+      const b48 = (a42 << 2) | (a43 >>> 30);
+      const b49 = (a43 << 2) | (a42 >>> 30);
+      // theta, rho and pi for the lanes of column 2.
+      const d4 = c2 ^ ((c6 << 1) | (c7 >>> 31));
+      const d5 = c3 ^ ((c7 << 1) | (c6 >>> 31));
+      a4 ^= d4;
+      a5 ^= d5;
+      const b40 = (a5 << 30) | (a4 >>> 2);
+      const b41 = (a4 << 30) | (a5 >>> 2);
+      a14 ^= d4;
+      a15 ^= d5;
+      const b22 = (a14 << 6) | (a15 >>> 26);
+      const b23 = (a15 << 6) | (a14 >>> 26);
+      a24 ^= d4;
+      a25 ^= d5;
+      const b4 = (a25 << 11) | (a24 >>> 21);
+      const b5 = (a24 << 11) | (a25 >>> 21);
+      a34 ^= d4;
+      a35 ^= d5;
+      const b36 = (a34 << 15) | (a35 >>> 17);
+      const b37 = (a35 << 15) | (a34 >>> 17);
+      a44 ^= d4;
+      a45 ^= d5;
+      const b18 = (a45 << 29) | (a44 >>> 3);
+      const b19 = (a44 << 29) | (a45 >>> 3);
+      // theta, rho and pi for the lanes of column 3.
+      const d6 = c4 ^ ((c8 << 1) | (c9 >>> 31));
+      const d7 = c5 ^ ((c9 << 1) | (c8 >>> 31));
+      a6 ^= d6;
+      a7 ^= d7;
+      const b10 = (a6 << 28) | (a7 >>> 4);
+      const b11 = (a7 << 28) | (a6 >>> 4);
+      a16 ^= d6;
+      a17 ^= d7;
+      const b42 = (a17 << 23) | (a16 >>> 9);
+      const b43 = (a16 << 23) | (a17 >>> 9);
+      a26 ^= d6;
+      a27 ^= d7;
+      const b24 = (a26 << 25) | (a27 >>> 7);
+      const b25 = (a27 << 25) | (a26 >>> 7);
+      a36 ^= d6;
+      a37 ^= d7;
+      const b6 = (a36 << 21) | (a37 >>> 11);
+      const b7 = (a37 << 21) | (a36 >>> 11);
+      a46 ^= d6;
+      a47 ^= d7;
+      const b38 = (a47 << 24) | (a46 >>> 8);
+      const b39 = (a46 << 24) | (a47 >>> 8);
+      // theta, rho and pi for the lanes of column 4.
+      const d8 = c6 ^ ((c0 << 1) | (c1 >>> 31));
+      const d9 = c7 ^ ((c1 << 1) | (c0 >>> 31));
+      a8 ^= d8;
+      a9 ^= d9;
+      const b30 = (a8 << 27) | (a9 >>> 5);
+      const b31 = (a9 << 27) | (a8 >>> 5);
+      a18 ^= d8;
+      a19 ^= d9;
+      const b12 = (a18 << 20) | (a19 >>> 12);
+      const b13 = (a19 << 20) | (a18 >>> 12);
+      a28 ^= d8;
+      a29 ^= d9;
+      const b44 = (a29 << 7) | (a28 >>> 25);
+      const b45 = (a28 << 7) | (a29 >>> 25);
+      a38 ^= d8;
+      a39 ^= d9;
+      const b26 = (a38 << 8) | (a39 >>> 24);
+      const b27 = (a39 << 8) | (a38 >>> 24);
+      a48 ^= d8;
+      a49 ^= d9;
+      const b8 = (a48 << 14) | (a49 >>> 18);
+      const b9 = (a49 << 14) | (a48 >>> 18);
+      // chi, a row at a time.
+      a0 = b0 ^ (~b2 & b4);
+      a1 = b1 ^ (~b3 & b5);
+      a2 = b2 ^ (~b4 & b6);
+      a3 = b3 ^ (~b5 & b7);
+      a4 = b4 ^ (~b6 & b8);
+      a5 = b5 ^ (~b7 & b9);
+      a6 = b6 ^ (~b8 & b0);
+      a7 = b7 ^ (~b9 & b1);
+      a8 = b8 ^ (~b0 & b2);
+      a9 = b9 ^ (~b1 & b3);
+      a10 = b10 ^ (~b12 & b14);
+      a11 = b11 ^ (~b13 & b15);
+      a12 = b12 ^ (~b14 & b16);
+      a13 = b13 ^ (~b15 & b17);
+      a14 = b14 ^ (~b16 & b18);
+      a15 = b15 ^ (~b17 & b19);
+      a16 = b16 ^ (~b18 & b10);
+      a17 = b17 ^ (~b19 & b11);
+      a18 = b18 ^ (~b10 & b12);
+      a19 = b19 ^ (~b11 & b13);
+      a20 = b20 ^ (~b22 & b24);
+      a21 = b21 ^ (~b23 & b25);
+      a22 = b22 ^ (~b24 & b26);
+      a23 = b23 ^ (~b25 & b27);
+      a24 = b24 ^ (~b26 & b28);
+      a25 = b25 ^ (~b27 & b29);
+      a26 = b26 ^ (~b28 & b20);
+      a27 = b27 ^ (~b29 & b21);
+      a28 = b28 ^ (~b20 & b22);
+      a29 = b29 ^ (~b21 & b23);
+      a30 = b30 ^ (~b32 & b34);
+      a31 = b31 ^ (~b33 & b35);
+      a32 = b32 ^ (~b34 & b36);
+      a33 = b33 ^ (~b35 & b37);
+      a34 = b34 ^ (~b36 & b38);
+      a35 = b35 ^ (~b37 & b39);
+      a36 = b36 ^ (~b38 & b30);
+      a37 = b37 ^ (~b39 & b31);
+      a38 = b38 ^ (~b30 & b32);
+      a39 = b39 ^ (~b31 & b33);
+      a40 = b40 ^ (~b42 & b44);
+      a41 = b41 ^ (~b43 & b45);
+      a42 = b42 ^ (~b44 & b46);
+      a43 = b43 ^ (~b45 & b47);
+      a44 = b44 ^ (~b46 & b48);
+      a45 = b45 ^ (~b47 & b49);
+      a46 = b46 ^ (~b48 & b40);
+      a47 = b47 ^ (~b49 & b41);
+      a48 = b48 ^ (~b40 & b42);
+      a49 = b49 ^ (~b41 & b43);
+      // iota.
+      a0 ^= constants[round];
+      a1 ^= constants[round + 1];
+    }
+    s[0] = a0;
+    s[1] = a1;
+    s[2] = a2;
+    s[3] = a3;
+    s[4] = a4;
+    s[5] = a5;
+    s[6] = a6;
+    s[7] = a7;
+    s[8] = a8;
+    s[9] = a9;
+    s[10] = a10;
+    s[11] = a11;
+    s[12] = a12;
+    s[13] = a13;
+    s[14] = a14;
+    s[15] = a15;
+    s[16] = a16;
+    s[17] = a17;
+    s[18] = a18;
+    s[19] = a19;
+    s[20] = a20;
+    s[21] = a21;
+    s[22] = a22;
+    s[23] = a23;
+    s[24] = a24;
+    s[25] = a25;
+    s[26] = a26;
+    s[27] = a27;
+    s[28] = a28;
+    s[29] = a29;
+    s[30] = a30;
+    s[31] = a31;
+    s[32] = a32;
+    s[33] = a33;
+    s[34] = a34;
+    s[35] = a35;
+    s[36] = a36;
+    s[37] = a37;
+    s[38] = a38;
+    s[39] = a39;
+    s[40] = a40;
+    s[41] = a41;
+    s[42] = a42;
+    s[43] = a43;
+    s[44] = a44;
+    s[45] = a45;
+    s[46] = a46;
+    s[47] = a47;
+    s[48] = a48;
+    s[49] = a49;
+  }
+
+  /** The sponge of Keccak[1600] with pad10*1 over bytes: length bytes of output for input, with the
+   *  rate in bytes (a multiple of 8) and the suffix of the function: the bits the function appends
+   *  to its input and the first bit of the padding, as the byte they make. */
+  function keccakSponge(rate, suffix, input, length) {
+    const state = new Int32Array(50);
+    const words = rate >> 2;
+    let at = 0;
+    while (input.length - at >= rate) {
+      for (let word = 0; word < words; word += 1) {
+        state[word] ^= input[at] | (input[at + 1] << 8) | (input[at + 2] << 16) | (input[at + 3] << 24);
+        at += 4;
+      }
+      keccakPermute(state);
+    }
+    const rest = input.length - at;
+    for (let i = 0; i < rest; i += 1) state[i >> 2] ^= input[at + i] << ((i & 3) << 3);
+    state[rest >> 2] ^= suffix << ((rest & 3) << 3);
+    state[words - 1] ^= 0x80 << 24;
+    const out = new Uint8Array(length);
+    let made = 0;
+    while (made < length) {
+      keccakPermute(state);
+      for (let i = 0; i < rate && made < length; i += 1) {
+        out[made] = (state[i >> 2] >>> ((i & 3) << 3)) & 255;
+        made += 1;
+      }
+    }
+    wipe(state);
+    return out;
+  }
+
+  /** SHA3-256 of bytes: 32 bytes. */
+  function sha3_256(bytes) {
+    return keccakSponge(136, 0x06, bytes, 32);
+  }
+
+  /** SHA3-512 of bytes: 64 bytes. */
+  function sha3_512(bytes) {
+    return keccakSponge(72, 0x06, bytes, 64);
+  }
+
+  /** The first length bytes of SHAKE128 of bytes. */
+  function shake128(bytes, length) {
+    return keccakSponge(168, 0x1f, bytes, length);
+  }
+
+  /** The first length bytes of SHAKE256 of bytes. */
+  function shake256(bytes, length) {
+    return keccakSponge(136, 0x1f, bytes, length);
+  }
+  // ---- mlkem.js ----
+  // ML-KEM-768 (FIPS 203) over byte arrays: the key pair of the seeds d and z, the check of an
+  // encapsulation key, the encapsulation, and the decapsulation with the implicit rejection. The
+  // bridge has no primitive for it, so the program computes it.
+  //
+  // A coefficient is a 32-bit integer of an Int32Array, and every step on it is an addition, a
+  // subtraction, a multiplication or a shift of 32-bit integers: no step divides and no step makes
+  // a number with a fraction (FIPS 203, 3.3). The steps a secret value passes through branch on no
+  // coefficient and read no table at one. The two that branch on a value read public bytes only:
+  // the sampling of the matrix (mlkemSampleNtt) and the check of an encapsulation key
+  // (mlkemKeyChecked). A polynomial handed from one step to the next has coefficients from 0 to
+  // q - 1 (mlkemCanonical) unless the step says otherwise. The loops that run thousands of times an
+  // operation write the reduction of montgomeryReduce out, because a call costs an interpreter more
+  // than the reduction does. An array that held a secret value is set to zero when its work is
+  // done (wipe).
+
+  const MLKEM_Q = 3329;
+  const MLKEM_EK_BYTES = 1184;
+  const MLKEM_DK_BYTES = 2400;
+  const MLKEM_CT_BYTES = 1088;
+  // 2^16 modulo q (montgomeryReduce divides by 2^16), 2^32 modulo q, and 2^32 / 128 modulo q (3303
+  // is the inverse of 128: FIPS 203, Algorithm 10).
+  const MLKEM_R = 65536 % MLKEM_Q;
+  const MLKEM_R2 = (MLKEM_R * MLKEM_R) % MLKEM_Q;
+  const MLKEM_INVERSE_SCALE = (MLKEM_R2 * 3303) % MLKEM_Q;
+
+  // The powers of the root of unity 17 of FIPS 203 (Appendix A): zetas[i] is 17^BitRev7(i) and
+  // gammas[i] is 17^(2 BitRev7(i) + 1), each times 2^16 modulo q and from -q/2 to q/2, the form in
+  // which montgomeryReduce takes a factor.
+  const MLKEM_ROOTS = (function () {
+    const powers = new Int32Array(256);
+    let power = MLKEM_R;
+    for (let exponent = 0; exponent < 256; exponent += 1) {
+      powers[exponent] = power > 1664 ? power - MLKEM_Q : power;
+      power = (power * 17) % MLKEM_Q;
+    }
+    const zetas = new Int32Array(128);
+    const gammas = new Int32Array(128);
+    for (let i = 0; i < 128; i += 1) {
+      let reversed = 0;
+      for (let bit = 0; bit < 7; bit += 1) reversed |= ((i >> bit) & 1) << (6 - bit);
+      zetas[i] = powers[reversed];
+      gammas[i] = powers[2 * reversed + 1];
+    }
+    return { zetas: zetas, gammas: gammas };
+  })();
+
+  /** a / 2^16 modulo q for an integer a of absolute value below 2^30, as an integer of absolute
+   *  value at most |a| / 2^16 + q / 2 (the Montgomery reduction). -3327 is the inverse of q modulo
+   *  2^16 written so that its product with 16 bits stays a 32-bit integer. */
+  function montgomeryReduce(a) {
+    return (a - ((((a & 0xffff) * -3327) << 16) >> 16) * 3329) >> 16;
+  }
+
+  /** Brings every coefficient of f, of absolute value below 2^20, to its value from 0 to q - 1. For
+   *  n from 0 to 2^22 - 1, ((n >>> 6) * 20158) >>> 20 is the whole part of n / q or one less (20158
+   *  is the whole part of 2^26 / q), so what is left of n is below 2 q and q is taken off it once
+   *  more when it is not below q. */
+  function mlkemCanonical(f) {
+    for (let i = 0; i < 256; i += 1) {
+      const n = f[i] + 512 * 3329;
+      const rest = n - (((n >>> 6) * 20158) >>> 20) * 3329;
+      f[i] = rest - (3329 & ((3328 - rest) >> 31));
+    }
+  }
+
+  /** NTT (FIPS 203, Algorithm 9), in place. The coefficients of f have an absolute value of at most
+   *  q; those of the result are below 2^15 and are not brought back. */
+  function mlkemNtt(f) {
+    const zetas = MLKEM_ROOTS.zetas;
+    let i = 1;
+    for (let length = 128; length >= 2; length >>= 1) {
+      for (let start = 0; start < 256; start += 2 * length) {
+        const zeta = zetas[i];
+        i += 1;
+        const end = start + length;
+        for (let j = start; j < end; j += 1) {
+          const a = zeta * f[j + length];
+          const t = (a - ((((a & 0xffff) * -3327) << 16) >> 16) * 3329) >> 16;
+          const b = f[j];
+          f[j + length] = b - t;
+          f[j] = b + t;
+        }
+      }
+    }
+  }
+
+  /** The inverse NTT (FIPS 203, Algorithm 10), in place, of a polynomial whose coefficients carry
+   *  the factor 1 / 2^16 that mlkemMultiplyAdd leaves: the last step multiplies by 2^32 / 128 and so
+   *  takes that factor away. The coefficients of f are from 0 to q - 1; those of the result have an
+   *  absolute value below 2^14. */
+  function mlkemInverseNtt(f) {
+    const zetas = MLKEM_ROOTS.zetas;
+    let i = 127;
+    for (let length = 2; length <= 128; length <<= 1) {
+      for (let start = 0; start < 256; start += 2 * length) {
+        const zeta = zetas[i];
+        i -= 1;
+        const end = start + length;
+        for (let j = start; j < end; j += 1) {
+          const t = f[j];
+          const b = f[j + length];
+          const a = zeta * (b - t);
+          f[j] = t + b;
+          f[j + length] = (a - ((((a & 0xffff) * -3327) << 16) >> 16) * 3329) >> 16;
+        }
+      }
+    }
+    for (let j = 0; j < 256; j += 1) f[j] = montgomeryReduce(f[j] * MLKEM_INVERSE_SCALE);
+  }
+
+  /** Adds the product of two NTT representations (MultiplyNTTs, FIPS 203, Algorithm 11) to sum,
+   *  with the factor 1 / 2^16 on every coefficient of the product. The coefficients of f are from 0
+   *  to q - 1 and those of g have an absolute value below 2^15. */
+  function mlkemMultiplyAdd(sum, f, g) {
+    const gammas = MLKEM_ROOTS.gammas;
+    for (let i = 0; i < 128; i += 1) {
+      const a0 = f[2 * i];
+      const a1 = f[2 * i + 1];
+      const b0 = g[2 * i];
+      const b1 = g[2 * i + 1];
+      // c0 = a0 b0 + a1 b1 gamma and c1 = a0 b1 + a1 b0 (BaseCaseMultiply, Algorithm 12).
+      const p = a1 * b1;
+      const c0 = a0 * b0 + ((p - ((((p & 0xffff) * -3327) << 16) >> 16) * 3329) >> 16) * gammas[i];
+      const c1 = a0 * b1 + a1 * b0;
+      sum[2 * i] += (c0 - ((((c0 & 0xffff) * -3327) << 16) >> 16) * 3329) >> 16;
+      sum[2 * i + 1] += (c1 - ((((c1 & 0xffff) * -3327) << 16) >> 16) * 3329) >> 16;
+    }
+  }
+
+  /** ByteEncode12 of f into the 384 bytes of out from at. */
+  function mlkemEncode12(f, out, at) {
+    for (let i = 0; i < 128; i += 1) {
+      const a = f[2 * i];
+      const b = f[2 * i + 1];
+      out[at + 3 * i] = a & 255;
+      out[at + 3 * i + 1] = (a >> 8) | ((b & 15) << 4);
+      out[at + 3 * i + 2] = b >> 4;
+    }
+  }
+
+  /** ByteDecode12 of the 384 bytes of bytes from at: every 12 bits modulo q. */
+  function mlkemDecode12(bytes, at) {
+    const f = new Int32Array(256);
+    for (let i = 0; i < 128; i += 1) {
+      const a = bytes[at + 3 * i] | ((bytes[at + 3 * i + 1] & 15) << 8);
+      const b = (bytes[at + 3 * i + 1] >> 4) | (bytes[at + 3 * i + 2] << 4);
+      f[2 * i] = a - (3329 & ((3328 - a) >> 31));
+      f[2 * i + 1] = b - (3329 & ((3328 - b) >> 31));
+    }
+    return f;
+  }
+
+  /** Compress_d of a coefficient from 0 to q - 1 (FIPS 203, 4.7): 2^d x / q rounded to the nearest
+   *  integer, modulo 2^d. That is the whole part of (2^d x + 1664) / q, found as in mlkemCanonical:
+   *  the estimate, and one more when what is left is not below q. */
+  function mlkemCompress(x, d) {
+    const n = (x << d) + 1664;
+    const estimate = ((n >>> 6) * 20158) >>> 20;
+    return (estimate + ((3328 - (n - estimate * 3329)) >>> 31)) & ((1 << d) - 1);
+  }
+
+  /** SampleNTT (FIPS 203, Algorithm 7) of seed, 34 bytes: the first 256 values below q among the
+   *  12-bit values of SHAKE128 of the seed. Three blocks of the stream hold enough of them for 99 of
+   *  100 seeds; the stream is made anew with one block more until it does. */
+  function mlkemSampleNtt(seed) {
+    const f = new Int32Array(256);
+    for (let blocks = 3; ; blocks += 1) {
+      const stream = shake128(seed, 168 * blocks);
+      let count = 0;
+      for (let at = 0; at < stream.length && count < 256; at += 3) {
+        const d1 = stream[at] | ((stream[at + 1] & 15) << 8);
+        const d2 = (stream[at + 1] >> 4) | (stream[at + 2] << 4);
+        if (d1 < MLKEM_Q) {
+          f[count] = d1;
+          count += 1;
+        }
+        if (d2 < MLKEM_Q && count < 256) {
+          f[count] = d2;
+          count += 1;
+        }
+      }
+      if (count === 256) return f;
+    }
+  }
+
+  /** The matrix of the seed rho (32 bytes) as nine polynomials: the one of row i and column j, at
+   *  3 i + j, is SampleNTT(rho, j, i). */
+  function mlkemMatrix(rho) {
+    const seed = new Uint8Array(34);
+    seed.set(rho);
+    const matrix = [];
+    for (let i = 0; i < 3; i += 1) {
+      for (let j = 0; j < 3; j += 1) {
+        seed[32] = j;
+        seed[33] = i;
+        matrix.push(mlkemSampleNtt(seed));
+      }
+    }
+    return matrix;
+  }
+
+  /** SamplePolyCBD_2 of PRF_2 of input (FIPS 203, Algorithm 8): input is the 32 bytes of the seed
+   *  and the byte of the counter. A coefficient is from -2 to 2. */
+  function mlkemSampleNoise(input) {
+    const stream = shake256(input, 128);
+    const f = new Int32Array(256);
+    for (let i = 0; i < 128; i += 1) {
+      const bits = stream[i];
+      f[2 * i] = (bits & 1) + ((bits >> 1) & 1) - ((bits >> 2) & 1) - ((bits >> 3) & 1);
+      f[2 * i + 1] = ((bits >> 4) & 1) + ((bits >> 5) & 1) - ((bits >> 6) & 1) - (bits >> 7);
+    }
+    wipe(stream);
+    return f;
+  }
+
+  /** ML-KEM.KeyGen_internal (FIPS 203, Algorithms 13 and 16) of the seeds d and z, 32 bytes each:
+   *  {ek, dk}, the encapsulation key (1184 bytes) and the decapsulation key (2400 bytes). */
+  function mlkemKeyPair(d, z) {
+    // G(d || k) with k = 3, the number of polynomials of a vector of ML-KEM-768.
+    const seed = new Uint8Array(33);
+    seed.set(d);
+    seed[32] = 3;
+    const expanded = sha3_512(seed);
+    const matrix = mlkemMatrix(expanded.subarray(0, 32));
+    const input = new Uint8Array(33);
+    input.set(expanded.subarray(32, 64));
+    const s = [];
+    const e = [];
+    for (let n = 0; n < 6; n += 1) {
+      input[32] = n;
+      const noise = mlkemSampleNoise(input);
+      mlkemNtt(noise);
+      if (n < 3) {
+        mlkemCanonical(noise);
+        s.push(noise);
+      } else {
+        e.push(noise);
+      }
+    }
+    const ek = new Uint8Array(MLKEM_EK_BYTES);
+    const dk = new Uint8Array(MLKEM_DK_BYTES);
+    const t = new Int32Array(256);
+    for (let i = 0; i < 3; i += 1) {
+      t.fill(0);
+      for (let j = 0; j < 3; j += 1) mlkemMultiplyAdd(t, matrix[3 * i + j], s[j]);
+      for (let n = 0; n < 256; n += 1) t[n] = montgomeryReduce(t[n] * MLKEM_R2) + e[i][n];
+      mlkemCanonical(t);
+      mlkemEncode12(t, ek, 384 * i);
+      mlkemEncode12(s[i], dk, 384 * i);
+    }
+    ek.set(expanded.subarray(0, 32), 1152);
+    dk.set(ek, 1152);
+    dk.set(sha3_256(ek), 2336);
+    dk.set(z, 2368);
+    wipe(seed, expanded, input, t, ...s, ...e);
+    return { ek: ek, dk: dk };
+  }
+
+  /** Whether ek passes the check of an encapsulation key (FIPS 203, 7.2): 1184 bytes whose 12-bit
+   *  values are all below q. */
+  function mlkemKeyChecked(ek) {
+    if (ek.length !== MLKEM_EK_BYTES) return false;
+    for (let at = 0; at < 1152; at += 3) {
+      const first = ek[at] | ((ek[at + 1] & 15) << 8);
+      const second = (ek[at + 1] >> 4) | (ek[at + 2] << 4);
+      if (first >= MLKEM_Q || second >= MLKEM_Q) return false;
+    }
+    return true;
+  }
+
+  /** K-PKE.Encrypt (FIPS 203, Algorithm 14) of the message m with the randomness r under the
+   *  encryption key ek: the ciphertext, 1088 bytes. */
+  function mlkemEncrypt(ek, m, r) {
+    const matrix = mlkemMatrix(ek.subarray(1152, 1184));
+    const input = new Uint8Array(33);
+    input.set(r);
+    const noise = [];
+    for (let n = 0; n < 7; n += 1) {
+      input[32] = n;
+      noise.push(mlkemSampleNoise(input));
+      if (n < 3) mlkemNtt(noise[n]);
+    }
+    const c = new Uint8Array(MLKEM_CT_BYTES);
+    const u = new Int32Array(256);
+    for (let i = 0; i < 3; i += 1) {
+      u.fill(0);
+      for (let j = 0; j < 3; j += 1) mlkemMultiplyAdd(u, matrix[3 * j + i], noise[j]);
+      mlkemCanonical(u);
+      mlkemInverseNtt(u);
+      for (let n = 0; n < 256; n += 1) u[n] += noise[3 + i][n];
+      mlkemCanonical(u);
+      for (let n = 0; n < 64; n += 1) {
+        const a = mlkemCompress(u[4 * n], 10);
+        const b = mlkemCompress(u[4 * n + 1], 10);
+        const g = mlkemCompress(u[4 * n + 2], 10);
+        const h = mlkemCompress(u[4 * n + 3], 10);
+        const at = 320 * i + 5 * n;
+        c[at] = a & 255;
+        c[at + 1] = (a >> 8) | ((b & 63) << 2);
+        c[at + 2] = (b >> 6) | ((g & 15) << 4);
+        c[at + 3] = (g >> 4) | ((h & 3) << 6);
+        c[at + 4] = h >> 2;
+      }
+    }
+    u.fill(0);
+    for (let j = 0; j < 3; j += 1) mlkemMultiplyAdd(u, mlkemDecode12(ek, 384 * j), noise[j]);
+    mlkemCanonical(u);
+    mlkemInverseNtt(u);
+    for (let n = 0; n < 256; n += 1) u[n] += noise[6][n] + 1665 * ((m[n >> 3] >> (n & 7)) & 1);
+    mlkemCanonical(u);
+    for (let n = 0; n < 128; n += 1) {
+      c[960 + n] = mlkemCompress(u[2 * n], 4) | (mlkemCompress(u[2 * n + 1], 4) << 4);
+    }
+    wipe(input, u, ...noise);
+    return c;
+  }
+
+  /** K-PKE.Decrypt (FIPS 203, Algorithm 15) of the ciphertext c with the decryption key at the
+   *  front of dk: the message, 32 bytes. */
+  function mlkemDecrypt(dk, c) {
+    const w = new Int32Array(256);
+    const u = new Int32Array(256);
+    for (let i = 0; i < 3; i += 1) {
+      for (let n = 0; n < 64; n += 1) {
+        const at = 320 * i + 5 * n;
+        u[4 * n] = (3329 * (c[at] | ((c[at + 1] & 3) << 8)) + 512) >> 10;
+        u[4 * n + 1] = (3329 * ((c[at + 1] >> 2) | ((c[at + 2] & 15) << 6)) + 512) >> 10;
+        u[4 * n + 2] = (3329 * ((c[at + 2] >> 4) | ((c[at + 3] & 63) << 4)) + 512) >> 10;
+        u[4 * n + 3] = (3329 * ((c[at + 3] >> 6) | (c[at + 4] << 2)) + 512) >> 10;
+      }
+      mlkemNtt(u);
+      const s = mlkemDecode12(dk, 384 * i);
+      mlkemMultiplyAdd(w, s, u);
+      wipe(s);
+    }
+    mlkemCanonical(w);
+    mlkemInverseNtt(w);
+    for (let n = 0; n < 256; n += 1) {
+      const v = (c[960 + (n >> 1)] >> ((n & 1) << 2)) & 15;
+      w[n] = ((3329 * v + 8) >> 4) - w[n];
+    }
+    mlkemCanonical(w);
+    const m = new Uint8Array(32);
+    for (let n = 0; n < 256; n += 1) m[n >> 3] |= mlkemCompress(w[n], 1) << (n & 7);
+    wipe(w, u);
+    return m;
+  }
+
+  /** ML-KEM.Encaps_internal (FIPS 203, Algorithm 17) with the randomness m, 32 bytes, for a checked
+   *  encapsulation key ek: {secret, ciphertext}, 32 and 1088 bytes. */
+  function mlkemEncapsulate(ek, m) {
+    const hashed = concat(m, sha3_256(ek));
+    const derived = sha3_512(hashed);
+    const ciphertext = mlkemEncrypt(ek, m, derived.subarray(32, 64));
+    const secret = derived.slice(0, 32);
+    wipe(hashed, derived);
+    return { secret: secret, ciphertext: ciphertext };
+  }
+
+  /** ML-KEM.Decaps_internal (FIPS 203, Algorithm 18) of a ciphertext of 1088 bytes with the
+   *  decapsulation key dk: the shared secret, 32 bytes. For a ciphertext that is not the encryption
+   *  of what it decrypts to, the secret is the one of the implicit rejection: which of the two it is
+   *  decides no branch and is no part of the result. */
+  function mlkemDecapsulate(dk, ciphertext) {
+    const m = mlkemDecrypt(dk, ciphertext);
+    const hashed = concat(m, dk.subarray(2336, 2368));
+    const derived = sha3_512(hashed);
+    const refusal = concat(dk.subarray(2368, 2400), ciphertext);
+    const rejected = shake256(refusal, 32);
+    const again = mlkemEncrypt(dk.subarray(1152, 2336), m, derived.subarray(32, 64));
+    let difference = 0;
+    for (let i = 0; i < MLKEM_CT_BYTES; i += 1) difference |= ciphertext[i] ^ again[i];
+    const mask = (0 - difference) >> 31;
+    const secret = new Uint8Array(32);
+    for (let i = 0; i < 32; i += 1) secret[i] = derived[i] ^ (mask & (derived[i] ^ rejected[i]));
+    wipe(m, hashed, derived, refusal, rejected, again);
+    return secret;
+  }
+  // ---- hybrid.js ----
+  // The hybrid seal: HPKE (RFC 9180) in base mode with the KEM MLKEM768-X25519 (X-Wing,
+  // draft-connolly-cfrg-xwing-kem, KEM id 0x647a), HKDF-SHA256 and ChaCha20-Poly1305. The seal of
+  // the bridge (native.hpkeSeal) knows the KEM X25519 only, so the program computes this one: the
+  // KEM from ML-KEM-768 (mlkem.js), SHA-3 (sha3.js) and the X25519 of the bridge, the key schedule
+  // from the HMAC and the HKDF of the bridge, and the sealing with the ChaCha20-Poly1305 of the
+  // bridge. A seal to a node whose binding states a hybrid sealing key is made here, and the body
+  // secret of a content of the access log that a node sealed to the hybrid log key of the account
+  // is exported here.
+
+  // The name of the KEM in the JSON of this protocol.
+  const HYBRID_KEM = "mlkem768-x25519";
+  // A public key: the ML-KEM-768 encapsulation key (1,184 bytes) and the X25519 public key.
+  const HYBRID_PUBLIC_BYTES = 1216;
+  // An encapsulation: the ML-KEM-768 ciphertext (1,088 bytes) and the X25519 public key of the sender.
+  const HYBRID_ENC_BYTES = 1120;
+  // The label of the combiner of X-Wing.
+  const HYBRID_LABEL = new Uint8Array([0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]);
+  // What every labeled value of the key schedule begins with: "HPKE-v1" and the suite id, which is
+  // "HPKE", the KEM id 0x647a, the KDF id 0x0001 and the AEAD id 0x0003 (RFC 9180, 5.1).
+  const HYBRID_SUITE = concat(utf8("HPKE-v1"), utf8("HPKE"), new Uint8Array([0x64, 0x7a, 0x00, 0x01, 0x00, 0x03]));
+
+  /** The hybrid key pair of a seed (32 bytes, base64url): {publicKey, decapsulationKey, privateX}.
+   *  SHAKE256 of the seed gives the seeds d and z of the ML-KEM-768 key pair and the X25519 private
+   *  key. publicKey is the 1,216 bytes of the public key; decapsulationKey (the ML-KEM-768
+   *  decapsulation key) and privateX (the X25519 private key, base64url) are what a decapsulation
+   *  reads, so a pair that is kept pays the key generation once. */
+  function hybridKeyPair(seed) {
+    const seedBytes = bytesOf(seed);
+    const expanded = shake256(seedBytes, 96);
+    const pair = mlkemKeyPair(expanded.subarray(0, 32), expanded.subarray(32, 64));
+    const privateX = b64u(expanded.subarray(64, 96));
+    wipe(seedBytes, expanded);
+    return {
+      publicKey: concat(pair.ek, bytesOf(native.x25519PublicKey(privateX))), decapsulationKey: pair.dk,
+      privateX: privateX,
+    };
+  }
+
+  /** The combiner of X-Wing: SHA3-256 of the ML-KEM-768 shared secret, the X25519 shared secret, the
+   *  X25519 public key of the sender, the X25519 public key of the recipient and the label. */
+  function hybridCombine(sharedM, sharedX, senderX, recipientX) {
+    const input = concat(sharedM, sharedX, senderX, recipientX, HYBRID_LABEL);
+    const secret = sha3_256(input);
+    wipe(input);
+    return secret;
+  }
+
+  /** The encapsulation to a hybrid public key with eseed, 64 bytes: the first 32 are the randomness
+   *  of the ML-KEM-768 encapsulation and the last 32 the X25519 private key of the sender. Returns
+   *  {enc, secret}: the 1,120 bytes for the recipient and the shared secret, 32 bytes. A key of
+   *  another length, and a key whose first 1,184 bytes do not pass the check of an ML-KEM-768
+   *  encapsulation key (FIPS 203, 7.2), is refused before anything is computed: crypto_failed, the
+   *  failure of a seal of the bridge. */
+  function hybridEncapsulate(publicKey, eseed) {
+    if (publicKey.length !== HYBRID_PUBLIC_BYTES || !mlkemKeyChecked(publicKey.subarray(0, MLKEM_EK_BYTES))) {
+      throw fail("crypto_failed", "hybrid public key");
+    }
+    const recipientX = publicKey.subarray(MLKEM_EK_BYTES);
+    const privateX = b64u(eseed.subarray(32, 64));
+    const senderX = bytesOf(native.x25519PublicKey(privateX));
+    const sharedX = bytesOf(native.x25519(privateX, b64u(recipientX)));
+    const made = mlkemEncapsulate(publicKey.subarray(0, MLKEM_EK_BYTES), eseed.subarray(0, 32));
+    const secret = hybridCombine(made.secret, sharedX, senderX, recipientX);
+    wipe(made.secret, sharedX);
+    return { enc: concat(made.ciphertext, senderX), secret: secret };
+  }
+
+  /** The shared secret (32 bytes) of an encapsulation for a hybrid key pair. An enc of another
+   *  length than 1,120 bytes is refused (crypto_failed). An enc that was not made for the pair gives
+   *  another secret and no failure: the ML-KEM-768 part rejects implicitly. */
+  function hybridDecapsulate(pair, enc) {
+    if (enc.length !== HYBRID_ENC_BYTES) throw fail("crypto_failed", "hybrid enc");
+    const senderX = enc.subarray(MLKEM_CT_BYTES);
+    const sharedX = bytesOf(native.x25519(pair.privateX, b64u(senderX)));
+    const sharedM = mlkemDecapsulate(pair.decapsulationKey, enc.subarray(0, MLKEM_CT_BYTES));
+    const secret = hybridCombine(sharedM, sharedX, senderX, pair.publicKey.subarray(MLKEM_EK_BYTES));
+    wipe(sharedM, sharedX);
+    return secret;
+  }
+
+  /** The key schedule context of the base mode for an info (RFC 9180, 5.1): the mode 0x00,
+   *  psk_id_hash and info_hash. Each hash is LabeledExtract without a salt, which is HMAC-SHA256
+   *  under 32 zero bytes. */
+  function hybridContext(info) {
+    const hashed = function (label, value) {
+      return bytesOf(native.hmac("sha256", b64u(new Uint8Array(32)), b64u(concat(HYBRID_SUITE, utf8(label), value))));
+    };
+    return concat(new Uint8Array(1), hashed("psk_id_hash", new Uint8Array(0)), hashed("info_hash", info));
+  }
+
+  /** One value of the key schedule of a shared secret (RFC 9180, 5.1), length bytes in base64url:
+   *  LabeledExpand(secret, label, context, length), where secret is LabeledExtract(shared secret,
+   *  "secret", ""). The HKDF of the bridge extracts and expands in one call, so the shared secret is
+   *  its salt and the labeled empty value its input. label is key, base_nonce or exp. */
+  function hybridScheduled(sharedSecret, label, context, length) {
+    return native.hkdf(
+      "sha256", b64u(concat(HYBRID_SUITE, utf8("secret"))), b64u(sharedSecret),
+      b64u(concat(new Uint8Array([0, length]), HYBRID_SUITE, utf8(label), context)), length);
+  }
+
+  /** Seals plaintext to a hybrid public key (1,216 bytes) with an info and an aad, all bytes:
+   *  {enc, ciphertext} in base64url, the form in which native.hpkeSeal answers. The 64 random bytes
+   *  of the encapsulation are new with every seal, and the key and the nonce of the seal are used
+   *  this once. Throws crypto_failed for a key no seal can be made for (hybridEncapsulate). */
+  function hybridSeal(publicKey, info, aad, plaintext) {
+    const eseed = bytesOf(native.randomBytes(64));
+    const made = hybridEncapsulate(publicKey, eseed);
+    wipe(eseed);
+    const context = hybridContext(info);
+    const key = hybridScheduled(made.secret, "key", context, 32);
+    const nonce = hybridScheduled(made.secret, "base_nonce", context, 12);
+    wipe(made.secret);
+    return {
+      enc: b64u(made.enc),
+      ciphertext: native.aeadSeal({
+        alg: "chacha20poly1305", key: key, nonce: nonce, aad: b64u(aad), plaintext: b64u(plaintext),
+      }),
+    };
+  }
+
+  /** Export(exporterContext, 32) of the HPKE receiver context a hybrid key pair sets up for an enc
+   *  with an info (RFC 9180, 5.3), in base64url: LabeledExpand(exporter_secret, "sec",
+   *  exporterContext, 32), which for 32 bytes is one HMAC-SHA256 under the exporter secret. Throws
+   *  crypto_failed for an enc of another length than 1,120 bytes. */
+  function hybridExport(pair, enc, info, exporterContext) {
+    const secret = hybridDecapsulate(pair, enc);
+    const exporter = hybridScheduled(secret, "exp", hybridContext(info), 32);
+    wipe(secret);
+    return native.hmac("sha256", exporter, b64u(concat(
+      new Uint8Array([0, 32]), HYBRID_SUITE, utf8("sec"), exporterContext, new Uint8Array([1]))));
   }
   // ---- keys.js ----
   // The master keys of the device, what is derived from a master key, and the key the account uses.
@@ -600,6 +1484,30 @@
       nameKey: native.hkdf("sha256", userKey, null, info("pickle.secure.v4.log-name"), 32),
       keyId: hex(sha256(bytesOf(signPk)).subarray(0, 8)),
     };
+  }
+
+  // The hybrid log key pairs this runtime derived, by key_id.
+  const hybridLogKeys = new Map();
+
+  /** The hybrid log key pair of a key (hybridKeyPair): the pair of the seed that HKDF-SHA256 gives
+   *  from the master key with the info pickle.secure.v1.log-hybrid. A node whose binding states a
+   *  hybrid sealing key seals the contents of the records of the key to the public key of the pair.
+   *  The pair is derived at its first use and kept in the memory of the runtime only, until the
+   *  session ends (forgetHybridLogKeys), so a session pays the key generation of ML-KEM-768 once for
+   *  a key. What deriveKeys gives does not depend on it. */
+  function hybridLogKey(key) {
+    let pair = hybridLogKeys.get(key.keyId);
+    if (pair === undefined) {
+      pair = hybridKeyPair(native.hkdf("sha256", key.masterKey, null, b64u(utf8("pickle.secure.v1.log-hybrid")), 32));
+      hybridLogKeys.set(key.keyId, pair);
+    }
+    return pair;
+  }
+
+  /** Drops the hybrid log key pairs this runtime derived. */
+  function forgetHybridLogKeys() {
+    for (const pair of hybridLogKeys.values()) wipe(pair.decapsulationKey);
+    hybridLogKeys.clear();
   }
 
   /** The key of the record id (16 bytes, base64url) under a user key. */
@@ -1259,7 +2167,9 @@
    *  signing and the sealing public key (32 bytes each), env, role, log and format. local is whether
    *  the document is one of a development node: an attested document states prod, dev or alpha with
    *  a log store and a format, and whether the env of a development node is the one of the verifier
-   *  is judged with the placement. Members the program does not know are passed over. Throws
+   *  is judged with the placement. A binding that holds seal_hybrid_hash states a hybrid sealing
+   *  key by its SHA-256 (32 bytes): sealHybridHash of the result is that value, and null for a
+   *  binding without the member. Members the program does not know are passed over. Throws
    *  unverified for any other bytes. */
   function readBinding(bytes, local) {
     const binding = bytes.length <= 512 ? jsonOfBytes(bytes) : undefined;
@@ -1269,7 +2179,29 @@
     const envs = local ? ["prod", "dev", "alpha", "local"] : ["prod", "dev", "alpha"];
     if (envs.indexOf(binding.env) < 0 || ["call", "reserve"].indexOf(binding.role) < 0) throw unverified("binding");
     if (!local && (!isLogStore(binding.log) || !Number.isSafeInteger(binding.format))) throw unverified("binding");
-    return { sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format };
+    const stated = member(binding, "seal_hybrid_hash");
+    const sealHybridHash = stated === undefined ? null : b64uOfLength(stated, 32);
+    if (stated !== undefined && sealHybridHash === null) throw unverified("binding");
+    return {
+      sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format,
+      sealHybridHash: sealHybridHash,
+    };
+  }
+
+  /** The rule of the hybrid sealing key. The hybrid sealing public key of a node (1,216 bytes) is
+   *  too long for its binding, so the binding states the SHA-256 of the key and the verification
+   *  material carries the key as seal_hybrid. For a binding that states the hash, seal_hybrid of the
+   *  material is the base64url of 1,216 bytes whose SHA-256 is that value, and the result is that
+   *  text; a material without it, with a value of another form or length, or with another key throws
+   *  unverified. So whoever carries the material cannot make this device seal with X25519 alone to a
+   *  node that states a hybrid sealing key. For a binding that states no hash the result is null,
+   *  and seal_hybrid of the material is not read, whatever it holds. */
+  function readSealHybrid(material, binding) {
+    if (binding.sealHybridHash === null) return null;
+    const carried = member(material, "seal_hybrid");
+    const key = b64uOfLength(carried, HYBRID_PUBLIC_BYTES);
+    if (key === null || !equal(sha256(key), binding.sealHybridHash)) throw unverified("hybrid sealing key");
+    return carried;
   }
 
   /** Verifies the attestation document of a node of platform nitro (COSE_Sign1 over a CBOR payload)
@@ -1600,25 +2532,31 @@
   // of the runtime only.
   const verifiedDocuments = new Map();
 
-  /** Verifies a node from its verification material {document, proof, operator_signature} for a
-   *  verifier {env, log, format} and returns {node, sign_pk, seal_pk, role} read from the
-   *  binding of its document. The conditions, in this order: attestation (the attestation document
-   *  verifies), proof (the proof is the record of a node release in the public ledger whose
-   *  measurement is the one of the document), operator_signature (the operator signature approves
-   *  that release for the env of the verifier), placement (the env, the log store and the log
-   *  format of the binding are those of the verifier). The role of a node is no condition: a node
-   *  of either role (call, reserve) takes user keys, and a binding that states another role is no
-   *  binding. A verifier whose env is local takes the document of a development node
-   *  instead of the first three conditions. A verifier whose log is null compares no log store.
-   *  Throws node_unverified whose message names the first condition that does not hold. */
+  /** Verifies a node from its verification material {document, proof, operator_signature,
+   *  seal_hybrid} for a verifier {env, log, format} and returns {node, sign_pk, seal_pk, role} read
+   *  from the binding of its document. For a node whose binding states a hybrid sealing key the
+   *  result holds seal_hybrid_pk as well (that key, the base64url of 1,216 bytes): a seal to such a
+   *  node is a hybrid seal to that key and never a seal to seal_pk. The conditions, in this order:
+   *  attestation (the attestation document verifies, and the material keeps the rule of the hybrid
+   *  sealing key of readSealHybrid), proof (the proof is the record of a node release in the public
+   *  ledger whose measurement is the one of the document), operator_signature (the operator
+   *  signature approves that release for the env of the verifier), placement (the env, the log store
+   *  and the log format of the binding are those of the verifier). The role of a node is no
+   *  condition: a node of either role (call, reserve) takes user keys, and a binding that states
+   *  another role is no binding. A verifier whose env is local takes the document of a development
+   *  node instead of the first three conditions, and judges the rule of the hybrid sealing key on
+   *  its binding. A verifier whose log is null compares no log store. Throws node_unverified whose
+   *  message names the first condition that does not hold. */
   function verifyNodeFor(material, verifier) {
     const failed = function (condition) { return fail("node_unverified", condition); };
     const document = b64uBytes(member(material, "document"));
     if (document === null) throw failed("attestation");
     let binding = null;
+    let sealHybrid = null;
     if (verifier.env === "local") {
       try {
         binding = readLocalDocument(document);
+        sealHybrid = readSealHybrid(material, binding);
       } catch (error) {
         throw failed("attestation");
       }
@@ -1626,6 +2564,7 @@
       let attested = null;
       try {
         attested = verifyAttestation(document);
+        sealHybrid = readSealHybrid(material, attested.binding);
       } catch (error) {
         throw failed("attestation");
       }
@@ -1650,19 +2589,32 @@
         binding.format !== verifier.format)) {
       throw failed("placement");
     }
-    return { node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role };
+    const verified = {
+      node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role,
+    };
+    if (sealHybrid !== null) verified.seal_hybrid_pk = sealHybrid;
+    return verified;
   }
 
   /** Verifies a node for this device: the env is the env of the device, the log store the value of
    *  that env in LOG_STORES, and the log format LOG_FORMAT. A device
    *  whose env is local gives the user key to development nodes only, and compares no log store.
-   *  A document that verified once in this runtime is not verified again. Throws node_unverified. */
+   *  A document that verified once in this runtime is not verified again. The hybrid sealing key
+   *  travels beside the document, so its rule is judged on every material: with a document that
+   *  verified with a hybrid sealing key, seal_hybrid of the material is the text that verified (the
+   *  base64url of bytes has one text), and a material without it or with another one is the material
+   *  of no node. Throws node_unverified. */
   function verifyNode(material) {
     const document = b64uBytes(member(material, "document"));
     if (document === null) throw fail("node_unverified", "attestation");
     const digest = hex(sha256(document));
     const kept = verifiedDocuments.get(digest);
-    if (kept !== undefined) return kept;
+    if (kept !== undefined) {
+      if (kept.seal_hybrid_pk !== undefined && member(material, "seal_hybrid") !== kept.seal_hybrid_pk) {
+        throw fail("node_unverified", "attestation");
+      }
+      return kept;
+    }
     const env = deviceEnv();
     const store = LOG_STORES[env];
     if (env !== "local" && store === undefined) throw fail("node_unverified", "placement");
@@ -1921,7 +2873,8 @@
     return value === 0 ? 1 : value;
   }
 
-  /** The members every command begins with. base is {user_id, node, challenge, nonce}. */
+  /** The members every command begins with. base is {user_id, node, challenge, nonce, hybrid}:
+   *  hybrid is whether the node of the command states a hybrid sealing key (isHybridNode). */
   function commandHead(type, base, key) {
     return {
       v: 4, type: type, user_id: base.user_id, node: base.node, challenge: base.challenge, nonce: base.nonce,
@@ -1929,28 +2882,53 @@
     };
   }
 
+  /** Whether a verified node states a hybrid sealing key: the commands to it are sealed to that key
+   *  and state the hybrid log public key of the account. */
+  function isHybridNode(node) {
+    return node.seal_hybrid_pk !== undefined;
+  }
+
+  /** The log keys a command states: log_pk and, in a command for a node that states a hybrid sealing
+   *  key, log_hybrid_pk behind it (the public key of hybridLogKey, 1,216 bytes), to which that node
+   *  seals the contents of the records of the key. A node without a hybrid sealing key is told
+   *  log_pk only. */
+  function logKeyMembers(key, base) {
+    return base.hybrid === true
+      ? { log_pk: key.logPk, log_hybrid_pk: b64u(hybridLogKey(key).publicKey) } : { log_pk: key.logPk };
+  }
+
   function renewCommand(key, base) {
-    return Object.assign(commandHead("renew", base, key), { log_pk: key.logPk, user_key: key.userKey });
+    return Object.assign(commandHead("renew", base, key), logKeyMembers(key, base), { user_key: key.userKey });
   }
 
   function setCommand(key, base, seen, days, firstGen) {
-    return Object.assign(commandHead("set", base, key), {
-      log_pk: key.logPk, user_key: key.userKey,
+    return Object.assign(commandHead("set", base, key), logKeyMembers(key, base), {
+      user_key: key.userKey,
       seen: seen === null ? null : { gen: seen.gen, state: seen.state, days: seen.days },
       days: days, first_gen: firstGen,
     });
   }
 
   function offCommand(key, base, firstGen) {
-    return Object.assign(commandHead("off", base, key), { log_pk: key.logPk, name_key: key.nameKey, first_gen: firstGen });
+    return Object.assign(commandHead("off", base, key), logKeyMembers(key, base), {
+      name_key: key.nameKey, first_gen: firstGen,
+    });
   }
 
   /** The envelope of a command for one node: the command signed with the account signing key and
-   *  sealed so that only that node opens it. */
+   *  sealed so that only that node opens it. For a node that states a hybrid sealing key the seal is
+   *  the hybrid one to that key and the envelope names its KEM; for any other node it is the seal of
+   *  the bridge to the X25519 sealing key, in an envelope that names no KEM. The info and the aad
+   *  are the same in both. */
   function sealCommand(key, node, command) {
     const payload = jsonBytes(command);
     const sig = native.ed25519Sign(key.signSeed, b64u(concat(utf8("pickle.secure.v4.command\n"), payload)));
     const signed = jsonBytes({ payload: b64u(payload), sig: sig });
+    if (isHybridNode(node)) {
+      const sealed = hybridSeal(
+        bytesOf(node.seal_hybrid_pk), utf8("pickle.secure.v4.command"), utf8(node.node), signed);
+      return { v: 4, node: node.node, enc: sealed.enc, ct: sealed.ciphertext, kem: HYBRID_KEM };
+    }
     const sealed = native.hpkeSeal({
       kem: "x25519", kdf: "sha256", aead: "chacha20poly1305", recipientPublicKey: node.seal_pk,
       info: b64u(utf8("pickle.secure.v4.command")), aad: b64u(utf8(node.node)), plaintext: b64u(signed),
@@ -2003,7 +2981,9 @@
       if (node === null || taken.has(node.node)) continue;
       taken.add(node.node);
       const nonce = native.randomBytes(16);
-      const command = make({ user_id: userId, node: node.node, challenge: item.challenge, nonce: nonce });
+      const command = make({
+        user_id: userId, node: node.node, challenge: item.challenge, nonce: nonce, hybrid: isHybridNode(node),
+      });
       sent.push({ route: item.route, node: node, nonce: nonce, type: command.type, envelope: sealCommand(key, node, command) });
     }
     if (sent.length === 0) return ended("node_unverified");
@@ -2037,7 +3017,7 @@
   }
 
   /** Sends one command to every node of the assignment of the account that verifies. make(base)
-   *  returns the command for one node from {user_id, node, challenge, nonce}. The work holds the
+   *  returns the command for one node from {user_id, node, challenge, nonce, hybrid}. The work holds the
    *  gate of the key; guard, when given, is asked once the gate is held and names the failure that
    *  ends the work before a request is sent. Returns {replies, stated, failure}: replies are the
    *  answers that passed the checks, stated the setting that leads among the answers that read the
@@ -2478,14 +3458,71 @@
     return taken;
   }
 
+  // The parts of a hybrid content of a record behind its 32 zero bytes: the enc of the sealer of the
+  // node (HYBRID_ENC_BYTES), the salt of the record, and the ciphertext, which ends with its tag.
+  const LOG_BODY_SALT_BYTES = 16;
+  const LOG_BODY_TAG_BYTES = 16;
+  // The nonce of the ciphertext of a hybrid content: the key of a record seals exactly once.
+  const LOG_BODY_NONCE = b64u(new Uint8Array(12));
+
+  // The body secrets this runtime exported, by the key_id and the SHA-256 of the enc of their sealer.
+  // A node seals the contents of many records with one sealer, so a run pays the decapsulation of
+  // ML-KEM-768 once for all of them. The table lives in the memory of the runtime only, until the
+  // session ends.
+  const logBodySecrets = new Map();
+
+  /** Drops the body secrets this runtime exported. */
+  function forgetLogBodySecrets() {
+    logBodySecrets.clear();
+  }
+
+  /** The body secret (32 bytes, base64url) of the sealer whose encapsulation to the hybrid log key
+   *  of a key is enc: Export("pickle.secure.v4.log-body-secret", 32) of the HPKE receiver context of
+   *  enc with the info pickle.secure.v4.log-body. */
+  function logBodySecret(key, enc) {
+    const name = key.keyId + "." + b64u(sha256(enc));
+    let secret = logBodySecrets.get(name);
+    if (secret === undefined) {
+      secret = hybridExport(
+        hybridLogKey(key), enc, utf8("pickle.secure.v4.log-body"), utf8("pickle.secure.v4.log-body-secret"));
+      logBodySecrets.set(name, secret);
+    }
+    return secret;
+  }
+
+  /** Whether the content of a record is a hybrid one: it begins with 32 zero bytes. A content sealed
+   *  with X25519 alone begins with the X25519 public key of its seal, which is not zero. */
+  function isHybridBody(body) {
+    let mark = 0;
+    for (let i = 0; i < 32; i += 1) mark |= body[i];
+    return mark === 0;
+  }
+
+  /** The plaintext of a hybrid content of a record. The key of the record is HKDF-SHA256 of the body
+   *  secret of the sealer with the salt of the record and the info pickle.secure.v4.log-body-key,
+   *  and the ciphertext is ChaCha20-Poly1305 under that key with a nonce of 12 zero bytes and no
+   *  aad. Throws for a content that ends before the tag of its ciphertext or does not open. */
+  function openHybridBody(key, body) {
+    const saltAt = 32 + HYBRID_ENC_BYTES;
+    const sealedAt = saltAt + LOG_BODY_SALT_BYTES;
+    if (body.length < sealedAt + LOG_BODY_TAG_BYTES) throw fail("crypto_failed", "log body");
+    const recordKey = native.hkdf(
+      "sha256", logBodySecret(key, body.subarray(32, saltAt)), b64u(body.subarray(saltAt, sealedAt)),
+      b64u(utf8("pickle.secure.v4.log-body-key")), 32);
+    return bytesOf(native.aeadOpen({
+      alg: "chacha20poly1305", key: recordKey, nonce: LOG_BODY_NONCE, ciphertext: b64u(body.subarray(sealedAt)),
+    }));
+  }
+
   /** The events of one record from the content the backend gave (standard base64), or null: the
-   *  SHA-256 of the bytes is the body_hash of the name, and the bytes open with the log decryption
-   *  private key of the key into {"v":4,"events":[...]}. */
+   *  SHA-256 of the bytes is the body_hash of the name, and the bytes open into
+   *  {"v":4,"events":[...]}: a hybrid content with the hybrid log key of the key (openHybridBody),
+   *  any other content with the log decryption private key of the key. */
   function openBody(key, record, encoded) {
     const body = b64Bytes(encoded);
     if (body === null || body.length <= 32 || b64u(sha256(body)) !== record.body_hash) return null;
     try {
-      const plain = bytesOf(native.hpkeOpen({
+      const plain = isHybridBody(body) ? openHybridBody(key, body) : bytesOf(native.hpkeOpen({
         kem: "x25519", kdf: "sha256", aead: "chacha20poly1305", recipientPrivateKey: key.logSk,
         enc: b64u(body.subarray(0, 32)), info: b64u(utf8("pickle.secure.v4.log-body")),
         ciphertext: b64u(body.subarray(32)),
@@ -3295,10 +4332,15 @@
   // device). The user enters the 6-digit code the approving device shows into the requesting
   // device; the two devices agree on a session key with CPace (a PAKE over X25519: the generator is
   // the hash of the account, the request and the code, mapped with Elligator 2), and the approving
-  // device seals the master key with that key. The backend carries the public messages (ya, yb),
-  // the confirmation tags (ta, tb) and the ciphertext; the code, the PAKE secrets, the session key
-  // and the master key exist on the two devices only. The secrets of a transfer in progress live in
-  // the variable transferRun of the runtime only.
+  // device seals the master key with that key. The requesting device also offers a one-time
+  // ML-KEM-768 encapsulation key (ek) with its request, and an approving device that reads one
+  // answers with an encapsulation to it (kem_ct) in its approval: the session key is then made from
+  // the X25519 shared secret and the ML-KEM-768 shared secret together. A transfer in which either
+  // value is missing (the other device runs a program that knows neither) agrees on the session key
+  // with CPace alone. The backend carries the public messages (ya, yb, ek, kem_ct), the confirmation
+  // tags (ta, tb) and the ciphertext; the code, the PAKE secrets, the ML-KEM-768 secrets, the
+  // session key and the master key exist on the two devices only. The secrets of a transfer in
+  // progress live in the variable transferRun of the runtime only.
 
   const TRANSFER_PATH = "/api/secure/v4/transfers";
   // How long the entry of the code waits inside itself for the sealed master key.
@@ -3381,13 +4423,71 @@
 
   /** The session key: from the X25519 shared secret, with the account, the request, ya and yb
    *  bound into the info. On a device whose env is not prod the info ends with the byte 0A and the
-   *  name of the env, so a master key sealed between two devices of different envs does not open. */
+   *  name of the env, so a master key sealed between two devices of different envs does not open.
+   *  In a transfer with an ML-KEM-768 shared secret (run.kem) the input is the X25519 shared secret
+   *  followed by that secret, and the info has a label of its own and binds the SHA-256 of ek and
+   *  the SHA-256 of kem_ct behind yb. */
   function transferSessionKey(shared, run, ya, yb) {
     const env = deviceEnv();
-    const info = concat(
-      utf8("pickle.secure.v1.transfer.session"), transferTranscript(run, ya, yb),
-      env === "prod" ? new Uint8Array(0) : concat(new Uint8Array([0x0a]), utf8(env)));
-    return native.hkdf("sha256", shared, null, b64u(info), 32);
+    const transcript = transferTranscript(run, ya, yb);
+    const suffix = env === "prod" ? new Uint8Array(0) : concat(new Uint8Array([0x0a]), utf8(env));
+    if (run.kem === null) {
+      const info = concat(utf8("pickle.secure.v1.transfer.session"), transcript, suffix);
+      return native.hkdf("sha256", shared, null, b64u(info), 32);
+    }
+    const input = concat(bytesOf(shared), run.kem.secret);
+    const info = concat(utf8("pickle.secure.v1.transfer.session-hybrid"), transcript, run.kem.bound, suffix);
+    const sessionKey = native.hkdf("sha256", b64u(input), null, b64u(info), 32);
+    wipe(input);
+    return sessionKey;
+  }
+
+  /** The one-time ML-KEM-768 key pair of a requesting device {ek, dk}, from 64 new random bytes. */
+  function transferKemPair() {
+    const seeds = bytesOf(native.randomBytes(64));
+    const pair = mlkemKeyPair(seeds.subarray(0, 32), seeds.subarray(32, 64));
+    wipe(seeds);
+    return pair;
+  }
+
+  /** The ML-KEM-768 encapsulation key a request offers, or null: the base64url of 1,184 bytes that
+   *  pass the check of an encapsulation key (FIPS 203, 7.2). A request without one, or with any
+   *  other value, is answered as the request of a device that offers none. */
+  function transferOfferedKey(carried) {
+    const ek = b64uOfLength(carried, MLKEM_EK_BYTES);
+    return ek !== null && mlkemKeyChecked(ek) ? ek : null;
+  }
+
+  /** The ML-KEM-768 part of a session key {secret, bound}: the shared secret, and the SHA-256 of ek
+   *  followed by the SHA-256 of kem_ct, which the info of the session key binds. */
+  function transferKem(secret, ek, ciphertext) {
+    return { secret: secret, bound: concat(sha256(ek), sha256(ciphertext)) };
+  }
+
+  /** Drops the ML-KEM-768 secrets of a transfer: the one-time decapsulation key of a requesting
+   *  device and the shared secret. */
+  function transferForgetKem(run) {
+    if (run.kemKey !== null) wipe(run.kemKey);
+    if (run.kem !== null) wipe(run.kem.secret);
+    run.kemKey = null;
+    run.kem = null;
+  }
+
+  /** The requesting device: reads kem_ct of an approval. With the base64url of 1,088 bytes, the
+   *  ML-KEM-768 shared secret of the transfer is its decapsulation with the one-time key. Without
+   *  one (the approving device runs a program that makes none) the session key is the one of CPace
+   *  alone. The one-time key is dropped either way. Returns false for any other value. */
+  function transferReadKem(run, carried) {
+    if (carried === undefined || carried === null) {
+      transferForgetKem(run);
+      return true;
+    }
+    const ciphertext = b64uOfLength(carried, MLKEM_CT_BYTES);
+    if (ciphertext === null) return false;
+    const secret = mlkemDecapsulate(run.kemKey, ciphertext);
+    transferForgetKem(run);
+    run.kem = transferKem(secret, run.ek, ciphertext);
+    return true;
   }
 
   function transferTag(sessionKey, side) {
@@ -3460,12 +4560,16 @@
     else compatPublishTransfer();
   }
 
-  function newTransferRun(role, judged, request, device, approver) {
+  /** A transfer of this runtime. ek is the ML-KEM-768 encapsulation key of the request (on an
+   *  approving device null when the request offers none), kemKey the one-time decapsulation key of a
+   *  requesting device until it read the approval, and kem the ML-KEM-768 part of the session key
+   *  (transferKem), null in a transfer whose session key is the one of CPace alone. */
+  function newTransferRun(role, judged, request, device, approver, ek, kemKey) {
     return {
       role: role, userId: judged.userId, keyId: judged.keyId, requestId: String(request.request_id),
       phase: role === "requesting" ? "requested" : "pending_approval", device: device, approver: approver,
       expiresMs: Number(request.expires_ms), failure: null, yb: null, ya: null, scalar: null, sessionKey: null,
-      code: null,
+      code: null, ek: ek, kemKey: kemKey, kem: null,
     };
   }
 
@@ -3477,16 +4581,17 @@
 
   /** Drops the transfer of this runtime from memory. */
   function forgetTransfer() {
+    if (transferRun !== null) transferForgetKem(transferRun);
     transferRun = null;
   }
 
   function resetTransfer() {
-    transferRun = null;
+    forgetTransfer();
     showTransfer();
   }
 
   /** Ends the transfer in this runtime: keeps the phase and the cause, and drops the secrets (the
-   *  PAKE scalar, the session key, the code). */
+   *  PAKE scalar, the ML-KEM-768 secrets, the session key, the code). */
   function transferSettle(run, phase, failure) {
     if (transferRun !== run) return;
     run.phase = phase;
@@ -3494,6 +4599,7 @@
     run.scalar = null;
     run.sessionKey = null;
     run.code = null;
+    transferForgetKem(run);
     showTransfer();
   }
 
@@ -3522,7 +4628,7 @@
     }
     if (run.role === "requesting") {
       if (phase === "approved" && run.phase === "requested") {
-        if (b64uOfLength(remote.yb, 32) === null) {
+        if (b64uOfLength(remote.yb, 32) === null || !transferReadKem(run, remote.kem_ct)) {
           transferSettle(run, "failed", "bad_message");
           return;
         }
@@ -3566,15 +4672,23 @@
   }
 
   /** The requesting device: asks for a transfer and waits for the approval. It holds only while the
-   *  key the account uses is not on this device. */
+   *  key the account uses is not on this device. The request offers the encapsulation key of a
+   *  one-time ML-KEM-768 key pair made for it. */
   async function beginTransfer(turn) {
     if (transferActive()) return transferView();
     const judged = await judgeKey(turn);
     if (judged.keyState !== "waiting") throw fail("invalid_state", judged.keyState);
     const device = transferDevice();
-    const created = (await api("POST", TRANSFER_PATH, { device: device }, null, null, turn)).transfer;
-    if (!isTransfer(created)) throw fail("unavailable", "transfer");
-    transferRun = newTransferRun("requesting", judged, created, device, null);
+    const pair = transferKemPair();
+    let created = null;
+    try {
+      created = (await api("POST", TRANSFER_PATH, { device: device, ek: b64u(pair.ek) }, null, null, turn)).transfer;
+      if (!isTransfer(created)) throw fail("unavailable", "transfer");
+    } catch (error) {
+      wipe(pair.dk);
+      throw error;
+    }
+    transferRun = newTransferRun("requesting", judged, created, device, null, pair.ek, pair.dk);
     showTransfer();
     transferLoop().then(noop, noop);
     return transferView();
@@ -3598,6 +4712,7 @@
     run.ya = ya;
     run.sessionKey = sessionKey;
     run.phase = "replied";
+    transferForgetKem(run);
     showTransfer();
     // The sealed key of the approving device comes within seconds of the reply, so the entry waits
     // for it inside itself and the screen shows the result at once. The loop takes over after that.
@@ -3666,7 +4781,8 @@
     const asked = (Array.isArray(listed.transfers) ? listed.transfers : []).find(isTransfer);
     if (asked === undefined || transferActive()) return;
     if (transferRun !== null && transferRun.requestId === asked.request_id) return;
-    transferRun = newTransferRun("approving", judged, asked, declaredDevice(asked.device), transferDevice());
+    transferRun = newTransferRun(
+      "approving", judged, asked, declaredDevice(asked.device), transferDevice(), transferOfferedKey(asked.ek), null);
     showTransfer();
   }
 
@@ -3682,7 +4798,11 @@
   }
 
   /** The approving device: after the device owner authentication, makes the code and the PAKE
-   *  message, sends the approval and shows the code. The code is made here only. */
+   *  message, sends the approval and shows the code. The code is made here only. For a request that
+   *  offers an ML-KEM-768 encapsulation key the approval carries an encapsulation to it (kem_ct),
+   *  made with 32 new random bytes; an approval of any other request carries none. The shared
+   *  secret of that encapsulation joins the transfer once the backend took the approval, and is
+   *  dropped when it did not. */
   async function approveTransfer(turn) {
     const run = transferRun;
     if (run === null || run.role !== "approving" || run.phase !== "pending_approval") {
@@ -3695,15 +4815,30 @@
     const code = transferCode();
     const scalar = native.randomBytes(32);
     const yb = native.x25519(scalar, transferGenerator(run, code));
+    const approval = { yb: yb, device: run.approver };
+    transferForgetKem(run);
+    let kem = null;
+    if (run.ek !== null) {
+      const randomness = bytesOf(native.randomBytes(32));
+      const made = mlkemEncapsulate(run.ek, randomness);
+      wipe(randomness);
+      approval.kem_ct = b64u(made.ciphertext);
+      kem = transferKem(made.secret, run.ek, made.ciphertext);
+    }
     try {
-      await api("PUT", TRANSFER_PATH + "/" + run.requestId + "/approval", { yb: yb, device: run.approver }, null, null, turn);
+      await api("PUT", TRANSFER_PATH + "/" + run.requestId + "/approval", approval, null, null, turn);
     } catch (error) {
+      if (kem !== null) wipe(kem.secret);
       const failed = failureCode(error);
       if (failed !== "invalid_phase" && failed !== "not_found") throw error;
       transferSettle(run, failed === "invalid_phase" ? "taken" : "expired");
       return transferView();
     }
-    if (transferRun !== run) return transferView();
+    if (transferRun !== run) {
+      if (kem !== null) wipe(kem.secret);
+      return transferView();
+    }
+    run.kem = kem;
     run.code = code;
     run.scalar = scalar;
     run.yb = yb;
@@ -3743,6 +4878,7 @@
     run.scalar = null;
     run.code = null;
     run.phase = "sealed";
+    transferForgetKem(run);
     showTransfer();
   }
 

@@ -263,6 +263,8 @@ function handleEvent(name, payload) {
     closeOpenScreen();
     forgetTransfer();
     forgetJudgedKey();
+    forgetHybridLogKeys();
+    forgetLogBodySecrets();
     if (has("screenOpen")) {
       native.publish({ state: { key_state: null, delegation: null, key_pending: null, named_secrets: null } });
     }

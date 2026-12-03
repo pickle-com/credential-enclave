@@ -3,10 +3,15 @@
 // device). The user enters the 6-digit code the approving device shows into the requesting
 // device; the two devices agree on a session key with CPace (a PAKE over X25519: the generator is
 // the hash of the account, the request and the code, mapped with Elligator 2), and the approving
-// device seals the master key with that key. The backend carries the public messages (ya, yb),
-// the confirmation tags (ta, tb) and the ciphertext; the code, the PAKE secrets, the session key
-// and the master key exist on the two devices only. The secrets of a transfer in progress live in
-// the variable transferRun of the runtime only.
+// device seals the master key with that key. The requesting device also offers a one-time
+// ML-KEM-768 encapsulation key (ek) with its request, and an approving device that reads one
+// answers with an encapsulation to it (kem_ct) in its approval: the session key is then made from
+// the X25519 shared secret and the ML-KEM-768 shared secret together. A transfer in which either
+// value is missing (the other device runs a program that knows neither) agrees on the session key
+// with CPace alone. The backend carries the public messages (ya, yb, ek, kem_ct), the confirmation
+// tags (ta, tb) and the ciphertext; the code, the PAKE secrets, the ML-KEM-768 secrets, the
+// session key and the master key exist on the two devices only. The secrets of a transfer in
+// progress live in the variable transferRun of the runtime only.
 
 const TRANSFER_PATH = "/api/secure/v4/transfers";
 // How long the entry of the code waits inside itself for the sealed master key.
@@ -89,13 +94,71 @@ function transferTranscript(run, ya, yb) {
 
 /** The session key: from the X25519 shared secret, with the account, the request, ya and yb
  *  bound into the info. On a device whose env is not prod the info ends with the byte 0A and the
- *  name of the env, so a master key sealed between two devices of different envs does not open. */
+ *  name of the env, so a master key sealed between two devices of different envs does not open.
+ *  In a transfer with an ML-KEM-768 shared secret (run.kem) the input is the X25519 shared secret
+ *  followed by that secret, and the info has a label of its own and binds the SHA-256 of ek and
+ *  the SHA-256 of kem_ct behind yb. */
 function transferSessionKey(shared, run, ya, yb) {
   const env = deviceEnv();
-  const info = concat(
-    utf8("pickle.secure.v1.transfer.session"), transferTranscript(run, ya, yb),
-    env === "prod" ? new Uint8Array(0) : concat(new Uint8Array([0x0a]), utf8(env)));
-  return native.hkdf("sha256", shared, null, b64u(info), 32);
+  const transcript = transferTranscript(run, ya, yb);
+  const suffix = env === "prod" ? new Uint8Array(0) : concat(new Uint8Array([0x0a]), utf8(env));
+  if (run.kem === null) {
+    const info = concat(utf8("pickle.secure.v1.transfer.session"), transcript, suffix);
+    return native.hkdf("sha256", shared, null, b64u(info), 32);
+  }
+  const input = concat(bytesOf(shared), run.kem.secret);
+  const info = concat(utf8("pickle.secure.v1.transfer.session-hybrid"), transcript, run.kem.bound, suffix);
+  const sessionKey = native.hkdf("sha256", b64u(input), null, b64u(info), 32);
+  wipe(input);
+  return sessionKey;
+}
+
+/** The one-time ML-KEM-768 key pair of a requesting device {ek, dk}, from 64 new random bytes. */
+function transferKemPair() {
+  const seeds = bytesOf(native.randomBytes(64));
+  const pair = mlkemKeyPair(seeds.subarray(0, 32), seeds.subarray(32, 64));
+  wipe(seeds);
+  return pair;
+}
+
+/** The ML-KEM-768 encapsulation key a request offers, or null: the base64url of 1,184 bytes that
+ *  pass the check of an encapsulation key (FIPS 203, 7.2). A request without one, or with any
+ *  other value, is answered as the request of a device that offers none. */
+function transferOfferedKey(carried) {
+  const ek = b64uOfLength(carried, MLKEM_EK_BYTES);
+  return ek !== null && mlkemKeyChecked(ek) ? ek : null;
+}
+
+/** The ML-KEM-768 part of a session key {secret, bound}: the shared secret, and the SHA-256 of ek
+ *  followed by the SHA-256 of kem_ct, which the info of the session key binds. */
+function transferKem(secret, ek, ciphertext) {
+  return { secret: secret, bound: concat(sha256(ek), sha256(ciphertext)) };
+}
+
+/** Drops the ML-KEM-768 secrets of a transfer: the one-time decapsulation key of a requesting
+ *  device and the shared secret. */
+function transferForgetKem(run) {
+  if (run.kemKey !== null) wipe(run.kemKey);
+  if (run.kem !== null) wipe(run.kem.secret);
+  run.kemKey = null;
+  run.kem = null;
+}
+
+/** The requesting device: reads kem_ct of an approval. With the base64url of 1,088 bytes, the
+ *  ML-KEM-768 shared secret of the transfer is its decapsulation with the one-time key. Without
+ *  one (the approving device runs a program that makes none) the session key is the one of CPace
+ *  alone. The one-time key is dropped either way. Returns false for any other value. */
+function transferReadKem(run, carried) {
+  if (carried === undefined || carried === null) {
+    transferForgetKem(run);
+    return true;
+  }
+  const ciphertext = b64uOfLength(carried, MLKEM_CT_BYTES);
+  if (ciphertext === null) return false;
+  const secret = mlkemDecapsulate(run.kemKey, ciphertext);
+  transferForgetKem(run);
+  run.kem = transferKem(secret, run.ek, ciphertext);
+  return true;
 }
 
 function transferTag(sessionKey, side) {
@@ -168,12 +231,16 @@ function showTransfer() {
   else compatPublishTransfer();
 }
 
-function newTransferRun(role, judged, request, device, approver) {
+/** A transfer of this runtime. ek is the ML-KEM-768 encapsulation key of the request (on an
+ *  approving device null when the request offers none), kemKey the one-time decapsulation key of a
+ *  requesting device until it read the approval, and kem the ML-KEM-768 part of the session key
+ *  (transferKem), null in a transfer whose session key is the one of CPace alone. */
+function newTransferRun(role, judged, request, device, approver, ek, kemKey) {
   return {
     role: role, userId: judged.userId, keyId: judged.keyId, requestId: String(request.request_id),
     phase: role === "requesting" ? "requested" : "pending_approval", device: device, approver: approver,
     expiresMs: Number(request.expires_ms), failure: null, yb: null, ya: null, scalar: null, sessionKey: null,
-    code: null,
+    code: null, ek: ek, kemKey: kemKey, kem: null,
   };
 }
 
@@ -185,16 +252,17 @@ function isTransfer(value) {
 
 /** Drops the transfer of this runtime from memory. */
 function forgetTransfer() {
+  if (transferRun !== null) transferForgetKem(transferRun);
   transferRun = null;
 }
 
 function resetTransfer() {
-  transferRun = null;
+  forgetTransfer();
   showTransfer();
 }
 
 /** Ends the transfer in this runtime: keeps the phase and the cause, and drops the secrets (the
- *  PAKE scalar, the session key, the code). */
+ *  PAKE scalar, the ML-KEM-768 secrets, the session key, the code). */
 function transferSettle(run, phase, failure) {
   if (transferRun !== run) return;
   run.phase = phase;
@@ -202,6 +270,7 @@ function transferSettle(run, phase, failure) {
   run.scalar = null;
   run.sessionKey = null;
   run.code = null;
+  transferForgetKem(run);
   showTransfer();
 }
 
@@ -230,7 +299,7 @@ async function transferStep() {
   }
   if (run.role === "requesting") {
     if (phase === "approved" && run.phase === "requested") {
-      if (b64uOfLength(remote.yb, 32) === null) {
+      if (b64uOfLength(remote.yb, 32) === null || !transferReadKem(run, remote.kem_ct)) {
         transferSettle(run, "failed", "bad_message");
         return;
       }
@@ -274,15 +343,23 @@ async function transferLoop() {
 }
 
 /** The requesting device: asks for a transfer and waits for the approval. It holds only while the
- *  key the account uses is not on this device. */
+ *  key the account uses is not on this device. The request offers the encapsulation key of a
+ *  one-time ML-KEM-768 key pair made for it. */
 async function beginTransfer(turn) {
   if (transferActive()) return transferView();
   const judged = await judgeKey(turn);
   if (judged.keyState !== "waiting") throw fail("invalid_state", judged.keyState);
   const device = transferDevice();
-  const created = (await api("POST", TRANSFER_PATH, { device: device }, null, null, turn)).transfer;
-  if (!isTransfer(created)) throw fail("unavailable", "transfer");
-  transferRun = newTransferRun("requesting", judged, created, device, null);
+  const pair = transferKemPair();
+  let created = null;
+  try {
+    created = (await api("POST", TRANSFER_PATH, { device: device, ek: b64u(pair.ek) }, null, null, turn)).transfer;
+    if (!isTransfer(created)) throw fail("unavailable", "transfer");
+  } catch (error) {
+    wipe(pair.dk);
+    throw error;
+  }
+  transferRun = newTransferRun("requesting", judged, created, device, null, pair.ek, pair.dk);
   showTransfer();
   transferLoop().then(noop, noop);
   return transferView();
@@ -306,6 +383,7 @@ async function enterTransferCode(entered, turn) {
   run.ya = ya;
   run.sessionKey = sessionKey;
   run.phase = "replied";
+  transferForgetKem(run);
   showTransfer();
   // The sealed key of the approving device comes within seconds of the reply, so the entry waits
   // for it inside itself and the screen shows the result at once. The loop takes over after that.
@@ -374,7 +452,8 @@ async function readTransferRequests(judged) {
   const asked = (Array.isArray(listed.transfers) ? listed.transfers : []).find(isTransfer);
   if (asked === undefined || transferActive()) return;
   if (transferRun !== null && transferRun.requestId === asked.request_id) return;
-  transferRun = newTransferRun("approving", judged, asked, declaredDevice(asked.device), transferDevice());
+  transferRun = newTransferRun(
+    "approving", judged, asked, declaredDevice(asked.device), transferDevice(), transferOfferedKey(asked.ek), null);
   showTransfer();
 }
 
@@ -390,7 +469,11 @@ function transferAuthReason(device) {
 }
 
 /** The approving device: after the device owner authentication, makes the code and the PAKE
- *  message, sends the approval and shows the code. The code is made here only. */
+ *  message, sends the approval and shows the code. The code is made here only. For a request that
+ *  offers an ML-KEM-768 encapsulation key the approval carries an encapsulation to it (kem_ct),
+ *  made with 32 new random bytes; an approval of any other request carries none. The shared
+ *  secret of that encapsulation joins the transfer once the backend took the approval, and is
+ *  dropped when it did not. */
 async function approveTransfer(turn) {
   const run = transferRun;
   if (run === null || run.role !== "approving" || run.phase !== "pending_approval") {
@@ -403,15 +486,30 @@ async function approveTransfer(turn) {
   const code = transferCode();
   const scalar = native.randomBytes(32);
   const yb = native.x25519(scalar, transferGenerator(run, code));
+  const approval = { yb: yb, device: run.approver };
+  transferForgetKem(run);
+  let kem = null;
+  if (run.ek !== null) {
+    const randomness = bytesOf(native.randomBytes(32));
+    const made = mlkemEncapsulate(run.ek, randomness);
+    wipe(randomness);
+    approval.kem_ct = b64u(made.ciphertext);
+    kem = transferKem(made.secret, run.ek, made.ciphertext);
+  }
   try {
-    await api("PUT", TRANSFER_PATH + "/" + run.requestId + "/approval", { yb: yb, device: run.approver }, null, null, turn);
+    await api("PUT", TRANSFER_PATH + "/" + run.requestId + "/approval", approval, null, null, turn);
   } catch (error) {
+    if (kem !== null) wipe(kem.secret);
     const failed = failureCode(error);
     if (failed !== "invalid_phase" && failed !== "not_found") throw error;
     transferSettle(run, failed === "invalid_phase" ? "taken" : "expired");
     return transferView();
   }
-  if (transferRun !== run) return transferView();
+  if (transferRun !== run) {
+    if (kem !== null) wipe(kem.secret);
+    return transferView();
+  }
+  run.kem = kem;
   run.code = code;
   run.scalar = scalar;
   run.yb = yb;
@@ -451,6 +549,7 @@ async function transferSeal(run, remote) {
   run.scalar = null;
   run.code = null;
   run.phase = "sealed";
+  transferForgetKem(run);
   showTransfer();
 }
 

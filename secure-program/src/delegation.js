@@ -119,7 +119,8 @@ function randomGen() {
   return value === 0 ? 1 : value;
 }
 
-/** The members every command begins with. base is {user_id, node, challenge, nonce}. */
+/** The members every command begins with. base is {user_id, node, challenge, nonce, hybrid}:
+ *  hybrid is whether the node of the command states a hybrid sealing key (isHybridNode). */
 function commandHead(type, base, key) {
   return {
     v: 4, type: type, user_id: base.user_id, node: base.node, challenge: base.challenge, nonce: base.nonce,
@@ -127,28 +128,53 @@ function commandHead(type, base, key) {
   };
 }
 
+/** Whether a verified node states a hybrid sealing key: the commands to it are sealed to that key
+ *  and state the hybrid log public key of the account. */
+function isHybridNode(node) {
+  return node.seal_hybrid_pk !== undefined;
+}
+
+/** The log keys a command states: log_pk and, in a command for a node that states a hybrid sealing
+ *  key, log_hybrid_pk behind it (the public key of hybridLogKey, 1,216 bytes), to which that node
+ *  seals the contents of the records of the key. A node without a hybrid sealing key is told
+ *  log_pk only. */
+function logKeyMembers(key, base) {
+  return base.hybrid === true
+    ? { log_pk: key.logPk, log_hybrid_pk: b64u(hybridLogKey(key).publicKey) } : { log_pk: key.logPk };
+}
+
 function renewCommand(key, base) {
-  return Object.assign(commandHead("renew", base, key), { log_pk: key.logPk, user_key: key.userKey });
+  return Object.assign(commandHead("renew", base, key), logKeyMembers(key, base), { user_key: key.userKey });
 }
 
 function setCommand(key, base, seen, days, firstGen) {
-  return Object.assign(commandHead("set", base, key), {
-    log_pk: key.logPk, user_key: key.userKey,
+  return Object.assign(commandHead("set", base, key), logKeyMembers(key, base), {
+    user_key: key.userKey,
     seen: seen === null ? null : { gen: seen.gen, state: seen.state, days: seen.days },
     days: days, first_gen: firstGen,
   });
 }
 
 function offCommand(key, base, firstGen) {
-  return Object.assign(commandHead("off", base, key), { log_pk: key.logPk, name_key: key.nameKey, first_gen: firstGen });
+  return Object.assign(commandHead("off", base, key), logKeyMembers(key, base), {
+    name_key: key.nameKey, first_gen: firstGen,
+  });
 }
 
 /** The envelope of a command for one node: the command signed with the account signing key and
- *  sealed so that only that node opens it. */
+ *  sealed so that only that node opens it. For a node that states a hybrid sealing key the seal is
+ *  the hybrid one to that key and the envelope names its KEM; for any other node it is the seal of
+ *  the bridge to the X25519 sealing key, in an envelope that names no KEM. The info and the aad
+ *  are the same in both. */
 function sealCommand(key, node, command) {
   const payload = jsonBytes(command);
   const sig = native.ed25519Sign(key.signSeed, b64u(concat(utf8("pickle.secure.v4.command\n"), payload)));
   const signed = jsonBytes({ payload: b64u(payload), sig: sig });
+  if (isHybridNode(node)) {
+    const sealed = hybridSeal(
+      bytesOf(node.seal_hybrid_pk), utf8("pickle.secure.v4.command"), utf8(node.node), signed);
+    return { v: 4, node: node.node, enc: sealed.enc, ct: sealed.ciphertext, kem: HYBRID_KEM };
+  }
   const sealed = native.hpkeSeal({
     kem: "x25519", kdf: "sha256", aead: "chacha20poly1305", recipientPublicKey: node.seal_pk,
     info: b64u(utf8("pickle.secure.v4.command")), aad: b64u(utf8(node.node)), plaintext: b64u(signed),
@@ -201,7 +227,9 @@ async function carryCommands(key, make, turn, guard) {
     if (node === null || taken.has(node.node)) continue;
     taken.add(node.node);
     const nonce = native.randomBytes(16);
-    const command = make({ user_id: userId, node: node.node, challenge: item.challenge, nonce: nonce });
+    const command = make({
+      user_id: userId, node: node.node, challenge: item.challenge, nonce: nonce, hybrid: isHybridNode(node),
+    });
     sent.push({ route: item.route, node: node, nonce: nonce, type: command.type, envelope: sealCommand(key, node, command) });
   }
   if (sent.length === 0) return ended("node_unverified");
@@ -235,7 +263,7 @@ async function carryCommands(key, make, turn, guard) {
 }
 
 /** Sends one command to every node of the assignment of the account that verifies. make(base)
- *  returns the command for one node from {user_id, node, challenge, nonce}. The work holds the
+ *  returns the command for one node from {user_id, node, challenge, nonce, hybrid}. The work holds the
  *  gate of the key; guard, when given, is asked once the gate is held and names the failure that
  *  ends the work before a request is sent. Returns {replies, stated, failure}: replies are the
  *  answers that passed the checks, stated the setting that leads among the answers that read the

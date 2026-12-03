@@ -4,6 +4,7 @@
 //
 // The clock of the model is a value the tests move. nowMs and sleep of the bridge, the delays of
 // the backend and the time of the nodes do not read real time: no test waits for real time.
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -75,6 +76,23 @@ export function withVersion(source, version) {
   const line = /\n {2}const VERSION = [0-9]+;\n/;
   if (!line.test(source)) throw new Error("the source has no VERSION line");
   return source.replace(line, "\n  const VERSION = " + version + ";\n");
+}
+
+/** The same source naming another definition of the protected screens: its SHA-256. */
+export function withScreens(source, digest) {
+  const line = /\n {2}const SCREENS_DIGEST = (null|"[0-9a-f]{64}");\n/;
+  if (!line.test(source)) throw new Error("the source has no SCREENS_DIGEST line");
+  return source.replace(line, "\n  const SCREENS_DIGEST = " + JSON.stringify(digest) + ";\n");
+}
+
+/** The source of the program release of a version, as its tag holds it, or null in a checkout
+ *  that does not hold that tag (a clone without the tags of the repository). */
+export function releasedSource(version) {
+  const shown = spawnSync("git", [
+    "-C", path.dirname(fileURLToPath(import.meta.url)), "show",
+    "secure-program-v" + version + ":secure-program/secure-program.js",
+  ], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  return shown.status === 0 ? shown.stdout : null;
 }
 
 // The log store of each env, as the program holds it.
@@ -191,6 +209,66 @@ function plainSetting(setting) {
   return setting === null ? null : { gen: setting.gen, state: setting.state, days: setting.days };
 }
 
+// ---- The hybrid seal of the models ----
+//
+// A node that states a hybrid sealing key opens the commands sealed to that key and seals the
+// contents of its records with HPKE whose KEM is MLKEM768-X25519. The crypto of Node does not have
+// that KEM in every version the tests run on, so the models take the KEM from the program itself,
+// in a runtime of the assembled source that nothing else uses, and compute the rest of the seal
+// with crypto.mjs. What the program computes for the KEM is compared with values of another origin
+// elsewhere: with the vectors of its standards (kem.test.mjs) and with protocol/vectors.json
+// (vectors.mjs).
+
+export const HYBRID_KEM = "mlkem768-x25519";
+const KEM_PROBED = ["hybridKeyPair", "hybridEncapsulate", "hybridDecapsulate"];
+let kemRuntime = null;
+
+function kem() {
+  if (kemRuntime === null) {
+    const context = vm.createContext({ native: Object.freeze(commonBridge(null, null)), SecureError: SecureError });
+    vm.runInContext(probeSource(buildSource(), KEM_PROBED), context, { filename: "secure-program.js" });
+    kemRuntime = context.__probe;
+  }
+  return kemRuntime;
+}
+
+/** The hybrid key pair of a seed (32 bytes): {publicKey (1,216 bytes), pair (what the KEM of the
+ *  program decapsulates with)}. */
+export function hybridKeyPair(seed) {
+  const pair = kem().hybridKeyPair(c.b64u(seed));
+  return { publicKey: Buffer.from(pair.publicKey), pair: pair };
+}
+
+/** The plaintext of a hybrid seal to a key pair of hybridKeyPair. Throws for a seal that does not
+ *  open. */
+export function hybridOpen(keyPair, enc, info, aad, ciphertext) {
+  const schedule = c.hybridSchedule(Buffer.from(kem().hybridDecapsulate(keyPair.pair, enc)), info);
+  return c.aeadOpen("chacha20poly1305", schedule.key, schedule.nonce, aad, ciphertext);
+}
+
+/** A sealer of the contents of records for a hybrid log public key: {enc, secret}, the
+ *  encapsulation to that key and the body secret the HPKE context of it exports. A node makes one
+ *  for a hybrid log public key and seals the content of every record of that key with it. Throws
+ *  for a key no encapsulation can be made to. */
+export function hybridSealer(logHybridPk) {
+  const made = kem().hybridEncapsulate(logHybridPk, crypto.randomBytes(64));
+  const schedule = c.hybridSchedule(Buffer.from(made.secret), c.utf8("pickle.secure.v4.log-body"));
+  return {
+    enc: Buffer.from(made.enc), secret: c.hybridExport(schedule.exporter, c.utf8("pickle.secure.v4.log-body-secret"), 32),
+  };
+}
+
+/** The hybrid content of a record with a plaintext, as a sealer writes it: 32 zero bytes, the enc
+ *  of the sealer, a salt of 16 bytes (a new random one without salt), and the plaintext under the
+ *  key of the record with a nonce of 12 zero bytes and no aad. */
+export function hybridBody(sealer, plaintext, salt) {
+  const used = salt === undefined ? crypto.randomBytes(16) : salt;
+  const key = c.hkdf("sha256", sealer.secret, used, c.utf8("pickle.secure.v4.log-body-key"), 32);
+  return Buffer.concat([
+    Buffer.alloc(32), sealer.enc, used, c.aeadSeal("chacha20poly1305", key, Buffer.alloc(12), Buffer.alloc(0), plaintext),
+  ]);
+}
+
 // ---- A node ----
 
 class NodeModel {
@@ -203,6 +281,13 @@ class NodeModel {
     this.signPk = c.ed25519PublicKey(this.seed);
     this.sealSk = crypto.randomBytes(32);
     this.sealPk = c.x25519PublicKey(this.sealSk);
+    // A node that states a hybrid sealing key holds the key pair of that key besides its X25519
+    // sealing key, and its binding states the SHA-256 of the public key. sealHybrid is what its
+    // verification material carries as seal_hybrid (null: the material has no such member): a
+    // test changes it to a value the node did not make.
+    this.hybrid = (given.hybrid === undefined ? world.hybrid : given.hybrid) ? hybridKeyPair(crypto.randomBytes(32)) : null;
+    this.sealHybrid = this.hybrid === null ? null : c.b64u(this.hybrid.publicKey);
+    this.sealers = new Map();
     this.id = c.b64u(this.signPk);
     this.route = given.route || "node-" + (world.nodes.length + 1);
     this.assigned = given.assigned !== false;
@@ -221,6 +306,7 @@ class NodeModel {
       this.binding.log = given.log || LOG_STORES[this.env];
       this.binding.format = given.format === undefined ? 4 : given.format;
     }
+    if (this.hybrid !== null) this.binding.seal_hybrid_hash = c.b64u(c.sha256(this.hybrid.publicKey));
     const bindingBytes = c.utf8(JSON.stringify(this.binding));
     if (this.env === "local") {
       this.document = c.utf8(JSON.stringify({ v: 4, platform: "local", binding: c.b64u(bindingBytes) }));
@@ -240,7 +326,34 @@ class NodeModel {
   }
 
   material() {
-    return { document: c.b64u(this.document), proof: this.proof, operator_signature: this.operatorSignature };
+    const material = { document: c.b64u(this.document), proof: this.proof, operator_signature: this.operatorSignature };
+    if (this.sealHybrid !== null) material.seal_hybrid = this.sealHybrid;
+    return material;
+  }
+
+  /** The bytes a command envelope seals. An envelope that names the KEM of the hybrid seal is
+   *  opened with the hybrid sealing key of the node, an envelope that names no KEM with its X25519
+   *  sealing key. Throws for an envelope that does not open. */
+  opened(envelope) {
+    const info = c.utf8("pickle.secure.v4.command");
+    return envelope.kem === undefined
+      ? c.hpkeOpen(this.sealSk, c.bytes(envelope.enc), info, c.utf8(this.id), c.bytes(envelope.ct))
+      : hybridOpen(this.hybrid, c.bytes(envelope.enc), info, c.utf8(this.id), c.bytes(envelope.ct));
+  }
+
+  /** The sealer of this node for a hybrid log public key (base64url), made once for a key, or
+   *  null for a value no sealer can be made for. */
+  sealerOf(logHybridPk) {
+    if (!this.sealers.has(logHybridPk)) {
+      let sealer = null;
+      try {
+        sealer = hybridSealer(c.bytes(logHybridPk));
+      } catch (error) {
+        sealer = null;
+      }
+      this.sealers.set(logHybridPk, sealer);
+    }
+    return this.sealers.get(logHybridPk);
   }
 
   challenge() {
@@ -259,8 +372,10 @@ class NodeModel {
     try {
       if (envelope.v !== 4) return { code: "unsupported_version" };
       if (envelope.node !== this.id) return { code: "wrong_node" };
-      const signed = JSON.parse(c.hpkeOpen(this.sealSk, c.bytes(envelope.enc), c.utf8("pickle.secure.v4.command"),
-        c.utf8(this.id), c.bytes(envelope.ct)).toString("utf8"));
+      // An envelope names the KEM of the hybrid seal or no KEM, and only a node that states a
+      // hybrid sealing key takes one that names it.
+      if (envelope.kem !== undefined && (envelope.kem !== HYBRID_KEM || this.hybrid === null)) return { code: "invalid_request" };
+      const signed = JSON.parse(this.opened(envelope).toString("utf8"));
       const payload = c.bytes(signed.payload);
       command = JSON.parse(payload.toString("utf8"));
       if (!c.ed25519Verify(c.bytes(command.sign_pk), Buffer.concat([c.utf8("pickle.secure.v4.command\n"), payload]),
@@ -281,8 +396,9 @@ class NodeModel {
     if (command.user_id !== userId) return refused("user_mismatch");
     if (command.node !== this.id) return refused("wrong_node");
     if (!this.challenges.delete(command.challenge)) return refused("bad_challenge");
-    this.received.push({ type: command.type, command: command, at: this.world.clock.now });
-    this.world.commands.push({ node: this.id, type: command.type, command: command, at: this.world.clock.now });
+    const kem = envelope.kem === undefined ? null : envelope.kem;
+    this.received.push({ type: command.type, command: command, kem: kem, at: this.world.clock.now });
+    this.world.commands.push({ node: this.id, type: command.type, command: command, kem: kem, at: this.world.clock.now });
     if (this.storeDown) {
       if (command.type === "off") this.delegations.delete(keyId);
       return refused("log_store_unavailable");
@@ -291,13 +407,21 @@ class NodeModel {
       keyId: keyId, logPk: command.log_pk === undefined ? null : c.bytes(command.log_pk),
       nameKey: command.type === "off" ? c.bytes(command.name_key)
         : command.type === "deposit" ? null : c.nameKeyOf(c.bytes(command.user_key)),
+      sealer: null,
     };
+    // A node that states a hybrid sealing key seals the contents of the records of a key whose
+    // command states a hybrid log public key with its sealer for that key, and takes no command
+    // that states a value it can make no sealer for.
+    if (this.hybrid !== null && command.log_hybrid_pk !== undefined) {
+      keys.sealer = this.sealerOf(command.log_hybrid_pk);
+      if (keys.sealer === null) return refused("invalid_request");
+    }
     const hold = (setting) => {
       const kept = this.delegations.get(keyId);
       const deadline = this.now() + setting.days * DAY_MS;
       this.delegations.set(keyId, {
         userId: userId, signPk: command.sign_pk, logPk: command.log_pk, userKey: command.user_key, days: setting.days,
-        deadline: deadline, oneTimes: kept === undefined ? new Map() : kept.oneTimes,
+        deadline: deadline, oneTimes: kept === undefined ? new Map() : kept.oneTimes, sealer: keys.sealer,
       });
       return deadline;
     };
@@ -346,7 +470,9 @@ class NodeModel {
       const one = command.one_time;
       if (held.oneTimes.has(one.id)) return answer({ deadline_ms: held.deadline });
       if (held.oneTimes.size >= 8) return refused("account_limit");
-      const reading = { keyId: keyId, logPk: c.bytes(held.logPk), nameKey: c.nameKeyOf(c.bytes(held.userKey)) };
+      const reading = {
+        keyId: keyId, logPk: c.bytes(held.logPk), nameKey: c.nameKeyOf(c.bytes(held.userKey)), sealer: held.sealer,
+      };
       if (this.writeDown) return refused("log_store_unavailable");
       this.world.putEvents(reading, [{
         t: "one_time_deposit", time_ms: this.now(), one_time_id: one.id, name: one.name, sites: one.sites,
@@ -448,6 +574,10 @@ export class World {
     // request for a list as a node release that neither sifts nor states the name it came to.
     this.scanLimit = 8000;
     this.plainLists = false;
+    // Whether the nodes the world makes state a hybrid sealing key, and whether the backend
+    // carries a transfer as a relay that knows neither ek nor kem_ct: it keeps neither value.
+    this.hybrid = given.hybrid === true;
+    this.plainTransfers = false;
     this.withholdBodies = false;
     this.loseReplies = false;
     this.editReplies = null;
@@ -485,9 +615,10 @@ export class World {
   // ---- The log store ----
 
   /** Stores the record of a setting as a node writes it and returns its tail. keys: {keyId,
-   *  nameKey, logPk}. */
+   *  nameKey, logPk, sealer}; sealer is the sealer of a node for the hybrid log public key of the
+   *  key (hybridSealer), and with none the content is sealed to logPk. */
   putSetting(keys, setting, timeMs, cause) {
-    const body = this.sealBody(keys.logPk, [{
+    const body = this.sealBody(keys, [{
       t: "setting", time_ms: timeMs, gen: setting.gen, state: setting.state, days: setting.days, cause: cause || "set",
     }]);
     const front = logPrefix(keys.keyId) + "/s/" + rtimeOf(timeMs) + "." + setting.gen + "." + setting.state + "." +
@@ -499,7 +630,7 @@ export class World {
 
   /** Stores an event record as a node writes it and returns its tail. */
   putEvents(keys, events, timeMs) {
-    const body = this.sealBody(keys.logPk, events);
+    const body = this.sealBody(keys, events);
     const counts = new Map();
     for (const event of events) counts.set(event.t, (counts.get(event.t) || 0) + 1);
     const kinds = Array.from(counts.keys()).sort().map((kind) => kind + "-" + counts.get(kind)).join("~");
@@ -509,10 +640,13 @@ export class World {
     return name.slice(logPrefix(keys.keyId).length + 3);
   }
 
-  sealBody(logPk, events) {
-    if (logPk === null) return crypto.randomBytes(64);
-    const sealed = c.hpkeSeal(logPk, c.utf8("pickle.secure.v4.log-body"), Buffer.alloc(0),
-      c.utf8(JSON.stringify({ v: 4, events: events })));
+  /** The content of a record with events as a node seals it for keys: a hybrid content of the
+   *  sealer of the keys (hybridBody), or with no sealer the seal to the log decryption public key. */
+  sealBody(keys, events) {
+    const plaintext = c.utf8(JSON.stringify({ v: 4, events: events }));
+    if (keys.sealer !== undefined && keys.sealer !== null) return hybridBody(keys.sealer, plaintext);
+    if (keys.logPk === null) return crypto.randomBytes(64);
+    const sealed = c.hpkeSeal(keys.logPk, c.utf8("pickle.secure.v4.log-body"), Buffer.alloc(0), plaintext);
     return Buffer.concat([sealed.enc, sealed.ciphertext]);
   }
 
@@ -820,6 +954,9 @@ export class World {
         device: body.device, approver: null, created_ms: this.clock.now, expires_ms: this.clock.now + 600000,
         yb: null, ya: null, ta: null, ciphertext: null, tb: null, failure: null,
       };
+      // The ML-KEM-768 encapsulation key of the request and the encapsulation of the approval: null
+      // until a device gave the value.
+      if (!this.plainTransfers) Object.assign(transfer, { ek: body.ek === undefined ? null : body.ek, kem_ct: null });
       this.transfers.set(transfer.request_id, transfer);
       this.pushes.push({ user: account.userId, secure: { reason: "transfer_request" } });
       return ok({ transfer: shown(transfer) });
@@ -842,7 +979,11 @@ export class World {
       return ok({ transfer: shown(transfer) });
     };
     if (step === "" && request.method === "GET") return ok({ transfer: shown(transfer) });
-    if (step === "/approval" && request.method === "PUT") return move("requested", "approved", { yb: body.yb, approver: body.device });
+    if (step === "/approval" && request.method === "PUT") {
+      return move("requested", "approved", Object.assign(
+        { yb: body.yb, approver: body.device },
+        this.plainTransfers || body.kem_ct === undefined ? {} : { kem_ct: body.kem_ct }));
+    }
     if (step === "/reply" && request.method === "PUT") return move("approved", "replied", { ya: body.ya, ta: body.ta });
     if (step === "/envelope" && request.method === "PUT") return move("replied", "sealed", { ciphertext: body.ciphertext, tb: body.tb });
     if (step === "/fail" && request.method === "POST") return move("replied", "failed", { failure: "code_mismatch" });

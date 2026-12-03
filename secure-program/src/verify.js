@@ -53,7 +53,9 @@ function sameLogStore(a, b) {
  *  signing and the sealing public key (32 bytes each), env, role, log and format. local is whether
  *  the document is one of a development node: an attested document states prod, dev or alpha with
  *  a log store and a format, and whether the env of a development node is the one of the verifier
- *  is judged with the placement. Members the program does not know are passed over. Throws
+ *  is judged with the placement. A binding that holds seal_hybrid_hash states a hybrid sealing
+ *  key by its SHA-256 (32 bytes): sealHybridHash of the result is that value, and null for a
+ *  binding without the member. Members the program does not know are passed over. Throws
  *  unverified for any other bytes. */
 function readBinding(bytes, local) {
   const binding = bytes.length <= 512 ? jsonOfBytes(bytes) : undefined;
@@ -63,7 +65,29 @@ function readBinding(bytes, local) {
   const envs = local ? ["prod", "dev", "alpha", "local"] : ["prod", "dev", "alpha"];
   if (envs.indexOf(binding.env) < 0 || ["call", "reserve"].indexOf(binding.role) < 0) throw unverified("binding");
   if (!local && (!isLogStore(binding.log) || !Number.isSafeInteger(binding.format))) throw unverified("binding");
-  return { sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format };
+  const stated = member(binding, "seal_hybrid_hash");
+  const sealHybridHash = stated === undefined ? null : b64uOfLength(stated, 32);
+  if (stated !== undefined && sealHybridHash === null) throw unverified("binding");
+  return {
+    sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format,
+    sealHybridHash: sealHybridHash,
+  };
+}
+
+/** The rule of the hybrid sealing key. The hybrid sealing public key of a node (1,216 bytes) is
+ *  too long for its binding, so the binding states the SHA-256 of the key and the verification
+ *  material carries the key as seal_hybrid. For a binding that states the hash, seal_hybrid of the
+ *  material is the base64url of 1,216 bytes whose SHA-256 is that value, and the result is that
+ *  text; a material without it, with a value of another form or length, or with another key throws
+ *  unverified. So whoever carries the material cannot make this device seal with X25519 alone to a
+ *  node that states a hybrid sealing key. For a binding that states no hash the result is null,
+ *  and seal_hybrid of the material is not read, whatever it holds. */
+function readSealHybrid(material, binding) {
+  if (binding.sealHybridHash === null) return null;
+  const carried = member(material, "seal_hybrid");
+  const key = b64uOfLength(carried, HYBRID_PUBLIC_BYTES);
+  if (key === null || !equal(sha256(key), binding.sealHybridHash)) throw unverified("hybrid sealing key");
+  return carried;
 }
 
 /** Verifies the attestation document of a node of platform nitro (COSE_Sign1 over a CBOR payload)
@@ -394,25 +418,31 @@ function verifyOperatorSignature(signature, statement, env) {
 // of the runtime only.
 const verifiedDocuments = new Map();
 
-/** Verifies a node from its verification material {document, proof, operator_signature} for a
- *  verifier {env, log, format} and returns {node, sign_pk, seal_pk, role} read from the
- *  binding of its document. The conditions, in this order: attestation (the attestation document
- *  verifies), proof (the proof is the record of a node release in the public ledger whose
- *  measurement is the one of the document), operator_signature (the operator signature approves
- *  that release for the env of the verifier), placement (the env, the log store and the log
- *  format of the binding are those of the verifier). The role of a node is no condition: a node
- *  of either role (call, reserve) takes user keys, and a binding that states another role is no
- *  binding. A verifier whose env is local takes the document of a development node
- *  instead of the first three conditions. A verifier whose log is null compares no log store.
- *  Throws node_unverified whose message names the first condition that does not hold. */
+/** Verifies a node from its verification material {document, proof, operator_signature,
+ *  seal_hybrid} for a verifier {env, log, format} and returns {node, sign_pk, seal_pk, role} read
+ *  from the binding of its document. For a node whose binding states a hybrid sealing key the
+ *  result holds seal_hybrid_pk as well (that key, the base64url of 1,216 bytes): a seal to such a
+ *  node is a hybrid seal to that key and never a seal to seal_pk. The conditions, in this order:
+ *  attestation (the attestation document verifies, and the material keeps the rule of the hybrid
+ *  sealing key of readSealHybrid), proof (the proof is the record of a node release in the public
+ *  ledger whose measurement is the one of the document), operator_signature (the operator
+ *  signature approves that release for the env of the verifier), placement (the env, the log store
+ *  and the log format of the binding are those of the verifier). The role of a node is no
+ *  condition: a node of either role (call, reserve) takes user keys, and a binding that states
+ *  another role is no binding. A verifier whose env is local takes the document of a development
+ *  node instead of the first three conditions, and judges the rule of the hybrid sealing key on
+ *  its binding. A verifier whose log is null compares no log store. Throws node_unverified whose
+ *  message names the first condition that does not hold. */
 function verifyNodeFor(material, verifier) {
   const failed = function (condition) { return fail("node_unverified", condition); };
   const document = b64uBytes(member(material, "document"));
   if (document === null) throw failed("attestation");
   let binding = null;
+  let sealHybrid = null;
   if (verifier.env === "local") {
     try {
       binding = readLocalDocument(document);
+      sealHybrid = readSealHybrid(material, binding);
     } catch (error) {
       throw failed("attestation");
     }
@@ -420,6 +450,7 @@ function verifyNodeFor(material, verifier) {
     let attested = null;
     try {
       attested = verifyAttestation(document);
+      sealHybrid = readSealHybrid(material, attested.binding);
     } catch (error) {
       throw failed("attestation");
     }
@@ -444,19 +475,32 @@ function verifyNodeFor(material, verifier) {
       binding.format !== verifier.format)) {
     throw failed("placement");
   }
-  return { node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role };
+  const verified = {
+    node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role,
+  };
+  if (sealHybrid !== null) verified.seal_hybrid_pk = sealHybrid;
+  return verified;
 }
 
 /** Verifies a node for this device: the env is the env of the device, the log store the value of
  *  that env in LOG_STORES, and the log format LOG_FORMAT. A device
  *  whose env is local gives the user key to development nodes only, and compares no log store.
- *  A document that verified once in this runtime is not verified again. Throws node_unverified. */
+ *  A document that verified once in this runtime is not verified again. The hybrid sealing key
+ *  travels beside the document, so its rule is judged on every material: with a document that
+ *  verified with a hybrid sealing key, seal_hybrid of the material is the text that verified (the
+ *  base64url of bytes has one text), and a material without it or with another one is the material
+ *  of no node. Throws node_unverified. */
 function verifyNode(material) {
   const document = b64uBytes(member(material, "document"));
   if (document === null) throw fail("node_unverified", "attestation");
   const digest = hex(sha256(document));
   const kept = verifiedDocuments.get(digest);
-  if (kept !== undefined) return kept;
+  if (kept !== undefined) {
+    if (kept.seal_hybrid_pk !== undefined && member(material, "seal_hybrid") !== kept.seal_hybrid_pk) {
+      throw fail("node_unverified", "attestation");
+    }
+    return kept;
+  }
   const env = deviceEnv();
   const store = LOG_STORES[env];
   if (env !== "local" && store === undefined) throw fail("node_unverified", "placement");

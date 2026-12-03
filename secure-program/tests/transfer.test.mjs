@@ -1,26 +1,57 @@
 // The transfer of a master key between two devices of an account, on app builds without protected
-// screens: the state the transfer screen of such a build reads, the code, and the key that arrives.
+// screens: the state the transfer screen of such a build reads, the code, the key that arrives,
+// and the session key of two devices of this version and of a device of this version with one
+// whose program knows no ML-KEM-768.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import test from "node:test";
 
 import * as c from "./crypto.mjs";
-import { World, buildSource, failureOf, register } from "./harness.mjs";
+import { World, buildSource, failureOf, hybridKeyPair, register, releasedSource } from "./harness.mjs";
 import { EarlierDevice } from "./earlier.mjs";
 
 const SOURCE = buildSource();
+// The last program release whose transfer knows CPace alone, as its tag holds it.
+const BEFORE_HYBRID = releasedSource(106);
+const needsRelease = BEFORE_HYBRID === null ? { skip: "this checkout does not hold the tag secure-program-v106" } : {};
 
-/** Two devices of one account: giver holds the key the account uses, taker does not. */
+const SESSION_LABEL = "pickle.secure.v1.transfer.session";
+
+/** The bridge of a device that notes on the device what the program derives a session key from
+ *  (sessions: {ikm, salt, info} of every HKDF whose info begins with the label of a session key)
+ *  and the X25519 shared values the program computed (agreed). */
+function notingBridge(device) {
+  const bridge = device.bridge();
+  device.sessions = [];
+  device.agreed = [];
+  return Object.freeze(Object.assign({}, bridge, {
+    hkdf: (algorithm, ikm, salt, info, length) => {
+      if (c.bytes(info).subarray(0, SESSION_LABEL.length).toString("utf8") === SESSION_LABEL) {
+        device.sessions.push({ ikm: c.bytes(ikm), salt: salt, info: c.bytes(info), length: length });
+      }
+      return bridge.hkdf(algorithm, ikm, salt, info, length);
+    },
+    x25519: (privateKey, publicKey) => {
+      const shared = bridge.x25519(privateKey, publicKey);
+      device.agreed.push(shared);
+      return shared;
+    },
+  }));
+}
+
+/** Two devices of one account: giver holds the key the account uses, taker does not. options:
+ *  giver and taker (what the devices are), giverSource and takerSource (another program than the
+ *  one of this version). */
 async function pair(world, options) {
   const given = options || {};
   const giver = new EarlierDevice(world, Object.assign({ userId: "user-1", model: "Giver" }, given.giver || {}));
   const keys = giver.holdEarlierKey();
   register(world, "user-1", keys);
   giver.store.set("delegation." + keys.keyId, JSON.stringify({ v: 1, setting: null, off_pending: false, period_days: 30 }));
-  giver.load(SOURCE);
+  giver.load(given.giverSource || SOURCE, notingBridge(giver));
   await giver.event("session_ready");
   const taker = new EarlierDevice(world, Object.assign({ userId: "user-1", model: "Taker" }, given.taker || {}));
-  taker.load(SOURCE);
+  taker.load(given.takerSource || SOURCE, notingBridge(taker));
   await taker.event("session_ready");
   return { giver: giver, taker: taker, keys: keys };
 }
@@ -150,4 +181,160 @@ test("a transfer that the backend holds no more ends as expired, and a failing r
   await world.clock.advance(11 * 60000);
   assert.equal(taker.state.transfer.phase, "expired");
   assert.equal(giver.state.transfer, undefined);
+});
+
+// ---- The ML-KEM-768 part of the session key ----
+
+/** What the devices sent for a transfer, by its step: the bodies of begin (the request), approval,
+ *  reply and envelope, and the request_id. */
+function carried(world) {
+  const sent = world.sent("/api/secure/v4/transfers");
+  const step = (method, end) => sent.find((request) => request.method === method && request.path.endsWith(end));
+  const body = (request) => (request === undefined ? null : request.body);
+  const approval = step("PUT", "/approval");
+  return {
+    begin: body(step("POST", "/transfers")), approval: body(approval), reply: body(step("PUT", "/reply")),
+    envelope: body(step("PUT", "/envelope")),
+    requestId: approval === undefined ? null : approval.path.split("/")[5],
+  };
+}
+
+/** The info of the session key of two devices of the tests (their env is local) for what the
+ *  backend carried: with kem (the ML-KEM-768 values of the transfer entered the key) the label of
+ *  the hybrid session key and the SHA-256 of ek and of kem_ct behind the transcript. */
+function sessionInfo(sent, kem) {
+  return Buffer.concat([
+    c.utf8(kem ? SESSION_LABEL + "-hybrid" : SESSION_LABEL), c.utf8("user-1"), c.utf8(sent.requestId), c.bytes(sent.reply.ya),
+    c.bytes(sent.approval.yb), kem ? c.sha256(c.bytes(sent.begin.ek)) : Buffer.alloc(0),
+    kem ? c.sha256(c.bytes(sent.approval.kem_ct)) : Buffer.alloc(0), c.utf8("\nlocal"),
+  ]);
+}
+
+/** Runs a transfer up to the entry of the code while the backend changes what it carries:
+ *  relay.request(state) changes the state the approving device reads, relay.approval(state) the
+ *  state the requesting device reads. Returns the code the giver shows. */
+async function meddled(world, giver, taker, relay) {
+  await taker.run("begin_transfer");
+  const state = Array.from(world.transfers.values())[0];
+  if (relay.request !== undefined) relay.request(state);
+  await giver.event("push", { reason: "transfer_request" });
+  await giver.run("approve_transfer", { request_id: giver.state.transfer.request_id });
+  if (relay.approval !== undefined) relay.approval(state);
+  await world.clock.advance(2500);
+  return giver.runtime.transfer_code;
+}
+
+test("two devices of this version make the session key from the X25519 and the ML-KEM-768 shared secret", async () => {
+  const world = new World();
+  const { giver, taker, keys } = await pair(world);
+  const code = await approved(world, giver, taker);
+  assert.equal((await taker.run("enter_transfer_code", { code: code })).transfer.phase, "done");
+  assert.equal(taker.keyItems()["k." + keys.keyId], c.b64u(keys.masterKey));
+  // The request offers an encapsulation key and the approval answers with an encapsulation to it.
+  const sent = carried(world);
+  assert.deepEqual(Object.keys(sent.begin), ["device", "ek"]);
+  assert.equal(c.bytes(sent.begin.ek).length, 1184);
+  assert.deepEqual(Object.keys(sent.approval), ["yb", "device", "kem_ct"]);
+  assert.equal(c.bytes(sent.approval.kem_ct).length, 1088);
+  assert.deepEqual(Object.keys(sent.reply), ["ya", "ta"]);
+  assert.deepEqual(Object.keys(sent.envelope), ["ciphertext", "tb"]);
+  // Each device derives the session key once: from the X25519 shared value followed by 32 bytes
+  // that are no X25519 value (the ML-KEM-768 shared secret), without a salt, with the info that
+  // binds ek and kem_ct behind the transcript.
+  for (const device of [giver, taker]) {
+    assert.equal(device.sessions.length, 1);
+    const made = device.sessions[0];
+    assert.deepEqual([made.ikm.length, made.salt, made.length], [64, null, 32]);
+    assert.deepEqual(made.info, sessionInfo(sent, true));
+    assert.ok(device.agreed.indexOf(c.b64u(made.ikm.subarray(0, 32))) >= 0);
+    assert.equal(device.agreed.indexOf(c.b64u(made.ikm.subarray(32))), -1);
+  }
+  assert.deepEqual(giver.sessions[0].ikm, taker.sessions[0].ikm);
+});
+
+test("a backend that changes or drops one of the ML-KEM-768 values of a transfer ends it without the key", async () => {
+  const another = () => c.b64u(hybridKeyPair(crypto.randomBytes(32)).publicKey.subarray(0, 1184));
+  const changed = (text) => {
+    const bytes = c.bytes(text);
+    bytes[bytes.length - 1] ^= 1;
+    return c.b64u(bytes);
+  };
+  // What the backend does, and how the transfer ends for the device that asked for the key.
+  const cases = {
+    "the approving device reads another encapsulation key": [{ request: (state) => { state.ek = another(); } }, "code_mismatch"],
+    "the requesting device reads another kem_ct": [{ approval: (state) => { state.kem_ct = changed(state.kem_ct); } }, "code_mismatch"],
+    "the requesting device reads no kem_ct": [{ approval: (state) => { state.kem_ct = null; } }, "code_mismatch"],
+    "the requesting device reads a kem_ct of 1,087 bytes": [{ approval: (state) => { state.kem_ct = c.b64u(c.bytes(state.kem_ct).subarray(0, 1087)); } }, "bad_message"],
+    "the requesting device reads a kem_ct that is no text": [{ approval: (state) => { state.kem_ct = 5; } }, "bad_message"],
+  };
+  for (const name of Object.keys(cases)) {
+    const world = new World();
+    const { giver, taker } = await pair(world);
+    const code = await meddled(world, giver, taker, cases[name][0]);
+    if (cases[name][1] === "bad_message") {
+      // The approval is no approval this device can answer: the transfer ended before a code is taken.
+      assert.equal(await failureOf(taker.run("enter_transfer_code", { code: code })), "invalid_state", name);
+    } else {
+      // The code is the right one, and the two devices hold different session keys.
+      assert.equal((await taker.run("enter_transfer_code", { code: code })).transfer.phase, "failed", name);
+    }
+    assert.deepEqual([taker.state.transfer.phase, taker.state.transfer.failure], ["failed", cases[name][1]], name);
+    assert.deepEqual(Object.keys(taker.keyItems()), [], name);
+    assert.equal(carried(world).envelope, null, name);
+  }
+});
+
+test("a transfer without an encapsulation key the approving device can use agrees with CPace alone", async () => {
+  // What the approving device reads as ek of the request: no value, as from a backend that carries
+  // none, and values that are no ML-KEM-768 encapsulation key.
+  const read = {
+    "no value": () => null,
+    "1,183 bytes": (ek) => c.b64u(c.bytes(ek).subarray(0, 1183)),
+    "1,184 bytes that do not pass the check of a key": () => c.b64u(Buffer.alloc(1184, 255)),
+    "a number": () => 5,
+  };
+  for (const name of Object.keys(read)) {
+    const world = new World();
+    const { giver, taker, keys } = await pair(world);
+    const code = await meddled(world, giver, taker, { request: (state) => { state.ek = read[name](state.ek); } });
+    assert.equal((await taker.run("enter_transfer_code", { code: code })).transfer.phase, "done", name);
+    assert.equal(taker.keyItems()["k." + keys.keyId], c.b64u(keys.masterKey), name);
+    const sent = carried(world);
+    assert.deepEqual(Object.keys(sent.approval), ["yb", "device"], name);
+    for (const device of [giver, taker]) {
+      assert.deepEqual([device.sessions.length, device.sessions[0].ikm.length], [1, 32], name);
+      assert.deepEqual(device.sessions[0].info, sessionInfo(sent, false), name);
+    }
+  }
+  // A backend that keeps neither value of a transfer: the same.
+  const world = new World();
+  world.plainTransfers = true;
+  const { giver, taker, keys } = await pair(world);
+  const code = await approved(world, giver, taker);
+  assert.equal((await taker.run("enter_transfer_code", { code: code })).transfer.phase, "done");
+  assert.equal(taker.keyItems()["k." + keys.keyId], c.b64u(keys.masterKey));
+  assert.deepEqual(taker.sessions[0].info, sessionInfo(carried(world), false));
+  assert.deepEqual(giver.sessions[0].ikm, taker.sessions[0].ikm);
+});
+
+test("a device of this version and a device whose program is version 106 transfer the key with CPace alone", needsRelease, async () => {
+  for (const older of ["giver", "taker"]) {
+    const world = new World();
+    const { giver, taker, keys } = await pair(world, older === "giver" ? { giverSource: BEFORE_HYBRID } : { takerSource: BEFORE_HYBRID });
+    assert.deepEqual([giver.program.version === 106, taker.program.version === 106], [older === "giver", older === "taker"]);
+    const code = await approved(world, giver, taker);
+    assert.equal((await taker.run("enter_transfer_code", { code: code })).transfer.phase, "done", older);
+    assert.equal(taker.keyItems()["k." + keys.keyId], c.b64u(keys.masterKey), older);
+    await world.clock.advance(2500);
+    assert.equal(giver.state.transfer.phase, "done", older);
+    // A requesting device of this version offers its encapsulation key, and an approving device
+    // of this version answers a request without one as the program of version 106 answers it.
+    const sent = carried(world);
+    assert.deepEqual(Object.keys(sent.begin), older === "giver" ? ["device", "ek"] : ["device"], older);
+    assert.deepEqual(Object.keys(sent.approval), ["yb", "device"], older);
+    for (const device of [giver, taker]) {
+      assert.deepEqual([device.sessions.length, device.sessions[0].ikm.length], [1, 32], older);
+      assert.deepEqual(device.sessions[0].info, sessionInfo(sent, false), older);
+    }
+  }
 });

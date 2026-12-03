@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 
 import * as c from "./crypto.mjs";
-import { Device, World, buildSource, probeSource } from "./harness.mjs";
+import { Device, World, buildSource, hybridKeyPair, hybridOpen, probeSource } from "./harness.mjs";
 
 // What the comparison calls inside the program.
 const PROBED = [
@@ -17,6 +17,8 @@ const PROBED = [
   "readOneTime", "originPhone",
   "SECRET_NAME", "VAULT_PADDED_BYTES", "VAULT_VALUE_BYTES", "ONE_TIME_VALUE_BYTES",
   "originHost",
+  "HYBRID_KEM", "hybridKeyPair", "hybridEncapsulate", "hybridDecapsulate", "hybridSeal", "hybridLogKey",
+  "logBodySecret", "readSealHybrid",
 ];
 
 // The check of verifyProof that each reason of a failed verification belongs to.
@@ -39,7 +41,8 @@ function trustOf(given) {
 }
 
 /** A runtime of the program with its inner functions, on a bridge whose random bytes and whose
- *  HPKE ephemeral key are what a case states. */
+ *  HPKE ephemeral key are what a case states. The 64 random bytes of a hybrid seal are the eseed
+ *  of its case. */
 function probeRuntime(trust) {
   const world = new World({ nodes: 0 });
   const device = new Device(world, { userId: "user-7f3a" });
@@ -71,6 +74,15 @@ function throws(work) {
     return false;
   } catch (error) {
     return true;
+  }
+}
+
+/** What a call returns, or null when it throws. */
+function attempt(work) {
+  try {
+    return work();
+  } catch (error) {
+    return null;
   }
 }
 
@@ -167,13 +179,18 @@ export function compareVectors(file) {
   const command = vectors.command;
   const sender = probe.deriveKeys(command.master_key);
   const node = { node: command.node, seal_pk: command.node_seal, sign_pk: command.node };
-  for (const item of command.cases) {
+  // The command of a case as the program makes it for a node that states a hybrid sealing key
+  // (hybrid) or for one that states none.
+  const commandOf = (key, item, hybrid) => {
     const sent = JSON.parse(item.payload_text);
-    const base = { user_id: sent.user_id, node: sent.node, challenge: sent.challenge, nonce: sent.nonce };
-    const made = item.command === "renew" ? probe.renewCommand(sender, base)
-      : item.command === "set" ? probe.setCommand(sender, base, sent.seen, sent.days, sent.first_gen)
-        : item.command === "off" ? probe.offCommand(sender, base, sent.first_gen)
-          : probe.depositCommand(sender, base, sent.one_time);
+    const base = { user_id: sent.user_id, node: sent.node, challenge: sent.challenge, nonce: sent.nonce, hybrid: hybrid };
+    return item.command === "renew" ? probe.renewCommand(key, base)
+      : item.command === "set" ? probe.setCommand(key, base, sent.seen, sent.days, sent.first_gen)
+        : item.command === "off" ? probe.offCommand(key, base, sent.first_gen)
+          : probe.depositCommand(key, base, sent.one_time);
+  };
+  for (const item of command.cases) {
+    const made = commandOf(sender, item, false);
     expect("command payload: " + item.name, JSON.stringify(made) === item.payload_text);
     control.seed = c.bytes(item.hpke_seed);
     expect("command envelope: " + item.name, same(probe.sealCommand(sender, node, made), item.envelope));
@@ -231,19 +248,22 @@ export function compareVectors(file) {
     const refused = read === null || throws(() => verifier.verifyOperatorSignature(item.operator_signature, read, item.env));
     expect("operator signature: " + item.name, refused === (item.error !== ""));
   }
-  for (const item of verification.nodes) {
+  // The verdict of a node: the condition that does not hold, or the node of the binding and the
+  // hybrid sealing key of the node (sealHybrid: null for a node that states none).
+  const nodeVerdict = (runtime, item, sealHybrid) => {
     let condition = "";
     let verified = null;
     try {
-      verified = verifier.verifyNodeFor(item.material, {
+      verified = runtime.verifyNodeFor(item.material, {
         env: item.verifier.env, log: item.verifier.log, format: item.verifier.format,
       });
     } catch (error) {
       condition = String(error.message);
     }
-    expect("node: " + item.name, condition === item.condition &&
-      (condition !== "" || verified.node === JSON.parse(item.binding_text).sign));
-  }
+    return condition === item.condition && (condition !== "" || (verified.node === JSON.parse(item.binding_text).sign &&
+      verified.seal_hybrid_pk === (sealHybrid === null ? undefined : sealHybrid)));
+  };
+  for (const item of verification.nodes) expect("node: " + item.name, nodeVerdict(verifier, item, null));
 
   // The form of a named secret.
   const secrets = vectors.vault_secret;
@@ -290,6 +310,84 @@ export function compareVectors(file) {
   expect("operator plaintext", probe.readSecretPlaintext(JSON.parse(secrets.operator_plaintexts.vault_secret)) !== null);
   for (const item of vectors.one_time.cases) {
     expect("one-time value: " + item.name, (probe.readOneTime(item.one_time) !== null) === item.valid);
+  }
+
+  // The hybrid seal. The KEM: the key pair of a seed, an encapsulation and its decapsulation.
+  const hybrid = vectors.hybrid;
+  const kem = hybrid.kem;
+  const kemPair = probe.hybridKeyPair(kem.seed);
+  const encapsulated = attempt(() => probe.hybridEncapsulate(c.bytes(kem.public), c.bytes(kem.eseed)));
+  expect("hybrid kem", probe.HYBRID_KEM === kem.name && c.b64u(kemPair.publicKey) === kem.public && encapsulated !== null &&
+    same([c.b64u(encapsulated.enc), c.b64u(encapsulated.secret)], [kem.enc, kem.shared_secret]) &&
+    c.b64u(probe.hybridDecapsulate(kemPair, c.bytes(kem.enc))) === kem.shared_secret);
+  // A seal of the program with the eseed of a case is the seal of the case. The program opens no
+  // hybrid seal: its decapsulation opens the cases with the key schedule of the test models
+  // (hybridOpen of harness.mjs) and opens none of the refused ones, so the node of the tests opens
+  // what a node opens.
+  for (const item of hybrid.seal.cases) {
+    control.random = [item.eseed];
+    const sealed = attempt(() => probe.hybridSeal(
+      c.bytes(item.recipient_public), text(item.info_text), text(item.aad_text), c.bytes(item.plaintext)));
+    expect("hybrid seal: " + item.name, control.random.length === 0 && same(sealed, { enc: item.enc, ciphertext: item.ct }));
+    const recipient = hybridKeyPair(c.bytes(item.recipient_seed));
+    const opened = attempt(() => hybridOpen(
+      recipient, c.bytes(item.enc), text(item.info_text), text(item.aad_text), c.bytes(item.ct)));
+    expect("hybrid open: " + item.name, c.b64u(recipient.publicKey) === item.recipient_public && opened !== null &&
+      c.b64u(opened) === item.plaintext);
+  }
+  for (const item of hybrid.seal.refused) {
+    expect("hybrid open refused: " + item.name, throws(() => hybridOpen(
+      hybridKeyPair(c.bytes(item.recipient_seed)), c.bytes(item.enc), text(item.info_text), text(item.aad_text), c.bytes(item.ct))));
+  }
+
+  // The hybrid log key of an account and the hybrid contents of the records of its log.
+  const account = hybrid.account;
+  const holder = probe.deriveKeys(account.master_key);
+  expect("hybrid log key", c.b64u(probe.hybridLogKey(holder).publicKey) === account.log_hybrid_pk &&
+    c.b64u(probe.hybridKeyPair(account.log_hybrid_seed).publicKey) === account.log_hybrid_pk &&
+    c.b64u(c.deriveKeys(c.bytes(account.master_key)).logHybridSeed) === account.log_hybrid_seed);
+  const bodies = hybrid.log_body;
+  expect("hybrid log body: the key of the contents", bodies.log_hybrid_pk === account.log_hybrid_pk);
+  expect("hybrid log body: the body secret", probe.logBodySecret(holder, c.bytes(bodies.enc)) === bodies.body_secret);
+  for (const item of bodies.cases) {
+    expect("hybrid log body: " + item.name, same(probe.openBody(holder, { body_hash: item.body_hash }, c.b64(c.bytes(item.body))), item.events));
+  }
+  for (const item of bodies.refused) {
+    const content = c.bytes(item.body);
+    expect("hybrid log body refused: " + item.name, probe.openBody(holder, { body_hash: c.b64u(c.sha256(content)) }, c.b64(content)) === null);
+  }
+
+  // The binding of a node that states a hybrid sealing key, and the key its material carries.
+  const bound = hybrid.binding;
+  const hybridBinding = probe.readBinding(text(bound.binding_text), false);
+  expect("hybrid binding", same(
+    [c.b64u(hybridBinding.sign), c.b64u(hybridBinding.seal), hybridBinding.env, hybridBinding.role, hybridBinding.log,
+      hybridBinding.format, c.b64u(hybridBinding.sealHybridHash)],
+    [bound.sign, bound.seal, bound.env, bound.role, bound.log, bound.format, bound.seal_hybrid_hash]));
+  for (const item of bound.refused) {
+    expect("hybrid binding refused: " + item.name, throws(() => probe.readBinding(text(item.binding_text), false)));
+  }
+  expect("hybrid local document", c.b64u(probe.readLocalDocument(text(bound.local_document_text)).sealHybridHash) === bound.seal_hybrid_hash);
+  expect("hybrid sealing key of a binding",
+    attempt(() => probe.readSealHybrid({ seal_hybrid: bound.seal_hybrid }, hybridBinding)) === bound.seal_hybrid &&
+    throws(() => probe.readSealHybrid({}, hybridBinding)) && throws(() => probe.readSealHybrid({ seal_hybrid: kem.public }, hybridBinding)));
+  // A binding without the member states no hybrid sealing key, and the key of a material is not read.
+  expect("binding without a hybrid sealing key", read.sealHybridHash === null && probe.readSealHybrid({ seal_hybrid: 5 }, read) === null);
+  const hybridVerifier = probeRuntime(trustOf(hybrid.verification.trust)).probe;
+  for (const item of hybrid.verification.nodes) expect("hybrid node: " + item.name, nodeVerdict(hybridVerifier, item, item.seal_hybrid));
+
+  // The commands for a node that states a hybrid sealing key.
+  const hybridCommand = hybrid.command;
+  const hybridSender = probe.deriveKeys(hybridCommand.master_key);
+  const hybridNode = {
+    node: hybridCommand.node, seal_pk: bound.seal, sign_pk: hybridCommand.node, seal_hybrid_pk: hybridCommand.node_seal_hybrid,
+  };
+  for (const item of hybridCommand.cases) {
+    const made = commandOf(hybridSender, item, true);
+    expect("hybrid command payload: " + item.name, JSON.stringify(made) === item.payload_text);
+    control.random = [item.eseed];
+    expect("hybrid command envelope: " + item.name,
+      same(attempt(() => probe.sealCommand(hybridSender, hybridNode, made)), item.envelope) && control.random.length === 0);
   }
   return { compared: compared, failures: failures };
 }

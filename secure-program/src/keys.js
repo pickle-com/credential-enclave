@@ -24,6 +24,30 @@ function deriveKeys(masterKey) {
   };
 }
 
+// The hybrid log key pairs this runtime derived, by key_id.
+const hybridLogKeys = new Map();
+
+/** The hybrid log key pair of a key (hybridKeyPair): the pair of the seed that HKDF-SHA256 gives
+ *  from the master key with the info pickle.secure.v1.log-hybrid. A node whose binding states a
+ *  hybrid sealing key seals the contents of the records of the key to the public key of the pair.
+ *  The pair is derived at its first use and kept in the memory of the runtime only, until the
+ *  session ends (forgetHybridLogKeys), so a session pays the key generation of ML-KEM-768 once for
+ *  a key. What deriveKeys gives does not depend on it. */
+function hybridLogKey(key) {
+  let pair = hybridLogKeys.get(key.keyId);
+  if (pair === undefined) {
+    pair = hybridKeyPair(native.hkdf("sha256", key.masterKey, null, b64u(utf8("pickle.secure.v1.log-hybrid")), 32));
+    hybridLogKeys.set(key.keyId, pair);
+  }
+  return pair;
+}
+
+/** Drops the hybrid log key pairs this runtime derived. */
+function forgetHybridLogKeys() {
+  for (const pair of hybridLogKeys.values()) wipe(pair.decapsulationKey);
+  hybridLogKeys.clear();
+}
+
 /** The key of the record id (16 bytes, base64url) under a user key. */
 function recordKey(userKey, id) {
   return native.hkdf("sha256", userKey, id, b64u(utf8("pickle.secure.v1.record")), 32);

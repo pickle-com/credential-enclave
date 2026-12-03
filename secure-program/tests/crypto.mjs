@@ -128,14 +128,17 @@ function hpkeSharedSecret(dh, kemContext) {
   return labeledExpand(KEM_SUITE, eaePrk, "shared_secret", kemContext, 32);
 }
 
-function hpkeKeySchedule(sharedSecret, info) {
-  const pskIdHash = labeledExtract(HPKE_SUITE, null, "psk_id_hash", Buffer.alloc(0));
-  const infoHash = labeledExtract(HPKE_SUITE, null, "info_hash", info);
+/** The key schedule of a suite in base mode from the shared secret of its KEM: the key and the
+ *  nonce of the first sealing, and the exporter secret. */
+function hpkeKeySchedule(suiteId, sharedSecret, info) {
+  const pskIdHash = labeledExtract(suiteId, null, "psk_id_hash", Buffer.alloc(0));
+  const infoHash = labeledExtract(suiteId, null, "info_hash", info);
   const context = Buffer.concat([Buffer.from([0]), pskIdHash, infoHash]);
-  const secret = labeledExtract(HPKE_SUITE, sharedSecret, "secret", Buffer.alloc(0));
+  const secret = labeledExtract(suiteId, sharedSecret, "secret", Buffer.alloc(0));
   return {
-    key: labeledExpand(HPKE_SUITE, secret, "key", context, 32),
-    nonce: labeledExpand(HPKE_SUITE, secret, "base_nonce", context, 12),
+    key: labeledExpand(suiteId, secret, "key", context, 32),
+    nonce: labeledExpand(suiteId, secret, "base_nonce", context, 12),
+    exporter: labeledExpand(suiteId, secret, "exp", context, 32),
   };
 }
 
@@ -146,15 +149,33 @@ export function hpkeSeal(recipientPublicKey, info, aad, plaintext, seed) {
     : labeledExpand(KEM_SUITE, labeledExtract(KEM_SUITE, null, "dkp_prk", seed), "sk", Buffer.alloc(0), 32);
   const enc = x25519PublicKey(ephemeral);
   const shared = hpkeSharedSecret(x25519(ephemeral, recipientPublicKey), Buffer.concat([enc, recipientPublicKey]));
-  const schedule = hpkeKeySchedule(shared, info);
+  const schedule = hpkeKeySchedule(HPKE_SUITE, shared, info);
   return { enc: enc, ciphertext: aeadSeal("chacha20poly1305", schedule.key, schedule.nonce, aad, plaintext) };
 }
 
 export function hpkeOpen(recipientPrivateKey, enc, info, aad, ciphertext) {
   const recipientPublicKey = x25519PublicKey(recipientPrivateKey);
   const shared = hpkeSharedSecret(x25519(recipientPrivateKey, enc), Buffer.concat([enc, recipientPublicKey]));
-  const schedule = hpkeKeySchedule(shared, info);
+  const schedule = hpkeKeySchedule(HPKE_SUITE, shared, info);
   return aeadOpen("chacha20poly1305", schedule.key, schedule.nonce, aad, ciphertext);
+}
+
+// ---- The hybrid seal: the same HPKE with the KEM MLKEM768-X25519 (KEM id 0x647a) ----
+//
+// The shared secret of that KEM enters the key schedule as the KEM gives it. The KEM itself is no
+// part of this file: the crypto of Node does not have it in every version the tests run on, and
+// the models take it from the program (harness.mjs).
+
+const HYBRID_SUITE = Buffer.concat([utf8("HPKE"), i2osp2(0x647a), i2osp2(0x0001), i2osp2(0x0003)]);
+
+/** The key, the nonce and the exporter secret of a hybrid seal from the shared secret of its KEM. */
+export function hybridSchedule(sharedSecret, info) {
+  return hpkeKeySchedule(HYBRID_SUITE, sharedSecret, info);
+}
+
+/** The secret of length bytes a hybrid seal exports for a context (RFC 9180, 5.3). */
+export function hybridExport(exporter, context, length) {
+  return labeledExpand(HYBRID_SUITE, exporter, "sec", context, length);
 }
 
 // ---- ECDSA ----
@@ -182,7 +203,8 @@ export function ecdsaVerify(curve, hashName, format, point, message, signature) 
 
 // ---- What is computed from a master key (node.md) ----
 
-/** The keys of a master key (32 bytes), as Buffers, and the key_id. */
+/** The keys of a master key (32 bytes), as Buffers, and the key_id. logHybridSeed is the seed of
+ *  the hybrid log key pair. */
 export function deriveKeys(masterKey) {
   const info = (name) => utf8(name);
   const signSeed = hkdf("sha256", masterKey, null, info("pickle.secure.v1.sign"), 32);
@@ -191,6 +213,7 @@ export function deriveKeys(masterKey) {
   const signPk = ed25519PublicKey(signSeed);
   return {
     masterKey: masterKey, signSeed: signSeed, signPk: signPk, logSk: logSk, logPk: x25519PublicKey(logSk),
+    logHybridSeed: hkdf("sha256", masterKey, null, info("pickle.secure.v1.log-hybrid"), 32),
     userKey: userKey, nameKey: nameKeyOf(userKey), keyId: keyIdOf(signPk),
   };
 }

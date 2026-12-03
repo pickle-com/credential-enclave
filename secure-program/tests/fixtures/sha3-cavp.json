@@ -1,0 +1,178 @@
+{
+  "origin": {
+    "source": "National Institute of Standards and Technology (NIST), Cryptographic Algorithm Validation Program, the byte-oriented test vectors of SHA-3 and of the SHA-3 extendable-output functions",
+    "files": [
+      {
+        "url": "https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/sha3/sha-3bytetestvectors.zip",
+        "sha256": "cd07701af2e47f5cc889d642528b4bf11f8b6eb55797c7307a96828ed8d8fc8c"
+      },
+      {
+        "url": "https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/sha3/shakebytetestvectors.zip",
+        "sha256": "debfebc3157b3ceea002b84ca38476420389a3bf7e97dc5f53ea4689a16de4c7"
+      }
+    ],
+    "change": "A subset made on 2026-12-04: the cases stated, each under the name of its response file and with the members of that file (Len and Outputlen count bits; a message of no bits is written as 00 there). No value is changed."
+  },
+  "cases": [
+    {
+      "file": "SHA3_256ShortMsg.rsp",
+      "Len": 0,
+      "Msg": "00",
+      "MD": "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+    },
+    {
+      "file": "SHA3_256ShortMsg.rsp",
+      "Len": 8,
+      "Msg": "e9",
+      "MD": "f0d04dd1e6cfc29a4460d521796852f25d9ef8d28b44ee91ff5b759d72c1e6d6"
+    },
+    {
+      "file": "SHA3_256ShortMsg.rsp",
+      "Len": 1080,
+      "Msg": "b1f6076509938432145bb15dbe1a7b2e007934be5f753908b50fd24333455970a7429f2ffbd28bd6fe1804c4688311f318fe3fcd9f6744410243e115bcb00d7e039a4fee4c326c2d119c42abd2e8f4155a44472643704cc0bc72403b8a8ab0fd4d68e04a059d6e5ed45033b906326abb4eb4147052779bad6a03b55ca5bd8b140e131bed2dfada",
+      "MD": "f82d9602b231d332d902cb6436b15aef89acc591cb8626233ced20c0a6e80d7a"
+    },
+    {
+      "file": "SHA3_256ShortMsg.rsp",
+      "Len": 1088,
+      "Msg": "56ea14d7fcb0db748ff649aaa5d0afdc2357528a9aad6076d73b2805b53d89e73681abfad26bee6c0f3d20215295f354f538ae80990d2281be6de0f6919aa9eb048c26b524f4d91ca87b54c0c54aa9b54ad02171e8bf31e8d158a9f586e92ffce994ecce9a5185cc80364d50a6f7b94849a914242fcb73f33a86ecc83c3403630d20650ddb8cd9c4",
+      "MD": "4beae3515ba35ec8cbd1d94567e22b0d7809c466abfbafe9610349597ba15b45"
+    },
+    {
+      "file": "SHA3_256LongMsg.rsp",
+      "Len": 2184,
+      "Msg": "b1caa396771a09a1db9bc20543e988e359d47c2a616417bbca1b62cb02796a888fc6eeff5c0b5c3d5062fcb4256f6ae1782f492c1cf03610b4a1fb7b814c057878e1190b9835425c7a4a0e182ad1f91535ed2a35033a5d8c670e21c575ff43c194a58a82d4a1a44881dd61f9f8161fc6b998860cbe4975780be93b6f87980bad0a99aa2cb7556b478ca35d1f3746c33e2bb7c47af426641cc7bbb3425e2144820345e1d0ea5b7da2c3236a52906acdc3b4d34e474dd714c0c40bf006a3a1d889a632983814bbc4a14fe5f159aa89249e7c738b3b73666bac2a615a83fd21ae0a1ce7352ade7b278b587158fd2fabb217aa1fe31d0bda53272045598015a8ae4d8cec226fefa58daa05500906c4d85e7567",
+      "MD": "cb5648a1d61c6c5bdacd96f81c9591debc3950dcf658145b8d996570ba881a05"
+    },
+    {
+      "file": "SHA3_512ShortMsg.rsp",
+      "Len": 0,
+      "Msg": "00",
+      "MD": "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
+    },
+    {
+      "file": "SHA3_512ShortMsg.rsp",
+      "Len": 8,
+      "Msg": "e5",
+      "MD": "150240baf95fb36f8ccb87a19a41767e7aed95125075a2b2dbba6e565e1ce8575f2b042b62e29a04e9440314a821c6224182964d8b557b16a492b3806f4c39c1"
+    },
+    {
+      "file": "SHA3_512ShortMsg.rsp",
+      "Len": 568,
+      "Msg": "b0de0430c200d74bf41ea0c92f8f28e11b68006a884e0d4b0d884533ee58b38a438cc1a75750b6434f467e2d0cd9aa4052ceb793291b93ef83fd5d8620456ce1aff2941b3605a4",
+      "MD": "9e9e469ca9226cd012f5c9cc39c96adc22f420030fcee305a0ed27974e3c802701603dac873ae4476e9c3d57e55524483fc01adaef87daa9e304078c59802757"
+    },
+    {
+      "file": "SHA3_512ShortMsg.rsp",
+      "Len": 576,
+      "Msg": "0ce9f8c3a990c268f34efd9befdb0f7c4ef8466cfdb01171f8de70dc5fefa92acbe93d29e2ac1a5c2979129f1ab08c0e77de7924ddf68a209cdfa0adc62f85c18637d9c6b33f4ff8",
+      "MD": "b018a20fcf831dde290e4fb18c56342efe138472cbe142da6b77eea4fce52588c04c808eb32912faa345245a850346faec46c3a16d39bd2e1ddb1816bc57d2da"
+    },
+    {
+      "file": "SHA3_512LongMsg.rsp",
+      "Len": 1160,
+      "Msg": "664ef2e3a7059daf1c58caf52008c5227e85cdcb83b4c59457f02c508d4f4f69f826bd82c0cffc5cb6a97af6e561c6f96970005285e58f21ef6511d26e709889a7e513c434c90a3cf7448f0caeec7114c747b2a0758a3b4503a7cf0c69873ed31d94dbef2b7b2f168830ef7da3322c3d3e10cafb7c2c33c83bbf4c46a31da90cff3bfd4ccc6ed4b310758491eeba603a76",
+      "MD": "e5825ff1a3c070d5a52fbbe711854a440554295ffb7a7969a17908d10163bfbe8f1d52a676e8a0137b56a11cdf0ffbb456bc899fc727d14bd8882232549d914e"
+    },
+    {
+      "file": "SHAKE128ShortMsg.rsp",
+      "Len": 0,
+      "Outputlen": 128,
+      "Msg": "00",
+      "Output": "7f9c2ba4e88f827d616045507605853e"
+    },
+    {
+      "file": "SHAKE128ShortMsg.rsp",
+      "Len": 8,
+      "Outputlen": 128,
+      "Msg": "0e",
+      "Output": "fa996dafaa208d72287c23bc4ed4bfd5"
+    },
+    {
+      "file": "SHAKE128ShortMsg.rsp",
+      "Len": 1336,
+      "Outputlen": 128,
+      "Msg": "18636f702f216b1b9302e59d82192f4e002f82d526c3f04cbd4f9b9f0bcd2535ed7a67d326da66bdf7fc821ef0fff1a905d56c81e4472856863908d104301133ad111e39552cd542ef78d9b35f20419b893f4a93aee848e9f86ae3fd53d27fea7fb1fc69631fa0f3a5ff51267785086ab4f682d42baf394b3b6992e9a0bb58a38ce0692df9bbaf183e18523ee1352c5fad817e0c04a3e1c476be7f5e92f482a6fb29cd4bbf09ea",
+      "Output": "b7b9db481898f888e5ee4ed629859844"
+    },
+    {
+      "file": "SHAKE128ShortMsg.rsp",
+      "Len": 1344,
+      "Outputlen": 128,
+      "Msg": "5d9ff9fe63c328ddbe0c865ac6ba605c52a14ee8e4870ba320ce849283532f2551959e74cf1a54c8b30ed75dd92e076637e4ad5213b3574e73d6640bd6245bc121378174dccdaa769e6e4f2dc650e1166c775d0a982021c0b160fe9438098e86b6cdc786f2a6d1ef68751551f7e99773daa28598d9961002c0b47ab511c8707df69f9b32796b723bf7685251d2c0d08567ad4e8540ddcc1b8a1a01f6c92aaaadcaf42301d9e53463",
+      "Output": "f50af2684408915871948779a14c147c"
+    },
+    {
+      "file": "SHAKE128LongMsg.rsp",
+      "Len": 2696,
+      "Outputlen": 128,
+      "Msg": "a6fe00064257aa318b621c5eb311d32bb8004c2fa1a969d205d71762cc5d2e633907992629d1b69d9557ff6d5e8deb454ab00f6e497c89a4fea09e257a6fa2074bd818ceb5981b3e3faefd6e720f2d1edd9c5e4a5c51e5009abf636ed5bca53fe159c8287014a1bd904f5c8a7501625f79ac81eb618f478ce21cae6664acffb30572f059e1ad0fc2912264e8f1ca52af26c8bf78e09d75f3dd9fc734afa8770abe0bd78c90cc2ff448105fb16dd2c5b7edd8611a62e537db9331f5023e16d6ec150cc6e706d7c7fcbfff930c7281831fd5c4aff86ece57ed0db882f59a5fe403105d0592ca38a081fed84922873f538ee774f13b8cc09bd0521db4374aec69f4bae6dcb66455822c0b84c91a3474ffac2ad06f0a4423cd2c6a49d4f0d6242d6a1890937b5d9835a5f0ea5b1d01884d22a6c1718e1f60b3ab5e232947c76ef70b344171083c688093b5f1475377e3069863",
+      "Output": "3109d9472ca436e805c6b3db2251a9bc"
+    },
+    {
+      "file": "SHAKE128VariableOut.rsp",
+      "Outputlen": 128,
+      "Msg": "84e950051876050dc851fbd99e6247b8",
+      "Output": "8599bd89f63a848c49ca593ec37a12c6"
+    },
+    {
+      "file": "SHAKE128VariableOut.rsp",
+      "Outputlen": 1120,
+      "Msg": "a8ded9816defca8327c194a48a88ae4e",
+      "Output": "ed7397b2215c6c412bf444b1b96fc55c531aef025c6dd13fb4ab53fcc20c91917d82c8d6710a8d7b4c24d18b54150490e98ee01b4a4b9790d1878810a8392d3fa203b066327c0c67cace3a08c57d0d30b62ba43121d8d715637884f055c55ad6689692249885dce01c96979f1a2b309943e14abb0ba8e227bceb381667579e10694bd442b99064aa88501431"
+    },
+    {
+      "file": "SHAKE256ShortMsg.rsp",
+      "Len": 0,
+      "Outputlen": 256,
+      "Msg": "00",
+      "Output": "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f"
+    },
+    {
+      "file": "SHAKE256ShortMsg.rsp",
+      "Len": 8,
+      "Outputlen": 256,
+      "Msg": "0f",
+      "Output": "aabb07488ff9edd05d6a603b7791b60a16d45093608f1badc0c9cc9a9154f215"
+    },
+    {
+      "file": "SHAKE256ShortMsg.rsp",
+      "Len": 1080,
+      "Outputlen": 256,
+      "Msg": "362f1eb00b37a9613b1ae82b90452579d42f8b1f9ede95f86badc6cdf04c9b79af08be4bc94d7cac136979026b92a2d44d2b642ea1431b47d75fce61367919f171486a007cc271d19de0d1c4c6a11c7a2251fe3aee0bb8938a7dd043d0eb0758a4768c95cc9f6f1703075839487879b47c29c10b2c3e5326ac8f363c65aa4ef76f1b8bd363eb60",
+      "Output": "c6ce60c1852ea780ed845aac4ca6a30e09f5c0064c9675865178717cfeb1dc97"
+    },
+    {
+      "file": "SHAKE256ShortMsg.rsp",
+      "Len": 1088,
+      "Outputlen": 256,
+      "Msg": "d8f12b97f81d47aebbfb7314ff04172cf2be71c3778e238bcccdeecb691fbd542b00e5b7b1a0abb507f107f781fea700ea7e375fdea9e029754a0ea62216774bda3c59e8783d022360fe9625621c0d93e27f7bc03632942150716f019d048a752ccc0f93139c55df0f4aaa066a0550cf22e8c54e47d0475ba56b9842a392ffbc6bd98f1e4b64abd1",
+      "Output": "e2e1c432dd07c2ee89a78f31211c92eeb5306c4fa4db93c4e5cd43080d6079e4"
+    },
+    {
+      "file": "SHAKE256LongMsg.rsp",
+      "Len": 2184,
+      "Outputlen": 256,
+      "Msg": "dc5a100fa16df1583c79722a0d72833d3bf22c109b8889dbd35213c6bfce205813edae3242695cfd9f59b9a1c203c1b72ef1a5423147cb990b5316a85266675894e2644c3f9578cebe451a09e58c53788fe77a9e850943f8a275f830354b0593a762bac55e984db3e0661eca3cb83f67a6fb348e6177f7dee2df40c4322602f094953905681be3954fe44c4c902c8f6bba565a788b38f13411ba76ce0f9f6756a2a2687424c5435a51e62df7a8934b6e141f74c6ccf539e3782d22b5955d3baf1ab2cf7b5c3f74ec2f9447344e937957fd7f0bdfec56d5d25f61cde18c0986e244ecf780d6307e313117256948d4230ebb9ea62bb302cfe80d7dfebabc4a51d7687967ed5b416a139e974c005fff507a96",
+      "Output": "2bac5716803a9cda8f9e84365ab0a681327b5ba34fdedfb1c12e6e807f45284b"
+    },
+    {
+      "file": "SHAKE256VariableOut.rsp",
+      "Outputlen": 16,
+      "Msg": "c61a9188812ae73994bc0d6d4021e31bf124dc72669749111232da7ac29e61c4",
+      "Output": "23ce"
+    },
+    {
+      "file": "SHAKE256VariableOut.rsp",
+      "Outputlen": 1096,
+      "Msg": "8d8001e2c096f1b88e7c9224a086efd4797fbf74a8033a2d422a2b6b8f6747e4",
+      "Output": "2e975f6a8a14f0704d51b13667d8195c219f71e6345696c49fa4b9d08e9225d3d39393425152c97e71dd24601c11abcfa0f12f53c680bd3ae757b8134a9c10d429615869217fdd5885c4db174985703a6d6de94a667eac3023443a8337ae1bc601b76d7d38ec3c34463105f0d3949d78e562a039e4469548b609395de5a4fd43c46ca9fd6ee29ada5e"
+    },
+    {
+      "file": "SHAKE256VariableOut.rsp",
+      "Outputlen": 2000,
+      "Msg": "dc886df3f69c49513de3627e9481db5871e8ee88eb9f99611541930a8bc885e0",
+      "Output": "00648afbc5e651649db1fd82936b00dbbc122fb4c877860d385c4950d56de7e096d613d7a3f27ed8f26334b0ccc1407b41dccb23dfaa529818d1125cd5348092524366b85fabb97c6cd1e6066f459bcc566da87ec9b7ba36792d118ac39a4ccef6192bbf3a54af18e57b0c146101f6aeaa822bc4b4c9708b09f0b3bab41bcce964d999d1107bd7c27af989ebe1e104a35478df362ec4c9628f5ea29cc1164b92960d42068a59b1ddcb8875722ed59df36ea654d97b6bf39e5075121ec93f8a8ea6ee5d923997ae8a9d4c315a3d074e3ff83dfa26490f0f5b00a3cc3f110f0f761eaac885a3d1eee302014191733bf77b4d58cca49258897d6460"
+    }
+  ]
+}

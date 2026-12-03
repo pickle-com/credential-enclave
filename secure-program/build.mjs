@@ -18,10 +18,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 // The modules of the source in the order of their assembly.
 export const MODULES = [
-  "bytes.js", "constants.js", "trust.js", "runtime.js", "keys.js", "der.js", "verify.js", "update.js",
-  "delegation.js", "log.js", "rows.js", "connections.js", "transfer.js", "screens.js", "screen_flows.js",
-  "vault.js", "compat_bridge.js", "compat_keys.js", "compat_migrate.js", "compat_log.js", "compat_ui.js",
-  "procedures.js",
+  "bytes.js", "constants.js", "trust.js", "runtime.js", "sha3.js", "mlkem.js", "hybrid.js", "keys.js", "der.js",
+  "verify.js", "update.js", "delegation.js", "log.js", "rows.js", "connections.js", "transfer.js", "screens.js",
+  "screen_flows.js", "vault.js", "compat_bridge.js", "compat_keys.js", "compat_migrate.js", "compat_log.js",
+  "compat_ui.js", "procedures.js",
 ];
 
 const FIRST_LINE = "// Pickle secure program. Source: https://github.com/pickle-com/credential-enclave (secure-program/).";
