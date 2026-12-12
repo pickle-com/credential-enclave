@@ -116,6 +116,71 @@ fn query_value(url: &str, key: &str) -> Option<String> {
 }
 
 #[tokio::test]
+async fn every_event_of_the_provider_of_a_hidden_definition_names_its_host() {
+    // A hidden definition without a revocation address: its revocation sends no request, and
+    // its merge sends none either. Both events name the one host of the definition all the
+    // same, so the user reads that host in every event of the provider.
+    let (harness, device) = node().await;
+    let mut opening: Value = serde_json::from_slice(&opening(&["/mcp"])).unwrap();
+    opening["revoke"] = Value::Null;
+    let opening = serde_json::to_vec(&opening).unwrap();
+    let name = name_of(&opening);
+    let definitions = defined(&harness, &file_of(&opening), &[&opening]).await;
+    let record_of = |id: u8, token: Value| {
+        device.record(
+            id,
+            Kind::Oauth,
+            &name,
+            &json!({"token": token, "obtained_ms": 5}),
+        )
+    };
+    let previous = record_of(7, json!({"access_token": ACCESS, "refresh_token": REFRESH}));
+    let record = record_of(8, json!({"access_token": "hidden-later-access-0123456789"}));
+    let answer = harness
+        .post(
+            "/v4/oauth/merge",
+            json!({"user_id": device.user_id, "record": record, "previous": previous,
+                   "definitions_sha256": definitions}),
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    let merge = device.last_event(&harness);
+    assert_eq!(
+        (&merge["t"], &merge["provider"], &merge["host"]),
+        (&json!("token_merge"), &json!(name), &json!(HOST))
+    );
+    let empty = json!({"client_id": "", "client_secret": "", "publishable_key": ""});
+    let answer = harness
+        .post(
+            "/v4/revoke",
+            json!({"user_id": device.user_id, "record": record,
+                   "definitions_sha256": definitions, "client": empty}),
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    assert_eq!(answer.json()["revoked"], false);
+    let revoke = device.last_event(&harness);
+    assert_eq!(
+        (
+            &revoke["t"],
+            &revoke["provider"],
+            &revoke["host"],
+            &revoke["path"],
+            &revoke["sent"]
+        ),
+        (
+            &json!("token_revoke"),
+            &json!(name),
+            &json!(HOST),
+            &json!(""),
+            &json!(false)
+        )
+    );
+    // No request went to the provider: the host is named, not asked.
+    assert!(harness.stand_in.requests().is_empty());
+}
+
+#[tokio::test]
 async fn the_health_of_a_node_names_the_capability_of_hidden_definitions() {
     let (harness, _device) = node().await;
     let health = harness.health().await;

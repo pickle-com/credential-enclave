@@ -415,9 +415,9 @@ an event is one the node verified itself, so a reader of the log can show the tw
 | `setting` | the commands `set`, `off` and `renew` (a record of the family `s`) | `gen`, `state`, `days` (the values of the name), `cause` (`set`, `off` or `renew`) |
 | `provider_request` | `forward`, `forward/batch` | `provider`, `definitions` (the tag of the definition release the call used), `definitions_sha256`, `method`, `host`, `path`, `query`, `body_bytes`, `body_sha256` |
 | `token_exchange` | `oauth/complete` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the token address). `record_id` is the id of the record the node is about to make |
-| `token_merge` | `oauth/merge` | `provider`, `definitions`, `definitions_sha256`, `previous_record_id` |
+| `token_merge` | `oauth/merge` | `provider`, `definitions`, `definitions_sha256`, `previous_record_id`. For the provider of a hidden definition also `host`: the one host of that definition |
 | `token_refresh` | `refresh` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the token address) |
-| `token_revoke` | `revoke` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the revocation address), `sent` (whether the node sends a request to it) |
+| `token_revoke` | `revoke` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the revocation address), `sent` (whether the node sends a request to it). A provider without a revocation address has the empty string for both, but for the provider of a hidden definition `host` is the one host of that definition all the same |
 | `mail_request` | the mail calls | `provider`, `action` (`verify`, `folders`, `search`, `read` or `submit`), `host`, `port`, `recipients` (the number of addresses a `submit` goes to) |
 
 The calls of the vault make events of their own kinds, by the same rules: among them

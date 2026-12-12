@@ -60,9 +60,11 @@ async fn revoked(node: &Node, request: Request) -> Result<Response, ApiError> {
             .map(|destination| (revoke, destination)),
         None => None,
     };
+    // A hidden definition has one host, and every event of its provider names it: the user
+    // reads the host of that provider in the event of a revocation that sends no request too.
     let (host, path) = match &destination {
         Some((_, destination)) => (destination.host(), destination.request_target()),
-        None => ("", ""),
+        None => (definition.hidden_host().unwrap_or(""), ""),
     };
     let revocation = event(
         "token_revoke",
