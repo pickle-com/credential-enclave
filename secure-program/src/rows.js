@@ -8,7 +8,6 @@ const PROVIDER_NAMES = new Map([
   ["google_workspace", "Google"], ["microsoft", "Microsoft"], ["slack", "Slack"],
   ["notion", "Notion"], ["x", "X"], ["link", "Link"], ["granola", "Granola"],
   ["mercury", "Mercury"], ["naver_mail", "NAVER Mail"], ["github", "GitHub"],
-  ["paysign", "PaySign"], ["paysign_test", "PaySign"],
 ]);
 
 // For every service (a product inside a provider): the display name and the image (glyph: a glyph
@@ -30,8 +29,6 @@ const SERVICES = new Map([
   ["mercury", { name: "Mercury", image: "connection-icon-mercury", glyph: false }],
   ["naver_mail", { name: "NAVER Mail", image: "connection-icon-naver-mail", glyph: false }],
   ["github", { name: "GitHub", image: "connection-icon-github", glyph: false }],
-  ["paysign", { name: "PaySign", image: "connection-icon-paysign", glyph: false }],
-  ["paysign_test", { name: "PaySign", image: "connection-icon-paysign", glyph: false }],
 ]);
 
 /** The service id of a provider request: google_workspace is split by host and path into Gmail,

@@ -94,6 +94,16 @@ test("the row of the provider of a hidden definition names the host of its event
   assert.deepEqual([groups[1].provider_name, groups[0].provider_name], [hidden, hidden]);
 });
 
+test("an event of a provider outside the tables shows the name of the provider and no image", async () => {
+  const world = new World();
+  const { device, node } = reader(world);
+  const now = world.clock.now;
+  world.putEvents(node, [request(now - 1000, { provider: "acme", method: "POST", host: "mcp.example.org", path: "/mcp" })], now - 1000);
+  const row = groupsOf(await device.run("read_log", { limit: 50 }))[0];
+  assert.equal(row.kind, "request");
+  assert.deepEqual([row.provider_name, row.service_name, row.icon_image], ["acme", "acme", ""]);
+});
+
 test("the vault events are rows with the name and the place of the value", async () => {
   const world = new World();
   const { device, node } = reader(world);
