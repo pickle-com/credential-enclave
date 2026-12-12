@@ -239,6 +239,21 @@ test("the access log screen is drawn from what the device keeps and filled as th
   assert.deepEqual(await procedure.ended, {});
 });
 
+test("the access log screen names the provider of a hidden definition by the host of its event", async () => {
+  const world = new World();
+  const { device, keys } = await delegated(world, 14);
+  const now = world.clock.now;
+  const hidden = "hidden_" + "5c".repeat(32);
+  world.putEvents(nodeKeys(keys), [request(now - 1000, { provider: hidden, method: "POST", host: "mcp.example.com", path: "/mcp" })], now - 1000);
+  const procedure = await open(device, "open_access_log", {});
+  await world.clock.advance(0);
+  const row = rowsOf(device.screen).find((one) => one.kind === "request");
+  assert.deepEqual([row.provider, row.provider_name, row.service_name, row.icon_image], [hidden, "mcp.example.com", "mcp.example.com", ""]);
+  assert.equal(row.requests[0].target, "mcp.example.com/mcp");
+  await act(device, "close");
+  assert.deepEqual(await procedure.ended, {});
+});
+
 test("the older records are read into the screen page by page", async () => {
   const world = new World();
   const { device, keys } = await delegated(world);
