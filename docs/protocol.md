@@ -536,6 +536,9 @@ tied to the measurement of a node.
   no object names a key twice, and the file is at most 262,144 bytes. The name of a provider
   keeps the rule of names and is not `naver_mail`, the name the node source uses for the mail
   service.
+- A member that holds the key `commitment` is a hidden definition (see below). Every other
+  member is a definition stated in full, its name does not begin with `hidden_`, and the rules
+  that follow are its rules.
 - A definition holds no key the table does not name, in any of its objects.
 - The authorization address, the token address and the revocation address have the form
   `https://host/path`: a lower-case DNS name without user information, port, query or fragment.
@@ -566,6 +569,87 @@ be written as a definition: adding it takes a node release that implements that 
 A node takes definition bytes with the proof of a definition release whose `sha256` is the
 SHA-256 of those bytes and with an operator signature for its env. A call that uses a token
 names the definitions it is to be handled by with `definitions_sha256`.
+
+### Hidden definitions
+
+A member of `definitions/definitions.json` states a definition in one of two forms. A
+definition **stated in full** is an object of the keys above. A **hidden definition** is the
+object `{"commitment": "<64 lower-case hexadecimal characters>"}` under the name `hidden_` and
+64 lower-case hexadecimal characters: the file states the commitment of an opening, and shows
+neither the name of the provider nor the host of its server. A member that holds the key
+`commitment` holds that key alone.
+
+An **opening** is at most 4,096 bytes and one JSON object, read by the rule of the definition
+bytes (no object names a key twice). It holds these keys, every one of them, and no other:
+
+| Key | Value |
+| --- | --- |
+| `salt` | 32 random bytes in base64url (43 characters) |
+| `host` | the one host of the provider: a lower-case DNS name |
+| `client` | `static` or `dynamic` |
+| `client_auth` | `none`, `basic` or `body`: how a client states itself at the token address and at the revocation address. `none` for the client `dynamic` |
+| `authorize` | the path of the authorization address |
+| `token` | the path of the token address |
+| `revoke` | the path of the revocation address, or null |
+| `resource` | the empty string, or `https://`, the host and one path of `paths` |
+| `paths` | the paths of the host a request with a token can go to: 1 to 16 paths, each once |
+
+A path begins with `/` and holds no `//`, `?`, `#` or `%`.
+
+```text
+commitment = hex(SHA-256(UTF-8("pickle.secure.v4.definition-commitment\n") || the bytes of the opening))
+name       = "hidden_" + hex(SHA-256(UTF-8("pickle.secure.v4.definition-host\n") || salt || UTF-8(host)))
+```
+
+A node does not read a definition out of an opening. It makes the definition below of it and
+judges that definition by the rules of a definition stated in full. `F` is the empty list when
+`resource` is the empty string, and `[["resource", resource]]` otherwise.
+
+```text
+{"client": client,
+ "authorize": {"url": "https://{host}{authorize}", "fixed": F, "allowed": ["scope"], "key_param": ""},
+ "scope_param": "scope", "scope_delimiter": " ", "pkce": "S256",
+ "token": {"url": "https://{host}{token}", "client_auth": client_auth, "body": "form", "headers": [],
+           "bearer": "", "fixed": F, "ok_field": ""},
+ "token_container": "",
+ "revoke": null, or {"url": "https://{host}{revoke}", "client_auth": client_auth, "bearer": ""},
+ "inject": {"header": "Authorization", "prefix": "Bearer ", "paths": ["access_token"]},
+ "public": [{"path": "scope", "type": "string", "max": 8192}, {"path": "expires_in", "type": "integer"},
+            {"path": "token_type", "type": "string", "max": 32}],
+ "id_token_claims": [],
+ "api": [{"host": host, "prefixes": [], "exact": paths}]}
+```
+
+A node uses a hidden definition of a definition release only with an opening that passes all of
+this (`POST /v4/definitions`, [node.md](node.md)): the opening keeps the rules above, the name
+computed from it is the name of a hidden definition of the release, the commitment computed
+from it is the commitment the release states under that name, and the definition made of it
+keeps the rules of a definition stated in full. The operator domain carries the opening.
+Whatever it carries, the definition a node uses under a name is the one of the commitment the
+release states. `protocol/vectors.json` holds cases of these computations (`hidden_definition`).
+
+Nobody outside the operator reads a hidden definition. What a reader checks in a definition
+stated in full is, for a hidden one, what these rules leave an opening no choice in:
+
+- Every address of the definition lies on the one host of the opening. A token that was issued
+  under a hidden definition goes to the host that issued it and to no other host.
+- The authorization uses PKCE. The names of the parameters of an authorization request and of
+  a token request, the header a token travels in and the values of a token response a node
+  hands to its caller are the ones above for every hidden definition.
+- The name is computed from the host. A record is bound to the name of its provider, and a
+  call names the definition release it is handled by, so no definition release can state a
+  definition of another host under the name a record is bound to. A hidden definition whose
+  paths changed keeps its name and has another commitment. A hidden definition of another host
+  has another name, and a record made under the first name is not used with it.
+
+The events of the credential log state the name of a hidden definition as `provider`, and the
+`host` and the `path` a request went to as they are. The content of a record is encrypted to
+the log key of its account, so the host of a hidden definition is in the access log of the user
+who connected that provider, and no reader of this repository reads it there.
+
+An opening the operator published is the file `definitions/openings/{name}.json`.
+`credential-enclave-verify definitions definitions.json --opening FILE` judges an opening by a
+definition file as a node does, and writes the definition a node makes of it.
 
 ## Vault values (`vault.rs`)
 

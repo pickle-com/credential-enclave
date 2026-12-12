@@ -68,7 +68,7 @@ makes one:
 
 | Call | Role | Module | What the node does |
 | --- | --- | --- | --- |
-| `POST /v4/definitions` | `call` | `api/definitions.rs` | takes the provider definitions of a definition release, after it verified the proof and the operator signature of that release |
+| `POST /v4/definitions` | `call` | `api/definitions.rs` | takes the provider definitions of a definition release, after it verified the proof and the operator signature of that release, and the openings of the hidden definitions of that release, after it judged each by the release |
 | `POST /v4/oauth/begin` | `call` | `api/oauth.rs` | begins an authorization at a provider: it makes the PKCE secret, keeps it in its memory, and signs the address the user's browser is to open |
 | `POST /v4/oauth/complete` | `call` | `api/oauth.rs` | exchanges the authorization code for tokens at the token address of the provider, with the secret only this node holds, and makes the credential record |
 | `POST /v4/oauth/merge` | `call` | `api/oauth.rs` | makes a record that carries the refresh token of an earlier record of the same key and provider, for a provider that issued none at a repeated authorization |
@@ -163,8 +163,9 @@ POST /v4/fill/complete
 
 POST /v4/definitions
      {"definitions":"<b64u of the definition bytes>","proof":<proof of that definition release>,
-      "operator_signature":<its operator signature>}
-     -> {"definitions_sha256":"<64 hex characters>","release":"definitions-v7","providers":["..."]}
+      "operator_signature":<its operator signature>,"openings":["<b64u of an opening>"]}
+     -> {"definitions_sha256":"<64 hex characters>","release":"definitions-v7","providers":["..."],
+         "opened":["hidden_..."]}
 
 POST /v4/oauth/begin
      {"user_id":"...","key_id":"...","definitions_sha256":"...","provider":"google_workspace",
@@ -216,6 +217,21 @@ POST /v4/vault/discard
 `public` in an answer of the OAuth calls holds the parts of the token response the provider
 definitions name as public (the granted scope, the lifetime of the access token and the like).
 The tokens themselves are in `record`, encrypted.
+
+`openings` of `POST /v4/definitions` is optional: at most 64 openings of hidden definitions of
+that release ([protocol.md](protocol.md)). A node judges each opening by the release: the
+opening keeps the rules of openings, it gives the name of a hidden definition of the release
+and the commitment the release states under that name, and the definition the node makes of it
+keeps the rules of a definition stated in full. The node keeps the definitions it made with the
+release, beside the ones it opened for that release before, and `opened` names the hidden
+definitions of the release it holds a definition of. When one opening of a request does not
+pass, the call is `not_allowed` and the node keeps none of the openings of that request.
+`providers` names the definitions of both forms. A call that needs the definition of a hidden
+definition the node did not open answers `definitions_unknown`, as a call that names a release
+the node does not hold does, before it stores a record or sends a request: the caller gives the
+release with its openings and sends the same call again. A node on the platform `local` does
+not read the proof and the operator signature of a release, and judges an opening as every node
+does.
 
 **Calls with a frame.** `forward`, `forward/batch` and the mail calls carry a body of bytes
 beside their JSON, in a frame:

@@ -85,8 +85,11 @@ operator domain                               node (AWS Nitro Enclave, state in 
   user chose (1 to 30 days, counted from the last time the user opened the app). That is a
   **delegation**. A node hands a delegation on only to a node that passes the same verification.
 - **A node sends a token to fixed places only.** OAuth tokens are issued by the provider to the
-  node directly and go only to the addresses the public provider definitions name for that
-  provider. The caller of a node cannot choose where a token goes.
+  node directly and go only to the addresses the provider definition of that provider names.
+  A node uses the provider definitions of a definition release that is in the public ledger
+  and no other, so the caller of a node cannot choose where a token goes. A definition release
+  states a definition in full, or as a hidden definition: see
+  [Hidden definitions](#hidden-definitions).
 - **A vault value stays out of the agent's conversation.** The agent's tools and commands take
   the name of a vault item. The code that fills a form, presses the keypad of a call or starts
   a command puts the value in, and takes the value out of what a tool returns to the model.
@@ -109,7 +112,7 @@ the guarantee: where a row does not say "proven", this design does not claim it.
 
 | Credential | Principle 1 | Why |
 | --- | --- | --- |
-| OAuth tokens | Proven. For `slack`, `notion` and `github` only after two follow-up changes: see [What is in effect today](#what-is-in-effect-today) | The provider issues the token to the node directly: only the node that began an authorization holds the secret that turns its result into a token (PKCE). The token is never in plaintext outside the node, and the node sends it only to the addresses the public provider definitions name |
+| OAuth tokens | Proven. For `slack`, `notion` and `github` only after two follow-up changes: see [What is in effect today](#what-is-in-effect-today) | The provider issues the token to the node directly: only the node that began an authorization holds the secret that turns its result into a token (PKCE). The token is never in plaintext outside the node, and the node sends it only to the addresses its provider definition names. For a provider of a hidden definition, who can check this is stated under [Hidden definitions](#hidden-definitions) |
 | A value of the vault, and a login such a value opens: a site password, a card number and its CVC, an API key, a login made with TOTP codes. And a mail app password | Not proven | At the moment of use the value, or the login it opens, is in a process the operator runs: the browser it is typed into, the phone call it is pressed on, the command it is given to. A mail app password is in this row because the web login of the mail account, a value of this kind, opens the same mailbox and issues new app passwords. A TOTP seed itself never leaves a node |
 | A value the operator domain handed to a node for storage (a value the agent obtained while working, or one backend code made) | Does not hold | The operator domain knew the value before it was stored |
 
@@ -122,7 +125,7 @@ The proof rests on the following, and on nothing else:
 
 | It rests on | What that gives |
 | --- | --- |
-| Public source and a reproducible build | The node program, the secure program and the provider definitions are in this repository. Anyone can read what they do with a user key and a plaintext. Building one commit gives the same measurement on any machine, and every input of the build is public |
+| Public source and a reproducible build | The node program, the secure program and the file of every definition release are in this repository. Anyone can read what they do with a user key and a plaintext. Building one commit gives the same measurement on any machine, and every input of the build is public |
 | AWS Nitro Enclaves | The memory of an enclave is not visible to whoever owns the instance it runs on. An attestation document proves the measurement of the running enclave with a certificate chain of AWS. The owner of the instance cannot set the enclave's clock |
 | The public ledger | An entry of Sigstore's Rekor is not removed or changed, and anyone can read it. Sigstore's certificate authority writes the identity of a GitHub Actions run (repository, tag, commit) into the certificate as GitHub states it |
 | Amazon S3 Object Lock | An object version with a retention in compliance mode cannot be deleted, overwritten or have its retention shortened by anyone before that date, including the root user of the AWS account |
@@ -131,6 +134,49 @@ The proof rests on the following, and on nothing else:
 | Cryptographic algorithms | The properties of the signature, key agreement, key derivation, authenticated encryption, message authentication and hash algorithms in use |
 | The device's operating system and the platform's account storage | The operating system does not hand a value an app put into the platform secret storage to another app or to the operator, and the platform (Apple, Google) gives that value only to that user's devices |
 | An assumption about the app | The app on the device is a build of published source: it runs the secure program unchanged and keeps the master key to itself. See [What is in effect today](#what-is-in-effect-today) |
+
+### Hidden definitions
+
+A definition release states a provider definition in one of two forms. A definition **stated
+in full** is in `definitions/definitions.json` as it is, and anyone reads where a token of that
+provider can go. A **hidden definition** is in the file as a name and a commitment,
+`"hidden_<64 hexadecimal characters>": {"commitment": "<64 hexadecimal characters>"}`: the file
+shows neither the name of the provider nor the host of its server. The operator states a
+provider this way when the provider does not accept that the address of its server is
+published here, the development server of a company that prepares a connection for instance.
+
+The commitment is the SHA-256 of an **opening**: a salt, one host, the paths of the
+authorization, token and revocation addresses on that host, and the paths of that host a
+request with a token can go to. The operator domain carries the opening to a node, and a node
+uses a hidden definition only when the opening gives the commitment the definition release
+states and the name the release states it under. The release is in the public ledger, so the
+operator cannot change a hidden definition without a release everyone sees.
+
+Nobody outside the operator reads a hidden definition. So what a reader checks in a definition
+stated in full is what the node program leaves a hidden one no choice in, and the source shows
+it (`protocol/src/definitions.rs`, [the formats](docs/protocol.md)):
+
+- **One host.** Every address of a hidden definition lies on the one host of its opening. A
+  token that was issued under a hidden definition goes to the host that issued it and to no
+  other host. A definition that takes the token of one provider to the server of another cannot
+  be written as a hidden definition.
+- **Nothing else to choose.** The authorization uses PKCE. The parameters of the authorization
+  and token requests, the header a token travels in and the values of a token response that
+  leave the node are fixed by the node program and not by the opening.
+- **The name is the host.** The name of a hidden definition is the SHA-256 of the salt and the
+  host. A credential record is bound to the name of its provider, so no later definition
+  release can state a definition of another host under the name a record is bound to. A hidden
+  definition whose paths changed keeps its name. A hidden definition of another host has
+  another name, and a connection made under the first name is not used with it.
+
+The host of a hidden definition is hidden from the readers of this repository and not from the
+user who connects that provider. The authorization address a node signs, which the app opens,
+is an address of that host, and every request a node sends with the token is in that user's
+credential log with its host and its path.
+
+The operator can publish the opening of a hidden definition (`definitions/openings/`). From
+then on anyone reads that definition as one that is stated in full: see
+[Verify it yourself](#verify-it-yourself).
 
 ### What is in effect today
 
@@ -165,6 +211,23 @@ A guarantee can be checked only when its end is stated. This is where this one e
   structure: a node cannot prevent an API that returns a credential in another form, issues a
   new one, or opens access that lasts outside the node (sharing a resource, a mail forwarding
   rule). A request to such an API is in the credential log with its address.
+- **Whose server a hidden definition names.** Whoever sees the host of a hidden definition can
+  check whose server it is: the user who connects that provider sees the host in the address
+  the app opens for the authorization and in the access log, and nobody else outside the
+  operator sees it before the opening is published. So when the operator states a server of its
+  own as the host of a hidden definition, that shows on the screen of the user who connected it
+  and not in this repository, where a definition stated in full shows the same thing to
+  everyone. Such a server knows the tokens it issued to the node, and can hold tokens the
+  provider issued to it outside the node. Hiding a host and letting everyone check who owns it
+  cannot both be done, so this difference stays. The same holds for what the provider of a
+  hidden definition does, such as whether it turns the result of an authorization into a token
+  only for the node that began it: whoever sees the host can check it.
+- **What else a hidden definition shows and does not tell apart.** How many hidden definitions
+  a definition release states, and when one was added, changed or removed, is read in this
+  repository: every definition release has its record in the public ledger. And where one host
+  serves services of different owners under different paths, a hidden definition does not tell
+  those owners apart: what it binds is the host a token goes to. The path of every request is
+  in the credential log.
 
 ## Verify it yourself
 
@@ -215,6 +278,18 @@ target/release/credential-enclave-verify proof proof.json --kind definitions --f
 Each prints the verified release statement. With `--operator-signature FILE --env ENV` the tool
 also verifies the approval of that release for that environment.
 
+**A hidden definition.** With an opening, of a provider whose opening the operator published
+(`definitions/openings/{name}.json`) or one you hold, the tool judges the opening as a node
+does: the opening gives the name and the commitment the definition file states, and the
+definition a node makes of it keeps the rules. It prints that definition, with the host and the
+paths a token can go to.
+
+```sh
+target/release/credential-enclave-verify definitions definitions.json --opening opening.json
+# the name and the commitment of an opening, without a definition file
+target/release/credential-enclave-verify hidden opening.json
+```
+
 **The measurement, from source.** On Linux x86_64 with Docker:
 
 ```sh
@@ -236,7 +311,7 @@ proof records. [docs/build.md](docs/build.md) describes the build and its inputs
 | `host/` | The host program: starts the enclave and relays bytes. It is in the operator domain and sees no plaintext |
 | `verify/` | The verification tool `credential-enclave-verify` |
 | `secure-program/` | The secure program that runs on the device |
-| `definitions/` | The provider definitions: for each provider, its authorization and the addresses a token may go to |
+| `definitions/` | The provider definitions: for each provider, its authorization and the addresses a token may go to, stated in full or as a hidden definition. `definitions/openings/` holds the openings of hidden definitions the operator published |
 | `build/` | The reproducible build of a node release |
 | `operator-sign/` | The tool that makes an operator signature with a key held in the Secure Enclave of a Mac |
 | `egress/secret-access.tsv` | Every function of the node program that reads the bytes of a secret, with where what it read goes. `scripts/secret-access.sh --check` compares the list with the source |
