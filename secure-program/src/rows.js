@@ -2,12 +2,12 @@
 // providers and their services, and the grouping of the requests.
 
 // Display values only. An event of a provider outside the two tables shows the id of the provider
-// as its name and no image, so a row here is no condition of adding a provider.
+// as its name and no image, so a row here is no condition of adding a provider. The provider of a
+// hidden definition has no row here: its event shows its host (shownName).
 const PROVIDER_NAMES = new Map([
   ["google_workspace", "Google"], ["microsoft", "Microsoft"], ["slack", "Slack"],
   ["notion", "Notion"], ["x", "X"], ["link", "Link"], ["granola", "Granola"],
   ["mercury", "Mercury"], ["naver_mail", "NAVER Mail"], ["github", "GitHub"],
-  ["paysign", "PaySign"], ["paysign_test", "PaySign"],
 ]);
 
 // For every service (a product inside a provider): the display name and the image (glyph: a glyph
@@ -29,8 +29,6 @@ const SERVICES = new Map([
   ["mercury", { name: "Mercury", image: "connection-icon-mercury", glyph: false }],
   ["naver_mail", { name: "NAVER Mail", image: "connection-icon-naver-mail", glyph: false }],
   ["github", { name: "GitHub", image: "connection-icon-github", glyph: false }],
-  ["paysign", { name: "PaySign", image: "connection-icon-paysign", glyph: false }],
-  ["paysign_test", { name: "PaySign", image: "connection-icon-paysign", glyph: false }],
 ]);
 
 /** The service id of a provider request: google_workspace is split by host and path into Gmail,
@@ -64,6 +62,19 @@ function providerName(provider) {
 function serviceName(service) {
   const entry = SERVICES.get(service);
   return entry === undefined ? providerName(service) : entry.name;
+}
+
+// The beginning of the name of the provider of a hidden definition. A definition release states
+// such a definition by a commitment and not by its text, and its name is a value computed from its
+// host, so this source holds no display name for it.
+const HIDDEN_PREFIX = "hidden_";
+
+/** The name a row shows for the id of a provider or of a service. For the provider of a hidden
+ *  definition it is the host the node wrote into the event: every address of such a definition is
+ *  on that one host. An event of such a provider without a host shows the id, as every provider
+ *  outside the tables does. named gives the name of every other id. */
+function shownName(id, host, named) {
+  return id.indexOf(HIDDEN_PREFIX) === 0 && host !== "" ? host : named(id);
 }
 
 // The kinds of the text the caller (the operator domain) declared. The definition chooses its
@@ -191,12 +202,12 @@ function noteUnused(place, events) {
   }
 }
 
-/** An item: what one row shows before the rows of a page are grouped. method and target describe
- *  the one request of a request item; merge names the items that are one row (the discards of one
- *  value several nodes wrote). */
+/** An item: what one row shows before the rows of a page are grouped. host is the host of the
+ *  event, for the events that have one; method and target describe the one request of a request
+ *  item; merge names the items that are one row (the discards of one value several nodes wrote). */
 function newItem(id, timeMs, kind) {
   return {
-    id: id, time_ms: timeMs, kind: kind, action: "", provider: "", service: "", context: "", name: "",
+    id: id, time_ms: timeMs, kind: kind, action: "", provider: "", service: "", host: "", context: "", name: "",
     field: "", detail: "", count: 1, opened: true, definitions: "", method: "", target: "", request: false,
     merge: "",
   };
@@ -214,6 +225,7 @@ function eventItem(id, timeMs, event) {
   item.definitions = isHex(event.definitions_sha256, 64) ? event.definitions_sha256 : "";
   item.provider = provider;
   item.service = provider;
+  item.host = textOf(event.host);
   if (kind === "setting") {
     item.kind = event.state === "on" ? "access_on" : "access_off";
     item.detail = event.state === "on" && isPeriod(event.days) ? String(event.days) : "";
@@ -394,8 +406,9 @@ function groupRows(items, nowMs) {
       id: item.id, time_ms: item.time_ms, time_text: formatTime(item.time_ms, "time"),
       day_key: dayKey, day_offset: dayKey === today ? 0 : dayKey === yesterday ? 1 : 2,
       kind: item.kind, action: item.action,
-      provider: item.provider, provider_name: item.provider === "" ? "" : providerName(item.provider),
-      service: item.service, service_name: item.service === "" ? "" : serviceName(item.service),
+      provider: item.provider,
+      provider_name: item.provider === "" ? "" : shownName(item.provider, item.host, providerName),
+      service: item.service, service_name: item.service === "" ? "" : shownName(item.service, item.host, serviceName),
       icon_image: drawn ? "definition_image/" + service.image : "", icon_glyph: drawn && service.glyph,
       context: item.context, context_kind: contextKind(item.context),
       name: item.name, field: item.field, detail: item.detail, count: item.count,
