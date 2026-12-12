@@ -115,7 +115,7 @@ that no node holds one.
 ```text
 GET  /v4/health
      -> {"node":"<node>","release":"v3.0.0","platform":"nitro","booted":true,"env":"prod","role":"call",
-         "capabilities":[],"closing":false,"credentials_expires_ms":0,"filled":true,"ready":true,
+         "capabilities":["hidden_definitions"],"closing":false,"credentials_expires_ms":0,"filled":true,"ready":true,
          "started_ms":0,"time_ms":0,"slots":256,"slots_in_use":0,"delegations":0,
          "pending_authorizations":0,"lingering_connections":0,"counts":{...},"memory":{...}}
 
@@ -231,7 +231,9 @@ definition the node did not open answers `definitions_unknown`, as a call that n
 the node does not hold does, before it stores a record or sends a request: the caller gives the
 release with its openings and sends the same call again. A node on the platform `local` does
 not read the proof and the operator signature of a release, and judges an opening as every node
-does.
+does. A node that takes hidden definitions names `hidden_definitions` in the `capabilities` of
+`GET /v4/health`. A node of a release without that name refuses a definition file that states a
+hidden definition as a whole, as it refuses a file with an item it does not know.
 
 **Calls with a frame.** `forward`, `forward/batch` and the mail calls carry a body of bytes
 beside their JSON, in a frame:
