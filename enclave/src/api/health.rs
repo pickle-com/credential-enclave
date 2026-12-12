@@ -12,6 +12,13 @@ use super::responses::{Health, HealthCounts, HealthMemory};
 use crate::limits::read_memory;
 use crate::state::Node;
 
+/// The capabilities this node release added to the calls of the protocol, by their names.
+///
+/// `hidden_definitions`: `POST /v4/definitions` takes a definition file that states hidden
+/// definitions, and the openings of them. A node release without this name refuses such a file
+/// as a whole, as a file with an item it does not know.
+pub const CAPABILITIES: [&str; 1] = ["hidden_definitions"];
+
 pub async fn health(State(node): State<Arc<Node>>) -> Response {
     let now_ms = node.now_ms();
     let boot = node.boot();
@@ -28,7 +35,7 @@ pub async fn health(State(node): State<Arc<Node>>) -> Response {
         role: boot.map(|boot| boot.values.role.as_str()),
         // The capabilities a node release added to the calls of this protocol. A caller
         // chooses what it does by a name in this list, not by the name of a release.
-        capabilities: [],
+        capabilities: &CAPABILITIES,
         closing: node.is_closing(),
         credentials_expires_ms: node.store.credentials_expires_ms(now_ms),
         filled: node.is_filled(),

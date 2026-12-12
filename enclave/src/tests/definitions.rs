@@ -116,6 +116,13 @@ fn query_value(url: &str, key: &str) -> Option<String> {
 }
 
 #[tokio::test]
+async fn the_health_of_a_node_names_the_capability_of_hidden_definitions() {
+    let (harness, _device) = node().await;
+    let health = harness.health().await;
+    assert_eq!(health["capabilities"], json!(["hidden_definitions"]));
+}
+
+#[tokio::test]
 async fn a_hidden_definition_is_used_only_with_its_opening_and_its_token_goes_to_its_one_host() {
     let (harness, device) = node().await;
     let opening = opening(&["/mcp"]);
