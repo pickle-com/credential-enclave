@@ -112,11 +112,9 @@ pub mod purpose {
     pub const OPERATOR_APPROVAL: &str = "pickle.secure.v4.operator-approval\n";
     /// HPKE info of a vault value that `vault/release` hands out.
     pub const VAULT_RELEASE: &str = "pickle.secure.v4.vault-release";
-    /// The head of the hash that gives the commitment of the opening of a hidden definition.
+    /// The head of the hash that gives the name of a hidden definition from the bytes of its
+    /// opening: the name commits a definition file to that opening.
     pub const DEFINITION_COMMITMENT: &str = "pickle.secure.v4.definition-commitment\n";
-    /// The head of the hash that gives the name of a hidden definition from its salt and its
-    /// host.
-    pub const DEFINITION_HOST: &str = "pickle.secure.v4.definition-host\n";
 }
 
 /// The constants of the formats.

@@ -18,7 +18,6 @@ use axum::response::Response;
 use credential_enclave_protocol::definitions::{ClientKind, Definition, Pkce};
 use credential_enclave_protocol::encoding::b64u;
 use credential_enclave_protocol::keys::is_key_id;
-use credential_enclave_protocol::record::Kind;
 use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::statement;
 use credential_enclave_protocol::ProtocolError;
@@ -31,7 +30,7 @@ use super::{
 };
 use crate::oauth::{
     authorization_url, call_token_address, check_params, token_request, ClientId, ClientValues,
-    OauthRecord, PkceVerifier, ProviderError, TokenGrant, TOKEN_RECORD_SHARE_BYTES,
+    OauthRecord, PkceVerifier, ProviderError, TokenGrant, ISSUED_KINDS, TOKEN_RECORD_SHARE_BYTES,
     TOKEN_RESPONSE_SHARE_BYTES, TOKEN_TIMEOUT,
 };
 use crate::state::{Authorization, Node, AUTHORIZATION_MS};
@@ -291,18 +290,26 @@ async fn completed(node: &Node, request: Request) -> Result<Response, ApiError> 
     let nonce = node.random::<12>()?;
     let destination = definition.token_destination()?;
     let record_id = b64u(&id);
+    let mut exchanged = json!({
+        "provider": authorization.provider,
+        "definitions": release.release,
+        "definitions_sha256": release.sha256,
+        "host": destination.host(),
+        "path": destination.request_target(),
+    });
+    // The record of a connection under a hidden definition holds the opening of that
+    // definition. The user reads in it what the definition is, and anyone the user hands it
+    // to compares its hash with the name the public definition file states: what a connection
+    // was made under is no longer known to the operator alone.
+    if let (Some(opening), Some(keys)) = (definition.hidden_opening(), exchanged.as_object_mut()) {
+        keys.insert("opening".to_string(), json!(b64u(opening)));
+    }
     let exchange = event(
         "token_exchange",
         node.now_ms(),
         Some(&record_id),
         &context,
-        json!({
-            "provider": authorization.provider,
-            "definitions": release.release,
-            "definitions_sha256": release.sha256,
-            "host": destination.host(),
-            "path": destination.request_target(),
-        }),
+        exchanged,
     );
     let log_item = call.record(&view, vec![exchange]).await?;
     // 11. The authorization is used once: it is gone before the request leaves.
@@ -409,10 +416,12 @@ async fn merged(node: &Node, request: Request) -> Result<Response, ApiError> {
             "the two records are of different keys or providers",
         ));
     }
-    // 4 and 5. Both records are of kind `oauth`: the refresh token of an imported record is
-    // not moved into a record a node made of a token response.
-    let (view, new) = call.open(&record, &[Kind::Oauth])?;
-    let old = call.open_with(&view, &previous, &[Kind::Oauth])?;
+    // 4 and 5. Both records hold a token a node received itself: the refresh token of an
+    // imported record is not moved into a record a node made of a token response. The two
+    // records name one provider, so they name one kind.
+    let (view, new) = call.open(&record, &ISSUED_KINDS)?;
+    let old = call.open_with(&view, &previous, &ISSUED_KINDS)?;
+    let kind = record.kind().ok_or(ProtocolError::RecordInvalid)?;
     // 6 to 9
     let mut merged = json!({
         "provider": record.provider,
@@ -434,11 +443,11 @@ async fn merged(node: &Node, request: Request) -> Result<Response, ApiError> {
     let log_item = call.record(&view, vec![merge]).await?;
     // 10
     let invalid = || ApiError::from(ProtocolError::RecordInvalid);
-    let new = OauthRecord::of(Kind::Oauth, new)
+    let new = OauthRecord::of(kind, new)
         .ok_or_else(invalid)?
         .parse()
         .map_err(ProtocolError::from)?;
-    let old = OauthRecord::of(Kind::Oauth, old)
+    let old = OauthRecord::of(kind, old)
         .ok_or_else(invalid)?
         .parse()
         .map_err(ProtocolError::from)?;

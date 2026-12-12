@@ -21,7 +21,6 @@ use std::task::Poll;
 use axum::extract::{Request, State};
 use axum::response::Response;
 use credential_enclave_protocol::limits::BODY_BYTES;
-use credential_enclave_protocol::record::Kind;
 use credential_enclave_protocol::ProtocolError;
 use hyper::body::Bytes;
 use serde_json::Value;
@@ -33,7 +32,7 @@ use super::forward::{exchange, payload_of, timeout_of, Checked, TIMEOUT_MAX_MS};
 use super::responses::{frame_response, BatchMeta, BatchResult};
 use super::{missing, provider_of, record_of, respond_use, ApiError, FrameRequest, Use};
 use crate::limits::Reservation;
-use crate::oauth::{OauthRecord, TOKEN_RECORD_SHARE_BYTES};
+use crate::oauth::{OauthRecord, TOKEN_KINDS, TOKEN_RECORD_SHARE_BYTES};
 use crate::response_check::check_memory_bound;
 use crate::state::Node;
 
@@ -137,7 +136,7 @@ async fn forwarded(node: &Node, request: Request) -> Result<Response, ApiError> 
         );
     }
     // 3 to 5
-    let (view, plaintext) = call.open(&record, &[Kind::Oauth, Kind::OauthImported])?;
+    let (view, plaintext) = call.open(&record, &TOKEN_KINDS)?;
     let kind = record.kind().ok_or(ProtocolError::RecordInvalid)?;
     let opened = OauthRecord::of(kind, plaintext).ok_or(ProtocolError::NotAllowed)?;
     // 6 to 9: one record holds the events of all requests.

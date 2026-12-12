@@ -30,7 +30,7 @@ use axum::http::header::{HeaderValue, CONTENT_TYPE};
 use axum::response::Response;
 use credential_enclave_protocol::definitions::ClientKind;
 use credential_enclave_protocol::encoding::to_json;
-use credential_enclave_protocol::record::{Kind, Record};
+use credential_enclave_protocol::record::Record;
 use credential_enclave_protocol::ProtocolError;
 use hyper::body::Bytes;
 use serde_json::json;
@@ -44,7 +44,8 @@ use super::{event, provider_of, record_of, respond_use, ApiError, JsonBody, Use}
 use crate::limits::Reservation;
 use crate::oauth::{
     call_token_address, token_request, ClientId, ClientValues, OauthPlaintext, OauthRecord,
-    ProviderError, TokenGrant, TOKEN_RECORD_SHARE_BYTES, TOKEN_RESPONSE_SHARE_BYTES, TOKEN_TIMEOUT,
+    ProviderError, TokenGrant, TOKEN_KINDS, TOKEN_RECORD_SHARE_BYTES, TOKEN_RESPONSE_SHARE_BYTES,
+    TOKEN_TIMEOUT,
 };
 use crate::state::{DefinitionRelease, Joined, Node, Refreshed, View};
 
@@ -112,7 +113,7 @@ async fn refreshed(node: &Arc<Node>, request: Request) -> Result<Response, ApiEr
     let client = Client::read(&body, definition, ClientUse::Token)?;
     drop(body);
     // 4 and 5
-    let (view, plaintext) = call.open(&record, &[Kind::Oauth, Kind::OauthImported])?;
+    let (view, plaintext) = call.open(&record, &TOKEN_KINDS)?;
     let kind = record.kind().ok_or(ProtocolError::RecordInvalid)?;
     let opened = OauthRecord::of(kind, plaintext).ok_or(ProtocolError::NotAllowed)?;
 

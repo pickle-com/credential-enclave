@@ -45,8 +45,15 @@ jobs:
           channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --no-self-update
           rustc --version
-      - name: The definitions keep the rules
-        run: cargo run --locked -p credential-enclave-verify -- definitions definitions/definitions.json
+      - name: The definitions keep the rules, and so does every published opening
+        run: |
+          # A published opening (definitions/openings/) is judged by the definition file of the same
+          # commit: its hash is the name of a hidden definition the file states.
+          openings=()
+          for opening in definitions/openings/*.json; do
+            if [ -e "$opening" ]; then openings+=(--opening "$opening"); fi
+          done
+          cargo run --locked -p credential-enclave-verify -- definitions definitions/definitions.json "${openings[@]}"
       - name: The release statement
         run: |
           set -euo pipefail

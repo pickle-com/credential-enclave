@@ -34,8 +34,8 @@ use std::time::Duration;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use credential_enclave_protocol::definitions::{
-    BodyFormat, ClientAuth, Definition, Destination, FieldType, Inject, PublicField, Revoke,
-    PUBLIC_STRING_BYTES, TOKEN_KEYS,
+    is_hidden_name, BodyFormat, ClientAuth, Definition, Destination, FieldType, Inject,
+    PublicField, Revoke, PUBLIC_STRING_BYTES, TOKEN_KEYS,
 };
 use credential_enclave_protocol::encoding::{b64u, to_json};
 use credential_enclave_protocol::record::{Kind, Record};
@@ -132,7 +132,14 @@ impl From<Unusable> for ProtocolError {
 /// [`call_token_address`] creates one.
 pub struct TokenResponse(Secret<Value>, usize);
 
-/// The opened plaintext of a record of kind `oauth` or `oauth_imported`, before it is parsed.
+/// The kinds of a record that holds a token: what `forward`, `refresh` and `revoke` open.
+pub const TOKEN_KINDS: [Kind; 3] = [Kind::Oauth, Kind::OauthHidden, Kind::OauthImported];
+
+/// The kinds of a record that holds a token a node received itself: what `oauth/merge` opens.
+pub const ISSUED_KINDS: [Kind; 2] = [Kind::Oauth, Kind::OauthHidden];
+
+/// The opened plaintext of a record of kind `oauth`, `oauth_hidden` or `oauth_imported`, before
+/// it is parsed.
 /// Only [`OauthRecord::of`] creates one, from the bytes of a record that opened under the user
 /// key of a delegation and names that kind in its AAD.
 pub struct OauthRecord {
@@ -140,7 +147,9 @@ pub struct OauthRecord {
     plaintext: Secret<Vec<u8>>,
 }
 
-/// The two kinds of a record that holds a token.
+/// Where the token of a record came from. A record of kind `oauth` and one of kind
+/// `oauth_hidden` both hold a token a node received itself: which of the two kinds such a
+/// record names follows from the name of its provider ([`OauthPlaintext::seal`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TokenKind {
     /// The node received the token from the token address.
@@ -152,7 +161,7 @@ enum TokenKind {
 impl TokenKind {
     fn of(kind: Kind) -> Option<TokenKind> {
         match kind {
-            Kind::Oauth => Some(TokenKind::Issued),
+            Kind::Oauth | Kind::OauthHidden => Some(TokenKind::Issued),
             Kind::OauthImported => Some(TokenKind::Imported),
             Kind::VaultPassword
             | Kind::VaultTotp
@@ -162,15 +171,19 @@ impl TokenKind {
         }
     }
 
-    fn kind(self) -> Kind {
+    /// The kind of a record of `provider` that holds a token of this origin. The record of a
+    /// token a node received under a hidden definition names the kind `oauth_hidden`: the
+    /// kind follows the name of the provider, so no call of the node chooses it.
+    fn kind(self, provider: &str) -> Kind {
         match self {
+            TokenKind::Issued if is_hidden_name(provider) => Kind::OauthHidden,
             TokenKind::Issued => Kind::Oauth,
             TokenKind::Imported => Kind::OauthImported,
         }
     }
 }
 
-/// The plaintext of a record of kind `oauth` or `oauth_imported`:
+/// The plaintext of a record of kind `oauth`, `oauth_hidden` or `oauth_imported`:
 /// `{"token": {...}, "obtained_ms": n}`, with `"client_id"` for a dynamically registered
 /// client.
 ///
@@ -490,7 +503,7 @@ impl OauthPlaintext {
             nonce,
             &view.user_id,
             &view.key_id,
-            self.kind.kind(),
+            self.kind.kind(provider),
             provider,
             &plaintext,
         )
@@ -2462,8 +2475,10 @@ pub mod tests {
         let response = answered(json!({"access_token": "ya29.new-access"}));
         let renewed = imported.refreshed(&response, "", 9);
         assert_eq!(renewed.kind, TokenKind::Imported);
-        assert_eq!(TokenKind::Imported.kind(), Kind::OauthImported);
-        assert_eq!(TokenKind::Issued.kind(), Kind::Oauth);
+        assert_eq!(TokenKind::Imported.kind("github"), Kind::OauthImported);
+        assert_eq!(TokenKind::Issued.kind("github"), Kind::Oauth);
+        let hidden = format!("hidden_{}", "0".repeat(64));
+        assert_eq!(TokenKind::Issued.kind(&hidden), Kind::OauthHidden);
         assert_eq!(
             renewed.refresh_token("").unwrap().expose_secret(),
             "1//old-refresh"

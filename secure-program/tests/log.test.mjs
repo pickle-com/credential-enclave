@@ -73,25 +73,50 @@ test("the row of the provider of a hidden definition names the host of its event
   const world = new World();
   const { device, node } = reader(world);
   const now = world.clock.now;
-  // The name of such a provider is a value computed from its host, and no table holds it.
+  // The name of such a provider is the hash of its opening, and no table holds it.
   const hidden = "hidden_" + "5c".repeat(32);
   const stated = { provider: hidden, definitions: "definitions-v9", definitions_sha256: DEFINITIONS };
   const at = { provider: hidden, method: "POST", host: "mcp.example.com", path: "/mcp" };
-  world.putEvents(node, [Object.assign({ t: "token_exchange", time_ms: now - 5000, record_id: "r", host: "mcp.example.com", path: "/oauth/token" }, stated)], now - 5000);
-  world.putEvents(node, [request(now - 4000, at), request(now - 3000, at)], now - 3000);
-  world.putEvents(node, [Object.assign({ t: "token_merge", time_ms: now - 2000, record_id: "r", previous_record_id: "q" }, stated)], now - 2000);
-  world.putEvents(node, [Object.assign({ t: "token_revoke", time_ms: now - 1000, record_id: "r", host: "", path: "", sent: false }, stated)], now - 1000);
+  const token = { host: "mcp.example.com", path: "/oauth/token" };
+  world.putEvents(node, [Object.assign({ t: "token_exchange", time_ms: now - 6000, record_id: "r" }, token, stated)], now - 6000);
+  world.putEvents(node, [request(now - 5000, at), request(now - 4000, at)], now - 4000);
+  world.putEvents(node, [Object.assign({ t: "token_refresh", time_ms: now - 3000, record_id: "r" }, token, stated)], now - 3000);
+  world.putEvents(node, [Object.assign({ t: "token_merge", time_ms: now - 2000, record_id: "r", previous_record_id: "q", host: "mcp.example.com" }, stated)], now - 2000);
+  world.putEvents(node, [Object.assign({ t: "token_revoke", time_ms: now - 1000, record_id: "r", host: "mcp.example.com", path: "", sent: false }, stated)], now - 1000);
   const groups = groupsOf(await device.run("read_log", { limit: 50 }));
-  assert.deepEqual(groups.map((group) => group.kind), ["disconnected", "signed_in", "request", "connected"]);
+  assert.deepEqual(groups.map((group) => group.kind), ["disconnected", "signed_in", "signed_in", "request", "connected"]);
+  const [revoked, merged, refreshed, requests, connected] = groups;
   // The requests are one row of the provider: the rows are grouped by its name, as every provider.
-  const requests = groups[2];
   assert.equal(requests.count, 2);
   assert.deepEqual([requests.provider, requests.service], [hidden, hidden]);
   assert.deepEqual([requests.provider_name, requests.service_name, requests.icon_image], ["mcp.example.com", "mcp.example.com", ""]);
   assert.equal(requests.requests[0].target, "mcp.example.com/mcp");
-  assert.equal(groups[3].provider_name, "mcp.example.com");
-  // An event without a host shows the name of the provider as it is.
-  assert.deepEqual([groups[1].provider_name, groups[0].provider_name], [hidden, hidden]);
+  // Every row of the provider names the host, and a token event that sent a request lists the
+  // address the token went to: the token address at the exchange and at the refresh.
+  assert.deepEqual(groups.map((group) => group.provider_name), Array(5).fill("mcp.example.com"));
+  for (const row of [connected, refreshed]) {
+    assert.deepEqual(row.requests.map((one) => [one.method, one.target]), [["POST", "mcp.example.com/oauth/token"]]);
+  }
+  // A merge and a revocation that sent no request list no request.
+  assert.deepEqual([merged.requests, revoked.requests], [[], []]);
+});
+
+test("a token event lists its request only for the provider of a hidden definition", async () => {
+  const world = new World();
+  const { device, node } = reader(world);
+  const now = world.clock.now;
+  const hidden = "hidden_" + "5c".repeat(32);
+  const revoke = { t: "token_revoke", time_ms: now - 3000, record_id: "r", host: "mcp.example.com", path: "/oauth/revoke", sent: true };
+  const refresh = { t: "token_refresh", time_ms: now - 2000, record_id: "r", host: "slack.com", path: "/api/oauth.v2.access" };
+  // A name that only begins like the name of a hidden definition is a name as every other.
+  const near = { t: "token_refresh", time_ms: now - 1000, record_id: "r", host: "mcp.example.com", path: "/oauth/token" };
+  world.putEvents(node, [Object.assign({ provider: hidden }, revoke)], now - 3000);
+  world.putEvents(node, [Object.assign({ provider: "slack" }, refresh)], now - 2000);
+  world.putEvents(node, [Object.assign({ provider: "hidden_slack" }, near)], now - 1000);
+  const [named, full, revoked] = groupsOf(await device.run("read_log", { limit: 50 }));
+  assert.deepEqual(revoked.requests.map((one) => [one.method, one.target]), [["POST", "mcp.example.com/oauth/revoke"]]);
+  assert.deepEqual([full.provider_name, full.requests], ["Slack", []]);
+  assert.deepEqual([named.provider_name, named.requests], ["hidden_slack", []]);
 });
 
 test("an event of a provider outside the tables shows the name of the provider and no image", async () => {

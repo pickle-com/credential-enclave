@@ -15,8 +15,8 @@
 //! | --- | --- |
 //! | `node` | verifies a node from its verification material, as a device and another node do before they hand it a key: the attestation document, the proof of its node release, the operator signature, and the env and the log store it writes its records to |
 //! | `proof` | verifies the proof of a release and writes its release statement. With `--file` the SHA-256 of that file is the one the statement states. With `--operator-signature` and `--env` the operator signature approves that release for that env |
-//! | `definitions` | judges whether a definition file keeps the rules of the provider definitions. With `--opening`, judges whether each opening gives the name and the commitment of a hidden definition of the file, and writes the definition a node makes of it |
-//! | `hidden` | judges whether the opening of a hidden definition keeps the rules of openings, and writes the name and the commitment a definition file states it by and the definition a node makes of it |
+//! | `definitions` | judges whether a definition file keeps the rules of the provider definitions. With `--opening`, judges whether each opening gives the name of a hidden definition of the file, and writes the definition a node makes of it |
+//! | `hidden` | judges whether the opening of a hidden definition keeps the rules of openings, and writes the name a definition file states it by (the hash of the bytes of the opening) and the definition a node makes of it |
 //! | `statement` | judges whether the release statement of a proof is the `statement.json` of a build of your own: the same release, the same commit and the same measurement |
 //!
 //! The tool calls the functions of the `protocol` crate a node calls, with the trust that is

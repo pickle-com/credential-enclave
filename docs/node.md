@@ -219,13 +219,16 @@ definitions name as public (the granted scope, the lifetime of the access token 
 The tokens themselves are in `record`, encrypted.
 
 `openings` of `POST /v4/definitions` is optional: at most 64 openings of hidden definitions of
-that release ([protocol.md](protocol.md)). A node judges each opening by the release: the
-opening keeps the rules of openings, it gives the name of a hidden definition of the release
-and the commitment the release states under that name, and the definition the node makes of it
-keeps the rules of a definition stated in full. The node keeps the definitions it made with the
-release, beside the ones it opened for that release before, and `opened` names the hidden
-definitions of the release it holds a definition of. When one opening of a request does not
-pass, the call is `not_allowed` and the node keeps none of the openings of that request.
+that release ([protocol.md](protocol.md)), each the bytes of an opening in base64url. A request
+without the key, or with `null` there, carries none, and a value that is no such list is
+`invalid_request`. A node judges each opening by the release: the opening keeps the rules of
+openings, its hash is the name of a hidden definition of the release, and the definition the
+node makes of it keeps the rules of a definition stated in full. The node keeps the definitions
+it made with the release, beside the ones it opened for that release before, and `opened` names
+the hidden definitions of the release it holds a definition of. When one opening of a request
+does not pass, the call is `not_allowed` and the node keeps none of the openings of that
+request. The record of a token a node receives under a hidden definition names the kind
+`oauth_hidden`, and the event of that token exchange holds the opening.
 `providers` names the definitions of both forms. A call that needs the definition of a hidden
 definition the node did not open answers `definitions_unknown`, as a call that names a release
 the node does not hold does, before it stores a record or sends a request: the caller gives the

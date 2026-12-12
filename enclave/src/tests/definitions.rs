@@ -1,9 +1,9 @@
-//! The hidden definitions: a definition release states a definition by the commitment of an
-//! opening, the node uses it only with the opening that gives the name and the commitment the
-//! release states, and a token of it goes to the one host of that opening.
+//! The hidden definitions: a definition release states a definition by the name of an opening
+//! (the hash of its bytes), the node uses it only with the opening of that name, a token of it
+//! goes to the one host of that opening, and its record has a kind of its own.
 
-use credential_enclave_protocol::definitions::{commitment, Opening};
-use credential_enclave_protocol::encoding::{b64u, hex, Signed};
+use credential_enclave_protocol::definitions::{hidden_name, Opening};
+use credential_enclave_protocol::encoding::{b64u, Signed};
 use credential_enclave_protocol::record::Kind;
 use credential_enclave_protocol::statement::open_oauth_begin;
 use serde_json::{json, Value};
@@ -35,19 +35,18 @@ fn opening(paths: &[&str]) -> Vec<u8> {
 }
 
 /// The definition file of the tests with hidden definitions beside its definitions: the name
-/// and the commitment of each.
-fn file(hidden: &[(&str, &str)]) -> Vec<u8> {
+/// of each.
+fn file(hidden: &[&str]) -> Vec<u8> {
     let mut file: Value = serde_json::from_slice(definitions_bytes()).unwrap();
-    for (name, commitment) in hidden {
-        file[*name] = json!({"commitment": commitment});
+    for name in hidden {
+        file[*name] = json!({});
     }
     serde_json::to_vec(&file).unwrap()
 }
 
 /// The definition file that states the hidden definition of an opening.
 fn file_of(opening: &[u8]) -> Vec<u8> {
-    let opened = Opening::read(opening).unwrap();
-    file(&[(opened.name(), &hex(opened.commitment()))])
+    file(&[&hidden_name(opening)])
 }
 
 fn name_of(opening: &[u8]) -> String {
@@ -129,7 +128,7 @@ async fn every_event_of_the_provider_of_a_hidden_definition_names_its_host() {
     let record_of = |id: u8, token: Value| {
         device.record(
             id,
-            Kind::Oauth,
+            Kind::OauthHidden,
             &name,
             &json!({"token": token, "obtained_ms": 5}),
         )
@@ -220,7 +219,7 @@ async fn a_hidden_definition_is_used_only_with_its_opening_and_its_token_goes_to
     );
     let record = device.record(
         1,
-        Kind::Oauth,
+        Kind::OauthHidden,
         &name,
         &json!({"token": {"access_token": ACCESS}, "obtained_ms": 1}),
     );
@@ -313,9 +312,16 @@ async fn a_hidden_definition_is_used_only_with_its_opening_and_its_token_goes_to
     );
     let record = response["record"].clone();
     assert_eq!(record["provider"], json!(name));
+    // The record of a hidden definition has the kind of its own: a node release that does not
+    // know hidden definitions opens no record of that kind.
+    assert_eq!(record["kind"], json!("oauth_hidden"));
     assert_eq!(device.open(&record)["token"]["access_token"], ACCESS);
-    // The record of the log names the hidden definition and the address the node wrote to.
+    // The record of the log names the hidden definition and the address the node wrote to,
+    // and it holds the opening: its hash is the name, so the user of the connection can show
+    // anyone what the definition the release states by that name is.
     let exchange = device.last_event(&harness);
+    assert_eq!(exchange["opening"], json!(b64u(&opening)));
+    assert_eq!(hidden_name(&opening), name);
     assert_eq!(
         (
             &exchange["t"],
@@ -431,17 +437,16 @@ async fn a_hidden_definition_is_used_only_with_its_opening_and_its_token_goes_to
 async fn an_opening_the_release_does_not_state_is_refused_and_none_of_its_request_is_kept() {
     let harness = Harness::start().await;
     let opening = opening(&["/mcp"]);
-    let opened = Opening::read(&opening).unwrap();
-    let name = opened.name().to_string();
+    let name = name_of(&opening);
     let file = file_of(&opening);
     let refused = |answer: Answer| (answer.status, answer.code());
     let not_allowed = (403, "not_allowed".to_string());
 
-    // Another path of the same host under the same salt gives the name of the release and
-    // another commitment. The request is refused, and the opening that would pass is not
+    // Another path of the same host under the same salt is another opening, of a name the
+    // release does not state. The request is refused, and the opening that would pass is not
     // kept either.
     let widened = self::opening(&["/mcp", "/admin"]);
-    assert_eq!(name_of(&widened), name);
+    assert_ne!(name_of(&widened), name);
     assert_eq!(
         refused(define(&harness, &file, &[&opening, &widened]).await),
         not_allowed
@@ -456,28 +461,25 @@ async fn an_opening_the_release_does_not_state_is_refused_and_none_of_its_reques
 
     // An opening of another host gives a name the release does not state.
     let moved = opening_of("other.hidden.example", &["/mcp"]);
-    let moved_opened = Opening::read(&moved).unwrap();
     assert_eq!(
         refused(define(&harness, &file, &[&moved]).await),
         not_allowed
     );
-    // A release that states the commitment of an opening under the name of another host
-    // opens with neither opening: the name is the one the opening gives.
-    let renamed = self::file(&[(moved_opened.name(), &hex(opened.commitment()))]);
+    // A release that states the name of another opening opens with that opening and not with
+    // this one.
+    let renamed = file_of(&moved);
     assert_eq!(
         refused(define(&harness, &renamed, &[&opening]).await),
         not_allowed
     );
-    assert_eq!(
-        refused(define(&harness, &renamed, &[&moved]).await),
-        not_allowed
-    );
+    let answer = define(&harness, &renamed, &[&moved]).await;
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    assert_eq!(answer.json()["opened"], json!([name_of(&moved)]));
     // An opening whose token address a request with a token could reach breaks a rule of
-    // openings: it opens nothing, whatever the release states for it.
+    // openings: it opens nothing, though the release states its name.
     let reaching = self::opening(&["/mcp", "/oauth/token"]);
-    let stated = self::file(&[(&name, &hex(&commitment(&reaching)))]);
     assert_eq!(
-        refused(define(&harness, &stated, &[&reaching]).await),
+        refused(define(&harness, &file_of(&reaching), &[&reaching]).await),
         not_allowed
     );
 
@@ -508,14 +510,14 @@ async fn an_opening_the_release_does_not_state_is_refused_and_none_of_its_reques
 }
 
 #[tokio::test]
-async fn a_name_is_one_host_in_every_release_and_each_release_opens_with_its_own_opening() {
+async fn a_token_is_used_under_the_opening_it_was_issued_under_and_under_no_other() {
     let (harness, device) = node().await;
-    // Two releases state the hidden definition of one host under one name: the second one
-    // with one more path, so with another commitment.
+    // Two releases state the hidden definition of one host under one salt: the second one
+    // with one more path. The openings differ, so their names do.
     let first = opening(&["/mcp"]);
     let second = opening(&["/mcp", "/mcp/v2"]);
     let name = name_of(&first);
-    assert_eq!(name_of(&second), name);
+    assert_ne!(name_of(&second), name);
     let first_file = file_of(&first);
     let second_file = file_of(&second);
     let first_release = defined(&harness, &first_file, &[&first]).await;
@@ -525,11 +527,12 @@ async fn a_name_is_one_host_in_every_release_and_each_release_opens_with_its_own
     let answer = define(&harness, &first_file, &[&second]).await;
     assert_eq!(answer.code(), "not_allowed");
 
-    // A record of that name is used with either release, on the host of the name, and each
-    // release takes the token to the paths of its own opening.
+    // A record of the first opening is used with the release that states that opening, at the
+    // paths of that opening. The release of the changed opening has no definition for it:
+    // the user makes the connection to the changed definition anew.
     let record = device.record(
         1,
-        Kind::Oauth,
+        Kind::OauthHidden,
         &name,
         &json!({"token": {"access_token": ACCESS}, "obtained_ms": 1}),
     );
@@ -542,8 +545,20 @@ async fn a_name_is_one_host_in_every_release_and_each_release_opens_with_its_own
     };
     assert_eq!(call(&first_release, "/mcp").await.status, 200);
     assert_eq!(call(&first_release, "/mcp/v2").await.code(), "not_allowed");
-    assert_eq!(call(&second_release, "/mcp").await.status, 200);
-    assert_eq!(call(&second_release, "/mcp/v2").await.status, 200);
+    assert_eq!(
+        call(&second_release, "/mcp").await.code(),
+        "provider_unknown"
+    );
+    assert_eq!(
+        call(&second_release, "/mcp/v2").await.code(),
+        "provider_unknown"
+    );
+    // A release that states both openings keeps the two apart: the record of the first one
+    // does not reach the path of the second one.
+    let both = self::file(&[&name, &name_of(&second)]);
+    let both_release = defined(&harness, &both, &[&first, &second]).await;
+    assert_eq!(call(&both_release, "/mcp").await.status, 200);
+    assert_eq!(call(&both_release, "/mcp/v2").await.code(), "not_allowed");
     assert!(harness
         .stand_in
         .requests()
@@ -557,6 +572,38 @@ async fn a_name_is_one_host_in_every_release_and_each_release_opens_with_its_own
     let answer = define(&harness, &first_file, &[]).await;
     assert_eq!(answer.json()["opened"], json!([name]));
     assert_eq!(call(&first_release, "/mcp").await.status, 200);
+}
+
+#[tokio::test]
+async fn a_record_of_a_hidden_definition_is_opened_only_under_its_own_kind() {
+    let (harness, device) = node().await;
+    let opening = opening(&["/mcp"]);
+    let name = name_of(&opening);
+    let release = defined(&harness, &file_of(&opening), &[&opening]).await;
+    let token = json!({"token": {"access_token": ACCESS}, "obtained_ms": 1});
+    let forward = |record: Value| {
+        let meta = meta(&device, &release, &record, &format!("https://{HOST}/mcp"));
+        async { harness.frame("/v4/forward", meta, b"{}").await }
+    };
+    let record = device.record(1, Kind::OauthHidden, &name, &token);
+    assert_eq!(forward(record.clone()).await.status, 200);
+    // The outside of a record that names the hidden definition under the kind of a definition
+    // stated in full, and the other way round, is refused before the record is opened. Such a
+    // record is one no node makes.
+    let mut as_full = record.clone();
+    as_full["kind"] = json!("oauth");
+    let mut renamed = record.clone();
+    renamed["provider"] = json!("github");
+    let mut as_hidden = device.record(2, Kind::Oauth, "github", &token);
+    as_hidden["kind"] = json!("oauth_hidden");
+    for changed in [as_full, renamed, as_hidden] {
+        let answer = forward(changed).await;
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (422, "record_invalid")
+        );
+    }
+    assert_eq!(harness.stand_in.requests().len(), 1);
 }
 
 #[tokio::test]
@@ -584,12 +631,11 @@ async fn an_authorization_in_progress_completes_by_the_definition_it_began_with(
     // authorization began with: a call that names it is told to give it again.
     for index in 0..8 {
         let other = name_of(&opening_of(&format!("h{index}.hidden.example"), &["/mcp"]));
-        let commitment = format!("{index:064x}");
-        defined(&harness, &file(&[(&other, &commitment)]), &[]).await;
+        defined(&harness, &file(&[&other]), &[]).await;
     }
     let record = device.record(
         1,
-        Kind::Oauth,
+        Kind::OauthHidden,
         &name,
         &json!({"token": {"access_token": ACCESS}, "obtained_ms": 1}),
     );
@@ -614,6 +660,7 @@ async fn an_authorization_in_progress_completes_by_the_definition_it_began_with(
         .await;
     assert_eq!(answer.status, 200, "{}", answer.json());
     assert_eq!(answer.json()["record"]["provider"], json!(name));
+    assert_eq!(answer.json()["record"]["kind"], json!("oauth_hidden"));
     let sent = harness.stand_in.requests();
     assert_eq!(sent.len(), 1);
     assert_eq!(

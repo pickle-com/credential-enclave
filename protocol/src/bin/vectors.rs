@@ -2409,9 +2409,8 @@ fn one_time_section() -> Value {
     json!({ "cases": cases, "transferred": held })
 }
 
-/// The hidden definitions: the name and the commitment an opening gives, and the definition a
-/// node makes of it. The backend computes the name and the commitment of the openings it
-/// carries, and a node computes all three.
+/// The hidden definitions: the name an opening gives, and the definition a node makes of it.
+/// The backend computes the name of the openings it carries, and a node computes both.
 fn hidden_definition_section() -> Value {
     let opened = |name: &str, opening: Value| {
         let bytes = to_json(&opening);
@@ -2420,7 +2419,6 @@ fn hidden_definition_section() -> Value {
             "name": name,
             "opening_text": text(&bytes),
             "definition_name": opened.name(),
-            "commitment": hex(opened.commitment()),
             "definition": opened.stated_in_full(),
         })
     };
@@ -2447,8 +2445,7 @@ fn hidden_definition_section() -> Value {
         opening
     };
     json!({
-        "commitment_context_text": purpose::DEFINITION_COMMITMENT,
-        "name_context_text": purpose::DEFINITION_HOST,
+        "name_context_text": purpose::DEFINITION_COMMITMENT,
         "cases": [
             opened("a client without a secret, one path and a resource", opening.clone()),
             opened(
@@ -2462,10 +2459,16 @@ fn hidden_definition_section() -> Value {
                 }),
             ),
             opened(
-                "another host under the same salt: another name",
+                "another host under the same salt",
                 changed(|opening| {
                     opening["host"] = json!("mcp.other.example");
                     opening["resource"] = json!("https://mcp.other.example/mcp");
+                }),
+            ),
+            opened(
+                "another path of the same host under the same salt: another name",
+                changed(|opening| {
+                    opening["paths"] = json!(["/mcp", "/mcp/v2"]);
                 }),
             ),
         ],
@@ -2484,8 +2487,21 @@ fn hidden_definition_section() -> Value {
             refused("a host with a port", changed(|opening| {
                 opening["host"] = json!("mcp.provider.example:8443");
             })),
+            refused("a host of one label", changed(|opening| {
+                opening["host"] = json!("provider");
+                opening["resource"] = json!("https://provider/mcp");
+            })),
             refused("a token path that is a path a token goes to", changed(|opening| {
                 opening["token"] = json!("/mcp");
+            })),
+            refused("a path a server may read as the token path", changed(|opening| {
+                opening["paths"] = json!(["/mcp", "/OAuth/Token;v=1/"]);
+            })),
+            refused("a path with a blank", changed(|opening| {
+                opening["paths"] = json!(["/mcp", "/a b"]);
+            })),
+            refused("a path with a dot segment", changed(|opening| {
+                opening["paths"] = json!(["/mcp", "/a/../b"]);
             })),
             refused("a resource of another host", changed(|opening| {
                 opening["resource"] = json!("https://mcp.other.example/mcp");

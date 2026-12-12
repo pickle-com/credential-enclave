@@ -139,18 +139,25 @@ The proof rests on the following, and on nothing else:
 
 A definition release states a provider definition in one of two forms. A definition **stated
 in full** is in `definitions/definitions.json` as it is, and anyone reads where a token of that
-provider can go. A **hidden definition** is in the file as a name and a commitment,
-`"hidden_<64 hexadecimal characters>": {"commitment": "<64 hexadecimal characters>"}`: the file
-shows neither the name of the provider nor the host of its server. The operator states a
-provider this way when the provider does not accept that the address of its server is
-published here, the development server of a company that prepares a connection for instance.
+provider can go. A **hidden definition** is in the file as a name alone,
+`"hidden_<64 hexadecimal characters>": {}`: the file shows neither the name of the provider nor
+the host of its server. The operator states a provider this way when the provider does not
+accept that the address of its server is published here, the development server of a company
+that prepares a connection for instance.
 
-The commitment is the SHA-256 of an **opening**: a salt, one host, the paths of the
-authorization, token and revocation addresses on that host, and the paths of that host a
-request with a token can go to. The operator domain carries the opening to a node, and a node
-uses a hidden definition only when the opening gives the commitment the definition release
-states and the name the release states it under. The release is in the public ledger, so the
-operator cannot change a hidden definition without a release everyone sees.
+The name is the hash of an **opening**: a salt, one host, the paths of the authorization, token
+and revocation addresses on that host, the paths of that host a request with a token can go to,
+whether the client the operator registered there has a secret and how it states itself, and
+the resource an authorization names.
+
+```text
+name = "hidden_" + hex(SHA-256(UTF-8("pickle.secure.v4.definition-commitment\n") || the bytes of the opening))
+```
+
+The operator domain carries the opening to a node, and a node uses a hidden definition only
+with the opening whose hash is the name the definition release states. The release is in the
+public ledger, so the operator cannot change a hidden definition without a release everyone
+sees.
 
 Nobody outside the operator reads a hidden definition. So what a reader checks in a definition
 stated in full is what the node program leaves a hidden one no choice in, and the source shows
@@ -160,19 +167,34 @@ it (`protocol/src/definitions.rs`, [the formats](docs/protocol.md)):
   token that was issued under a hidden definition goes to the host that issued it and to no
   other host. A definition that takes the token of one provider to the server of another cannot
   be written as a hidden definition.
-- **Nothing else to choose.** The authorization uses PKCE. The parameters of the authorization
-  and token requests, the header a token travels in and the values of a token response that
-  leave the node are fixed by the node program and not by the opening.
-- **The name is the host.** The name of a hidden definition is the SHA-256 of the salt and the
-  host. A credential record is bound to the name of its provider, so no later definition
-  release can state a definition of another host under the name a record is bound to. A hidden
-  definition whose paths changed keeps its name. A hidden definition of another host has
-  another name, and a connection made under the first name is not used with it.
+- **What an opening chooses, and nothing else.** The host, the paths on it, whether the client
+  has a secret and how it states itself at the token address and the revocation address, and
+  the resource. The authorization uses PKCE. The other parameters of the authorization and
+  token requests, the header a token travels in and the values of a token response that leave
+  the node are fixed by the node program and not by the opening.
+- **The name is the whole opening.** A credential record is bound to the name of its provider,
+  and the name of a hidden definition is the hash of every byte of its opening. So a token
+  that was issued under an opening is used under that opening and under no other: an opening
+  that differs in one path is another definition under another name, and the user makes the
+  connection to it anew. No later definition release can move where a token of an existing
+  connection goes.
+- **A record kind of its own.** The record of a token of a hidden definition names the kind
+  `oauth_hidden`, and a record names that kind exactly when its provider is the name of a
+  hidden definition. A node release from before hidden definitions does not know that kind and
+  opens no such record, whatever a definition file it takes states under that name.
 
 The host of a hidden definition is hidden from the readers of this repository and not from the
-user who connects that provider. The authorization address a node signs, which the app opens,
-is an address of that host, and every request a node sends with the token is in that user's
-credential log with its host and its path.
+user who connects that provider:
+
+- Every event of that provider in the user's credential log names the host, and the access log
+  shows it as the name of the provider. A request with the token is there with its host and
+  its path, and so is the address a token exchange, a refresh and a revocation went to.
+- The record of the connection (the token exchange) holds the opening itself. Its hash is the
+  name this repository states, so the user of a connection can show anyone what the hidden
+  definition of that name is, with nothing but the opening and the public definition file.
+
+What a hidden definition does not show to anyone but that user is stated under
+[What it does not guarantee](#what-it-does-not-guarantee).
 
 The operator can publish the opening of a hidden definition (`definitions/openings/`). From
 then on anyone reads that definition as one that is stated in full: see
@@ -212,22 +234,29 @@ A guarantee can be checked only when its end is stated. This is where this one e
   new one, or opens access that lasts outside the node (sharing a resource, a mail forwarding
   rule). A request to such an API is in the credential log with its address.
 - **Whose server a hidden definition names.** Whoever sees the host of a hidden definition can
-  check whose server it is: the user who connects that provider sees the host in the address
-  the app opens for the authorization and in the access log, and nobody else outside the
-  operator sees it before the opening is published. So when the operator states a server of its
-  own as the host of a hidden definition, that shows on the screen of the user who connected it
-  and not in this repository, where a definition stated in full shows the same thing to
-  everyone. Such a server knows the tokens it issued to the node, and can hold tokens the
-  provider issued to it outside the node. Hiding a host and letting everyone check who owns it
-  cannot both be done, so this difference stays. The same holds for what the provider of a
-  hidden definition does, such as whether it turns the result of an authorization into a token
-  only for the node that began it: whoever sees the host can check it.
+  check whose server it is: the user who connects that provider reads the host in the
+  credential log, where every event of that provider names it and the record of the connection
+  holds the opening, and nobody else outside the operator sees it before the opening is
+  published or a user who holds it shows it. So when the operator states a server of its own as
+  the host of a hidden definition, or a host a definition stated in full also names with other
+  paths, that shows in the credential log of the user who connected it and not in this
+  repository, where a definition stated in full shows the same thing to everyone. The node
+  program does not judge whose host it is. Such a server knows the tokens it issued to the
+  node, and can hold tokens the provider issued to it outside the node. Hiding a host and
+  letting everyone check who owns it cannot both be done, so this difference stays. The same
+  holds for what the provider of a hidden definition does, such as whether it turns the result
+  of an authorization into a token only for the node that began it: whoever sees the host can
+  check it.
+- **What the authentication window shows.** The app opens the authorization address a node
+  signed in the authentication window of the system. That window shows the page the address
+  leads to, which may be another page than the one of the host of the definition. Where a node
+  sent a token is read in the credential log and not in that window.
 - **What else a hidden definition shows and does not tell apart.** How many hidden definitions
-  a definition release states, and when one was added, changed or removed, is read in this
-  repository: every definition release has its record in the public ledger. And where one host
-  serves services of different owners under different paths, a hidden definition does not tell
-  those owners apart: what it binds is the host a token goes to. The path of every request is
-  in the credential log.
+  a definition release states, and when one was added or removed, is read in this repository:
+  every definition release has its record in the public ledger. And where one host serves
+  services of different owners under different paths, a hidden definition does not tell those
+  owners apart: the operator chooses the paths of an opening, and they stay as they are for a
+  connection once it is made. The path of every request is in the credential log.
 
 ## Verify it yourself
 
@@ -280,13 +309,13 @@ also verifies the approval of that release for that environment.
 
 **A hidden definition.** With an opening, of a provider whose opening the operator published
 (`definitions/openings/{name}.json`) or one you hold, the tool judges the opening as a node
-does: the opening gives the name and the commitment the definition file states, and the
-definition a node makes of it keeps the rules. It prints that definition, with the host and the
-paths a token can go to.
+does: the hash of the opening is a name the definition file states, and the definition a node
+makes of it keeps the rules. It prints that definition, with the host and the paths a token can
+go to.
 
 ```sh
 target/release/credential-enclave-verify definitions definitions.json --opening opening.json
-# the name and the commitment of an opening, without a definition file
+# the name of an opening, without a definition file
 target/release/credential-enclave-verify hidden opening.json
 ```
 

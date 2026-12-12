@@ -171,23 +171,21 @@ fn an_opening_is_judged_by_the_rules_of_openings_and_by_the_file_that_states_it(
     );
     let stated: Value = serde_json::from_slice(&std::fs::read(committed).unwrap()).unwrap();
     let cases = hidden["cases"].as_array().unwrap();
-    // The opening a file states for a name: two cases of one host under one salt have one
-    // name, and a file states one commitment for it.
+    // The opening a file states by a name: every case is another opening, so it has another
+    // name.
     let mut openings = std::collections::BTreeMap::new();
     let mut every = stated.clone();
     for (index, case) in cases.iter().enumerate() {
         let name = case["definition_name"].as_str().unwrap();
-        let commitment = case["commitment"].as_str().unwrap();
         let opening = file(
             &format!("opening-{index}.json"),
             case["opening_text"].as_str().unwrap().as_bytes(),
         );
-        // The opening by itself: the name and the commitment a definition file states it by,
-        // and the definition a node makes of it.
+        // The opening by itself: the name a definition file states it by, and the definition
+        // a node makes of it.
         let (status, output, _) = run(&["hidden", &opening]);
         assert_eq!(status, 0, "{output}");
         assert_eq!(reported(&output, "name"), Some(name));
-        assert_eq!(reported(&output, "commitment"), Some(commitment));
         let made: Value = serde_json::from_str(reported(&output, "definition").unwrap()).unwrap();
         assert_eq!(made, case["definition"]);
         assert!(
@@ -197,8 +195,8 @@ fn an_opening_is_judged_by_the_rules_of_openings_and_by_the_file_that_states_it(
         // A file that states the hidden definition takes the opening, and the committed file,
         // which does not state it, does not.
         let mut stating = stated.clone();
-        stating[name] = json!({"commitment": commitment});
-        every[name] = json!({"commitment": commitment});
+        stating[name] = json!({});
+        every[name] = json!({});
         let stating = file(
             &format!("stating-{index}.json"),
             stating.to_string().as_bytes(),
@@ -206,15 +204,15 @@ fn an_opening_is_judged_by_the_rules_of_openings_and_by_the_file_that_states_it(
         let (status, output, _) = run(&["definitions", &stating, "--opening", &opening]);
         assert_eq!(status, 0, "{output}");
         assert_eq!(reported(&output, "name"), Some(name));
-        assert!(output.ends_with(
-            "every opening gives the name and the commitment of a hidden definition of the file\n"
-        ));
+        assert!(
+            output.ends_with("every opening gives the name of a hidden definition of the file\n")
+        );
         let (status, output, error) = run(&["definitions", committed, "--opening", &opening]);
         assert_eq!((status, output.as_str()), (1, ""));
         assert!(error.starts_with("not verified: "), "{error}");
-        // A file that states another commitment under that name does not take it either.
+        // A file that states a hidden definition of another name does not take it either.
         let mut other = stated.clone();
-        other[name] = json!({"commitment": "0".repeat(64)});
+        other[format!("hidden_{}", "0".repeat(64))] = json!({});
         let other = file(&format!("other-{index}.json"), other.to_string().as_bytes());
         let (status, output, _) = run(&["definitions", &other, "--opening", &opening]);
         assert_eq!((status, output.as_str()), (1, ""));
@@ -231,11 +229,11 @@ fn an_opening_is_judged_by_the_rules_of_openings_and_by_the_file_that_states_it(
     assert_eq!(
         output
             .lines()
-            .filter(|line| line.starts_with("commitment"))
+            .filter(|line| line.starts_with("name"))
             .count(),
         openings.len()
     );
-    assert!(openings.len() > 1 && openings.len() < cases.len());
+    assert_eq!(openings.len(), cases.len());
 
     // An opening that breaks a rule gives no name and no definition.
     for (index, case) in hidden["refused"].as_array().unwrap().iter().enumerate() {

@@ -64,17 +64,34 @@ function serviceName(service) {
   return entry === undefined ? providerName(service) : entry.name;
 }
 
-// The beginning of the name of the provider of a hidden definition. A definition release states
-// such a definition by a commitment and not by its text, and its name is a value computed from its
-// host, so this source holds no display name for it.
-const HIDDEN_PREFIX = "hidden_";
+// The name of the provider of a hidden definition: hidden_ and 64 hexadecimal characters in lower
+// case. A definition release states such a definition by that name, the hash of its opening, and
+// not by its text, so this source holds no display name for it.
+const HIDDEN_NAME = /^hidden_[0-9a-f]{64}$/;
+
+function isHiddenName(id) {
+  return HIDDEN_NAME.test(id);
+}
 
 /** The name a row shows for the id of a provider or of a service. For the provider of a hidden
  *  definition it is the host the node wrote into the event: every address of such a definition is
  *  on that one host. An event of such a provider without a host shows the id, as every provider
  *  outside the tables does. named gives the name of every other id. */
 function shownName(id, host, named) {
-  return id.indexOf(HIDDEN_PREFIX) === 0 && host !== "" ? host : named(id);
+  return isHiddenName(id) && host !== "" ? host : named(id);
+}
+
+/** The request of a token event of the provider of a hidden definition: the address the node
+ *  sent the token to, which its event names (the token address at an exchange and a refresh, the
+ *  revocation address at a revocation that sent a request). The row of such an event lists it as
+ *  its one request, so the user reads where a token of that provider went in the detail of every
+ *  row, though no file anyone else reads states that address. An event that sent no request (a
+ *  merge, a revocation of a definition without a revocation address) lists none. */
+function hiddenTokenRequest(item, event, sent) {
+  if (!sent || !isHiddenName(item.provider) || item.host === "") return;
+  item.method = "POST";
+  item.target = item.host + textOf(event.path);
+  item.request = true;
 }
 
 // The kinds of the text the caller (the operator domain) declared. The definition chooses its
@@ -203,8 +220,9 @@ function noteUnused(place, events) {
 }
 
 /** An item: what one row shows before the rows of a page are grouped. host is the host of the
- *  event, for the events that have one; method and target describe the one request of a request
- *  item; merge names the items that are one row (the discards of one value several nodes wrote). */
+ *  event, for the events that have one; method and target describe the one request of an item
+ *  that lists one (a request item, and a token event of the provider of a hidden definition);
+ *  merge names the items that are one row (the discards of one value several nodes wrote). */
 function newItem(id, timeMs, kind) {
   return {
     id: id, time_ms: timeMs, kind: kind, action: "", provider: "", service: "", host: "", context: "", name: "",
@@ -247,10 +265,13 @@ function eventItem(id, timeMs, event) {
     item.request = true;
   } else if (kind === "token_exchange") {
     item.kind = "connected";
+    hiddenTokenRequest(item, event, true);
   } else if (kind === "token_revoke") {
     item.kind = "disconnected";
+    hiddenTokenRequest(item, event, event.sent === true);
   } else if (kind === "token_refresh" || kind === "token_merge") {
     item.kind = "signed_in";
+    hiddenTokenRequest(item, event, kind === "token_refresh");
   } else if (kind === "secret_release") {
     // A value that was handed out for the keypad of a call names the number of the call, and one
     // that was handed to a command of the user's shell names no place.

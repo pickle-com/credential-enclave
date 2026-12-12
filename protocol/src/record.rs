@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use crate::definitions::is_hidden_name;
 use crate::encoding::{b64u, b64u_decode};
 use crate::keys::{is_key_id, record_key};
 use crate::secret::Secret;
@@ -42,16 +43,24 @@ pub const MAIL_PROVIDER: &str = "naver_mail";
 ///
 /// | kind | provider | plaintext (UTF-8 JSON) | made by |
 /// | --- | --- | --- | --- |
-/// | `oauth` | the name of a provider definition | `{"token":{token object},"obtained_ms":n}`, with `"client_id"` for a provider whose definition has the client `dynamic` | a node, from a token response it received itself |
+/// | `oauth` | the name of a provider definition that is stated in full | `{"token":{token object},"obtained_ms":n}`, with `"client_id"` for a provider whose definition has the client `dynamic` | a node, from a token response it received itself |
+/// | `oauth_hidden` | the name of a hidden definition | as `oauth` | a node, from a token response it received itself under a hidden definition |
 /// | `oauth_imported` | the name of a provider definition | as `oauth` | no component makes a new record of this kind. A refresh writes one again under the same kind |
 /// | `app_password` | `naver_mail` | `{"username":"...","password":"..."}` | the secure program, or a node from a value the operator domain gave it |
 /// | `vault_password` | `vault` | `{"value":"..."}`, with `"source":"operator"` when a node made it | the secure program, or a node from a value the operator domain gave it |
 /// | `vault_totp` | `vault` | `{"value":"<the seed in base32>"}` | the secure program |
 /// | `vault_card` | `vault` | `{"number":"...","cvc":"..."}` | the secure program |
 /// | `vault_secret` | `vault` | the plaintext of a named secret ([`crate::vault`]) | the secure program, or a node from a value the operator domain gave it |
+///
+/// A record names the kind `oauth_hidden` exactly when its provider is the name of a hidden
+/// definition ([`crate::definitions::is_hidden_name`]): [`Record::check_form`] refuses a
+/// record that names one without the other, and [`Record::seal`] makes none. A node release
+/// that does not know hidden definitions does not know the kind, so it opens no record of a
+/// hidden definition, whatever definition a file it takes states under that name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Oauth,
+    OauthHidden,
     OauthImported,
     AppPassword,
     VaultPassword,
@@ -62,8 +71,9 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 8] = [
         Kind::Oauth,
+        Kind::OauthHidden,
         Kind::OauthImported,
         Kind::AppPassword,
         Kind::VaultPassword,
@@ -76,6 +86,7 @@ impl Kind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Kind::Oauth => "oauth",
+            Kind::OauthHidden => "oauth_hidden",
             Kind::OauthImported => "oauth_imported",
             Kind::AppPassword => "app_password",
             Kind::VaultPassword => "vault_password",
@@ -185,7 +196,8 @@ impl Record {
     /// 1. `v` is 1. Otherwise `unsupported_version`.
     /// 2. `id` is the base64url of 16 bytes, `nonce` the base64url of 12 bytes, `key_id` 16
     ///    lower-case hexadecimal characters, `custody` is `enclave`, and `user_id`, `kind` and
-    ///    `provider` keep the rule of the names. Otherwise `record_invalid`.
+    ///    `provider` keep the rule of the names. The kind is `oauth_hidden` exactly when the
+    ///    provider is the name of a hidden definition. Otherwise `record_invalid`.
     ///
     /// A node makes them before it looks for the delegation of the `key_id`, and compares
     /// `user_id` with the account of the call between the two.
@@ -200,6 +212,7 @@ impl Record {
             || !is_valid_name(&self.user_id)
             || !is_valid_name(&self.kind)
             || !is_valid_name(&self.provider)
+            || (self.kind == Kind::OauthHidden.as_str()) != is_hidden_name(&self.provider)
             || self.ct.len() > limits::RECORD_CT_CHARS
         {
             return Err(ProtocolError::RecordInvalid);
@@ -270,8 +283,9 @@ impl Record {
     ///
     /// A secret leaves a node by this function as the ciphertext of a record, encrypted under
     /// a key derived from the user key. A `user_id` or a provider that breaks the rule of the
-    /// names, a `key_id` of another form and a plaintext of more than 65,536 bytes are
-    /// `record_invalid`: no such record is made.
+    /// names, a `key_id` of another form, a plaintext of more than 65,536 bytes, and a kind
+    /// that is `oauth_hidden` without the name of a hidden definition as the provider (or the
+    /// other way round) are `record_invalid`: no such record is made.
     #[allow(clippy::too_many_arguments)]
     pub fn seal(
         user_key: &Secret<[u8; 32]>,
@@ -286,6 +300,7 @@ impl Record {
         if !is_valid_name(user_id)
             || !is_valid_name(provider)
             || !is_key_id(key_id)
+            || (kind == Kind::OauthHidden) != is_hidden_name(provider)
             || plaintext.expose_secret().len() > limits::RECORD_PLAINTEXT_BYTES
         {
             return Err(ProtocolError::RecordInvalid);
@@ -462,5 +477,53 @@ mod tests {
             assert_eq!(Kind::parse(kind.as_str()), Some(kind));
         }
         assert_eq!(Kind::parse("token"), None);
+    }
+
+    #[test]
+    fn a_record_names_the_kind_of_a_hidden_definition_exactly_under_the_name_of_one() {
+        let user_key = Secret::new([3u8; 32]);
+        let hidden = format!("hidden_{}", "5a".repeat(32));
+        let make = |kind: Kind, provider: &str| {
+            Record::seal(
+                &user_key,
+                &[1u8; 16],
+                &[2u8; 12],
+                "user-1",
+                "0123456789abcdef",
+                kind,
+                provider,
+                &Secret::new(b"{}".to_vec()),
+            )
+        };
+        // The kind and the name go together: a node makes no record with one of them alone.
+        let record = make(Kind::OauthHidden, &hidden).unwrap();
+        assert_eq!(record.kind, "oauth_hidden");
+        assert!(record.open(&user_key).is_ok());
+        assert!(make(Kind::Oauth, "google_workspace").is_ok());
+        for (kind, provider) in [
+            (Kind::Oauth, hidden.as_str()),
+            (Kind::OauthImported, hidden.as_str()),
+            (Kind::OauthHidden, "google_workspace"),
+            (Kind::OauthHidden, "hidden_google"),
+        ] {
+            assert_eq!(
+                make(kind, provider).map(|_| ()),
+                Err(ProtocolError::RecordInvalid),
+                "{} {provider}",
+                kind.as_str()
+            );
+        }
+        // And a record whose outside names one of them alone is refused before any key is
+        // used: the record of a hidden definition under the kind of a definition stated in
+        // full, and the other way round.
+        let mut as_full = record.clone();
+        as_full.kind = Kind::Oauth.as_str().to_string();
+        assert_eq!(as_full.check_form(), Err(ProtocolError::RecordInvalid));
+        let mut renamed = record.clone();
+        renamed.provider = "google_workspace".to_string();
+        assert_eq!(renamed.check_form(), Err(ProtocolError::RecordInvalid));
+        let mut as_hidden = make(Kind::Oauth, "google_workspace").unwrap();
+        as_hidden.kind = Kind::OauthHidden.as_str().to_string();
+        assert_eq!(as_hidden.check_form(), Err(ProtocolError::RecordInvalid));
     }
 }

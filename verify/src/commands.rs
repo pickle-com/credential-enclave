@@ -211,11 +211,11 @@ fn proof(
     })
 }
 
-/// The lines of an opening that was read: the name and the commitment it gives, its host, and
-/// the definition a node makes of it, as one line of JSON.
+/// The lines of an opening that was read: the name it gives (the hash of its bytes, by which a
+/// definition file states it), its host, and the definition a node makes of it, as one line of
+/// JSON.
 fn opened(report: &mut String, opening: &Opening) {
     line(report, "name", opening.name());
-    line(report, "commitment", &hex(opening.commitment()));
     line(report, "host", opening.host());
     line(report, "definition", &opening.stated_in_full().to_string());
 }
@@ -239,7 +239,7 @@ fn definitions(file: &str, openings: &[String]) -> Result<End, End> {
     if !openings.is_empty() {
         let _ = writeln!(
             report,
-            "every opening gives the name and the commitment of a hidden definition of the file"
+            "every opening gives the name of a hidden definition of the file"
         );
     }
     Ok(End {

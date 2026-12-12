@@ -153,7 +153,7 @@ pub fn definition_of<'a>(
     if let Some(definition) = release.definitions.get(provider) {
         return Ok(definition);
     }
-    if release.definitions.commitment(provider).is_none() {
+    if !release.definitions.states_hidden(provider) {
         return Err(ProtocolError::ProviderUnknown.into());
     }
     release.opened.get(provider).ok_or_else(|| {

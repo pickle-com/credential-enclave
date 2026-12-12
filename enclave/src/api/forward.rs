@@ -24,7 +24,7 @@ use axum::response::Response;
 use credential_enclave_protocol::definitions::{Definition, Inject, Target};
 use credential_enclave_protocol::encoding::hex;
 use credential_enclave_protocol::limits::BODY_BYTES;
-use credential_enclave_protocol::record::{Kind, Record};
+use credential_enclave_protocol::record::Record;
 use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::ProtocolError;
 use hyper::body::Bytes;
@@ -38,7 +38,9 @@ use super::{event, provider_of, record_of, respond_use, ApiError, FrameRequest, 
 use crate::egress::{self, EgressError, Exchange, OutboundBody, OutboundHeader, OutboundRequest};
 use crate::frame;
 use crate::limits::Reservation;
-use crate::oauth::{Credential, OauthPlaintext, OauthRecord, TOKEN_RECORD_SHARE_BYTES};
+use crate::oauth::{
+    Credential, OauthPlaintext, OauthRecord, TOKEN_KINDS, TOKEN_RECORD_SHARE_BYTES,
+};
 use crate::response_check::{self, check_memory_bound, CheckedResponse, StreamCheck};
 use crate::state::{DefinitionRelease, Node};
 
@@ -533,7 +535,7 @@ async fn forwarded(node: &Arc<Node>, request: Request) -> Result<Response, ApiEr
     )?;
     let checked = Checked::read(meta.value(), payload, definition)?;
     // 4 and 5
-    let (view, plaintext) = call.open(&record, &[Kind::Oauth, Kind::OauthImported])?;
+    let (view, plaintext) = call.open(&record, &TOKEN_KINDS)?;
     let kind = record.kind().ok_or(ProtocolError::RecordInvalid)?;
     let opened = OauthRecord::of(kind, plaintext).ok_or(ProtocolError::NotAllowed)?;
     // 6 to 9

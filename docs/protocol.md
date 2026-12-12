@@ -67,13 +67,20 @@ A plaintext is at most 65,536 bytes.
 
 | kind | provider | plaintext (UTF-8 JSON) | made by |
 | --- | --- | --- | --- |
-| `oauth` | the name of a provider definition | `{"token":{token object},"obtained_ms":n}`, with `"client_id"` for a provider whose definition has the client `dynamic` | a node, from a token response it received itself |
+| `oauth` | the name of a provider definition that is stated in full | `{"token":{token object},"obtained_ms":n}`, with `"client_id"` for a provider whose definition has the client `dynamic` | a node, from a token response it received itself |
+| `oauth_hidden` | the name of a hidden definition | as `oauth` | a node, from a token response it received itself under a hidden definition |
 | `oauth_imported` | the name of a provider definition | as `oauth` | no component makes a new record of this kind. A refresh writes one again under the same kind |
 | `app_password` | `naver_mail` | `{"username":"...","password":"..."}` | the secure program, or a node from a value the operator domain gave it |
 | `vault_password` | `vault` | `{"value":"..."}`, with `"source":"operator"` when a node made it | the secure program, or a node from a value the operator domain gave it |
 | `vault_totp` | `vault` | `{"value":"<the seed in base32>"}` | the secure program |
 | `vault_card` | `vault` | `{"number":"...","cvc":"..."}` | the secure program |
 | `vault_secret` | `vault` | the plaintext of a named secret (below) | the secure program, or a node from a value the operator domain gave it |
+
+A record names the kind `oauth_hidden` exactly when its provider is the name of a hidden
+definition (`hidden_` and 64 lower-case hexadecimal characters): a record that names one
+without the other is `record_invalid` before any key is used, and a node makes none. A node
+release from before hidden definitions does not know the kind, so it opens no record of a
+hidden definition.
 
 ## The binding and the log store of an env (`binding.rs`)
 
@@ -414,7 +421,7 @@ an event is one the node verified itself, so a reader of the log can show the tw
 | --- | --- | --- |
 | `setting` | the commands `set`, `off` and `renew` (a record of the family `s`) | `gen`, `state`, `days` (the values of the name), `cause` (`set`, `off` or `renew`) |
 | `provider_request` | `forward`, `forward/batch` | `provider`, `definitions` (the tag of the definition release the call used), `definitions_sha256`, `method`, `host`, `path`, `query`, `body_bytes`, `body_sha256` |
-| `token_exchange` | `oauth/complete` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the token address). `record_id` is the id of the record the node is about to make |
+| `token_exchange` | `oauth/complete` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the token address). `record_id` is the id of the record the node is about to make. For the provider of a hidden definition also `opening`: the bytes of the opening of that definition in base64url, whose hash is the name `provider` states |
 | `token_merge` | `oauth/merge` | `provider`, `definitions`, `definitions_sha256`, `previous_record_id`. For the provider of a hidden definition also `host`: the one host of that definition |
 | `token_refresh` | `refresh` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the token address) |
 | `token_revoke` | `revoke` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the revocation address), `sent` (whether the node sends a request to it). A provider without a revocation address has the empty string for both, but for the provider of a hidden definition `host` is the one host of that definition all the same |
@@ -536,9 +543,10 @@ tied to the measurement of a node.
   no object names a key twice, and the file is at most 262,144 bytes. The name of a provider
   keeps the rule of names and is not `naver_mail`, the name the node source uses for the mail
   service.
-- A member that holds the key `commitment` is a hidden definition (see below). Every other
-  member is a definition stated in full, its name does not begin with `hidden_`, and the rules
-  that follow are its rules.
+- A member whose name is `hidden_` and 64 lower-case hexadecimal characters is a hidden
+  definition, and its value is the empty object (see below). Every other member is a
+  definition stated in full, its name does not begin with `hidden_`, and the rules that follow
+  are its rules.
 - A definition holds no key the table does not name, in any of its objects.
 - The authorization address, the token address and the revocation address have the form
   `https://host/path`: a lower-case DNS name without user information, port, query or fragment.
@@ -574,10 +582,9 @@ names the definitions it is to be handled by with `definitions_sha256`.
 
 A member of `definitions/definitions.json` states a definition in one of two forms. A
 definition **stated in full** is an object of the keys above. A **hidden definition** is the
-object `{"commitment": "<64 lower-case hexadecimal characters>"}` under the name `hidden_` and
-64 lower-case hexadecimal characters: the file states the commitment of an opening, and shows
-neither the name of the provider nor the host of its server. A member that holds the key
-`commitment` holds that key alone.
+empty object `{}` under a name that is `hidden_` and 64 lower-case hexadecimal characters: the
+name is the hash of an opening, and the file shows neither the name of the provider nor the
+host of its server.
 
 An **opening** is at most 4,096 bytes and one JSON object, read by the rule of the definition
 bytes (no object names a key twice). It holds these keys, every one of them, and no other:
@@ -585,7 +592,7 @@ bytes (no object names a key twice). It holds these keys, every one of them, and
 | Key | Value |
 | --- | --- |
 | `salt` | 32 random bytes in base64url (43 characters) |
-| `host` | the one host of the provider: a lower-case DNS name |
+| `host` | the one host of the provider: a lower-case DNS name of at most 253 bytes with two labels or more, each label 1 to 63 characters of `a` to `z`, `0` to `9` and `-` that neither begins nor ends with `-`, and a last label that begins with a letter |
 | `client` | `static` or `dynamic` |
 | `client_auth` | `none`, `basic` or `body`: how a client states itself at the token address and at the revocation address. `none` for the client `dynamic` |
 | `authorize` | the path of the authorization address |
@@ -594,11 +601,15 @@ bytes (no object names a key twice). It holds these keys, every one of them, and
 | `resource` | the empty string, or `https://`, the host and one path of `paths` |
 | `paths` | the paths of the host a request with a token can go to: 1 to 16 paths, each once |
 
-A path begins with `/` and holds no `//`, `?`, `#` or `%`.
+A path begins with `/` and holds no `//`, `?`, `#` or `%`. A path of `paths` is one the address
+check of `forward` passes: printable ASCII without `\` and without a segment that is `.` or
+`..`. No path of `paths` is read as the token path or the revocation path, where the reading
+cuts every segment at its first `;`, takes the ASCII letters in lower case and drops one `/` at
+the end: a server that reads a path in that way would take a request to such a path at its
+token address.
 
 ```text
-commitment = hex(SHA-256(UTF-8("pickle.secure.v4.definition-commitment\n") || the bytes of the opening))
-name       = "hidden_" + hex(SHA-256(UTF-8("pickle.secure.v4.definition-host\n") || salt || UTF-8(host)))
+name = "hidden_" + hex(SHA-256(UTF-8("pickle.secure.v4.definition-commitment\n") || the bytes of the opening))
 ```
 
 A node does not read a definition out of an opening. It makes the definition below of it and
@@ -622,34 +633,45 @@ judges that definition by the rules of a definition stated in full. `F` is the e
 
 A node uses a hidden definition of a definition release only with an opening that passes all of
 this (`POST /v4/definitions`, [node.md](node.md)): the opening keeps the rules above, the name
-computed from it is the name of a hidden definition of the release, the commitment computed
-from it is the commitment the release states under that name, and the definition made of it
-keeps the rules of a definition stated in full. The operator domain carries the opening.
-Whatever it carries, the definition a node uses under a name is the one of the commitment the
-release states. `protocol/vectors.json` holds cases of these computations (`hidden_definition`).
+computed from it is the name of a hidden definition of the release, and the definition made of
+it keeps the rules of a definition stated in full. The operator domain carries the opening.
+Whatever it carries, the definition a node uses under a name is the one whose opening has that
+name as its hash. `protocol/vectors.json` holds cases of these computations
+(`hidden_definition`).
 
 Nobody outside the operator reads a hidden definition. What a reader checks in a definition
 stated in full is, for a hidden one, what these rules leave an opening no choice in:
 
 - Every address of the definition lies on the one host of the opening. A token that was issued
   under a hidden definition goes to the host that issued it and to no other host.
-- The authorization uses PKCE. The names of the parameters of an authorization request and of
-  a token request, the header a token travels in and the values of a token response a node
-  hands to its caller are the ones above for every hidden definition.
-- The name is computed from the host. A record is bound to the name of its provider, and a
-  call names the definition release it is handled by, so no definition release can state a
-  definition of another host under the name a record is bound to. A hidden definition whose
-  paths changed keeps its name and has another commitment. A hidden definition of another host
-  has another name, and a record made under the first name is not used with it.
+- An opening chooses the host, the paths on it, whether the client has a secret and how it
+  states itself, and the resource. The authorization uses PKCE. The names of the parameters of
+  an authorization request and of a token request, the header a token travels in and the values
+  of a token response a node hands to its caller are the ones above for every hidden
+  definition.
+- The name is the hash of the whole opening. A record is bound to the name of its provider, and
+  a call names the definition release it is handled by, so a record that was made under an
+  opening is used under that opening and under no other. An opening that differs in one byte is
+  another definition under another name, and a record made under the first name is not used
+  with it.
+- The record of a token of a hidden definition names the kind `oauth_hidden`, and a record
+  names that kind exactly when its provider is the name of a hidden definition
+  ([The credential record](#the-credential-record-recordrs)). A node release from before hidden
+  definitions does not know that kind and opens no such record, so it reads no definition of
+  another form under the name such a record is bound to.
 
 The events of the credential log state the name of a hidden definition as `provider`, and the
-`host` and the `path` a request went to as they are. The content of a record is encrypted to
-the log key of its account, so the host of a hidden definition is in the access log of the user
-who connected that provider, and no reader of this repository reads it there.
+`host` and the `path` a request went to as they are. Every event of the provider of a hidden
+definition names the host of that definition, and the event of the token exchange holds the
+opening. The content of a record is encrypted to the log key of its account, so the host of a
+hidden definition is in the access log of the user who connected that provider, and no reader
+of this repository reads it there. The user holds the opening with it: whoever the user hands
+the opening to computes its hash and finds it as a name in the public definition file.
 
 An opening the operator published is the file `definitions/openings/{name}.json`.
 `credential-enclave-verify definitions definitions.json --opening FILE` judges an opening by a
-definition file as a node does, and writes the definition a node makes of it.
+definition file as a node does, and writes the definition a node makes of it. The checks of
+this repository judge every published opening by the definition file of the same commit.
 
 ## Vault values (`vault.rs`)
 

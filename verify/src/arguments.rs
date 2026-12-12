@@ -46,8 +46,8 @@ pub enum Command {
     /// Judge a definition file by the rules of the provider definitions, and the openings of
     /// hidden definitions by that file.
     Definitions { file: String, openings: Vec<String> },
-    /// Judge the opening of a hidden definition by the rules of openings, and write the name,
-    /// the commitment and the definition it gives.
+    /// Judge the opening of a hidden definition by the rules of openings, and write the name
+    /// and the definition it gives.
     Hidden { opening: String },
     /// Compare the statement of a build of one's own with the statement of a proof.
     Statement { statement: String, proof: String },
