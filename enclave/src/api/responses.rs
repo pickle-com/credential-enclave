@@ -226,8 +226,11 @@ pub struct Defined<'a> {
     pub definitions_sha256: &'a str,
     /// The tag of the verified release statement, the empty string on a development node.
     pub release: &'a str,
-    /// The names of the providers the release defines.
+    /// The names of the providers the release defines: the definitions it states in full and
+    /// its hidden definitions.
     pub providers: Vec<&'a str>,
+    /// The names of the hidden definitions of the release this node opened.
+    pub opened: Vec<&'a str>,
 }
 
 /// `POST /v4/oauth/begin`.

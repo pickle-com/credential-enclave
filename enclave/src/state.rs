@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use credential_enclave_protocol::assignment::assign;
 use credential_enclave_protocol::binding::{Binding, Env, LogStore, Role};
-use credential_enclave_protocol::definitions::Definitions;
+use credential_enclave_protocol::definitions::{Definition, Definitions};
 use credential_enclave_protocol::release::Trust;
 use credential_enclave_protocol::secret::{NodeKeys, Secret};
 use credential_enclave_protocol::vault::HeldOneTime;
@@ -656,14 +656,22 @@ impl Challenges {
     }
 }
 
-/// A definition release that passed verification.
+/// A definition release that passed verification, with the hidden definitions of it the node
+/// opened.
+///
+/// A value does not change. When the node opens more hidden definitions of a release, it
+/// keeps a new value in the place of the one it kept ([`DefinitionReleases::open`]), and a call
+/// or an authorization in progress that holds the value it began with goes on with that one.
 pub struct DefinitionRelease {
     /// The SHA-256 of the definition bytes, in lower-case hexadecimal: what a call names the
     /// release by.
     pub sha256: String,
     /// The tag of the verified release statement, the empty string on a development node.
     pub release: String,
-    pub definitions: Definitions,
+    pub definitions: Arc<Definitions>,
+    /// The hidden definitions of the release the node opened, by their names: the definition
+    /// the node made of each opening that gave the name and the commitment the release states.
+    pub opened: BTreeMap<String, Definition>,
 }
 
 /// The definition releases a node keeps, by the SHA-256 of their bytes. A release is told
@@ -702,18 +710,59 @@ impl DefinitionReleases {
         {
             return;
         }
-        if state.0.len() >= DEFINITION_RELEASES {
-            let oldest = state
-                .0
+        Self::keep(&mut state.0, release, tick);
+    }
+
+    /// Keeps the hidden definitions the node just opened for a release, beside the ones it
+    /// opened for that release before, and returns the release with all of them. `release` is
+    /// the value the openings were judged by: when the node no longer keeps a release of those
+    /// bytes, it keeps this one again.
+    pub fn open(
+        &self,
+        release: &Arc<DefinitionRelease>,
+        opened: Vec<(String, Definition)>,
+    ) -> Arc<DefinitionRelease> {
+        let mut state = lock(&self.0);
+        state.1 = state.1.wrapping_add(1);
+        let tick = state.1;
+        let kept = state
+            .0
+            .iter_mut()
+            .find(|(kept, _)| kept.sha256 == release.sha256);
+        let from = kept.as_ref().map_or(release, |(kept, _)| kept);
+        let mut all = from.opened.clone();
+        all.extend(opened);
+        let widened = Arc::new(DefinitionRelease {
+            sha256: from.sha256.clone(),
+            release: from.release.clone(),
+            definitions: from.definitions.clone(),
+            opened: all,
+        });
+        match kept {
+            Some(place) => *place = (widened.clone(), tick),
+            None => Self::keep(&mut state.0, widened.clone(), tick),
+        }
+        widened
+    }
+
+    /// Adds a release to the kept ones, in the place of the least recently used one when the
+    /// node keeps [`DEFINITION_RELEASES`] of them.
+    fn keep(
+        kept: &mut Vec<(Arc<DefinitionRelease>, u64)>,
+        release: Arc<DefinitionRelease>,
+        tick: u64,
+    ) {
+        if kept.len() >= DEFINITION_RELEASES {
+            let oldest = kept
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(index, _)| index);
             if let Some(index) = oldest {
-                state.0.swap_remove(index);
+                kept.swap_remove(index);
             }
         }
-        state.0.push((release, tick));
+        kept.push((release, tick));
     }
 }
 
