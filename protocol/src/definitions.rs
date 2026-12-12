@@ -371,6 +371,11 @@ pub struct Definition {
     token_destination: Option<Destination>,
     #[serde(skip)]
     revoke_destination: Option<Destination>,
+    /// The one host of the definition, when the definition was made of the opening of a hidden
+    /// definition ([`Opening`]). A definition that a file states in full has none: its
+    /// addresses may lie on several hosts.
+    #[serde(skip)]
+    hidden_host: Option<String>,
 }
 
 /// The host and the request target of a request to a provider.
@@ -741,6 +746,13 @@ impl Definition {
     /// one.
     pub fn revoke_destination(&self) -> Option<Destination> {
         self.revoke_destination.clone()
+    }
+
+    /// The one host of a hidden definition: the host every address of it lies on. None for a
+    /// definition that a file states in full. A node writes this host into every event of a
+    /// provider of a hidden definition, so the user reads it in each of them.
+    pub fn hidden_host(&self) -> Option<&str> {
+        self.hidden_host.as_deref()
     }
 
     /// True when the address `host` + `path` is one a credential may be sent to.
@@ -1263,6 +1275,7 @@ impl Opening {
             .map_err(|error| format!("the opening: {error}"))?;
         definition.validate(&name)?;
         definition.settle()?;
+        definition.hidden_host = Some(stated.host.clone());
         Ok(Opening {
             name,
             commitment: commitment(bytes),

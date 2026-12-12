@@ -414,17 +414,22 @@ async fn merged(node: &Node, request: Request) -> Result<Response, ApiError> {
     let (view, new) = call.open(&record, &[Kind::Oauth])?;
     let old = call.open_with(&view, &previous, &[Kind::Oauth])?;
     // 6 to 9
+    let mut merged = json!({
+        "provider": record.provider,
+        "definitions": release.release,
+        "definitions_sha256": release.sha256,
+        "previous_record_id": previous.id,
+    });
+    // A hidden definition has one host, and every event of its provider names it.
+    if let (Some(host), Some(keys)) = (definition.hidden_host(), merged.as_object_mut()) {
+        keys.insert("host".to_string(), json!(host));
+    }
     let merge = event(
         "token_merge",
         node.now_ms(),
         Some(&record.id),
         &context,
-        json!({
-            "provider": record.provider,
-            "definitions": release.release,
-            "definitions_sha256": release.sha256,
-            "previous_record_id": previous.id,
-        }),
+        merged,
     );
     let log_item = call.record(&view, vec![merge]).await?;
     // 10
