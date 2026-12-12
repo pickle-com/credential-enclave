@@ -30,6 +30,7 @@ use credential_enclave_protocol::command::{
     deposit_payload, off_payload, open_command, open_reply, renew_payload, reply, seal_command,
     set_payload, Addressed, Reply,
 };
+use credential_enclave_protocol::definitions::Opening;
 use credential_enclave_protocol::encoding::{b64u, b64u_decode, hex, to_json, Signed};
 use credential_enclave_protocol::keys::{record_key, AccountKeys, NodeKeys};
 use credential_enclave_protocol::log::{
@@ -2408,6 +2409,98 @@ fn one_time_section() -> Value {
     json!({ "cases": cases, "transferred": held })
 }
 
+/// The hidden definitions: the name and the commitment an opening gives, and the definition a
+/// node makes of it. The backend computes the name and the commitment of the openings it
+/// carries, and a node computes all three.
+fn hidden_definition_section() -> Value {
+    let opened = |name: &str, opening: Value| {
+        let bytes = to_json(&opening);
+        let opened = Opening::read(&bytes).expect("the openings of the vectors keep the rules");
+        json!({
+            "name": name,
+            "opening_text": text(&bytes),
+            "definition_name": opened.name(),
+            "commitment": hex(opened.commitment()),
+            "definition": opened.stated_in_full(),
+        })
+    };
+    let refused = |name: &str, opening: Value| {
+        let bytes = to_json(&opening);
+        assert!(Opening::read(&bytes).is_err(), "{name}");
+        json!({"name": name, "opening_text": text(&bytes)})
+    };
+    let salt = b64u(&fixed("hidden definition salt"));
+    let opening = json!({
+        "salt": salt,
+        "host": "mcp.provider.example",
+        "client": "dynamic",
+        "client_auth": "none",
+        "authorize": "/oauth/authorize",
+        "token": "/oauth/token",
+        "revoke": null,
+        "resource": "https://mcp.provider.example/mcp",
+        "paths": ["/mcp"],
+    });
+    let changed = |change: fn(&mut Value)| {
+        let mut opening = opening.clone();
+        change(&mut opening);
+        opening
+    };
+    json!({
+        "commitment_context_text": purpose::DEFINITION_COMMITMENT,
+        "name_context_text": purpose::DEFINITION_HOST,
+        "cases": [
+            opened("a client without a secret, one path and a resource", opening.clone()),
+            opened(
+                "a client with a secret, a revocation address and two paths",
+                changed(|opening| {
+                    opening["client"] = json!("static");
+                    opening["client_auth"] = json!("basic");
+                    opening["revoke"] = json!("/oauth/revoke");
+                    opening["resource"] = json!("");
+                    opening["paths"] = json!(["/mcp", "/mcp/v2"]);
+                }),
+            ),
+            opened(
+                "another host under the same salt: another name",
+                changed(|opening| {
+                    opening["host"] = json!("mcp.other.example");
+                    opening["resource"] = json!("https://mcp.other.example/mcp");
+                }),
+            ),
+        ],
+        "refused": [
+            refused("a key that is no key of an opening", changed(|opening| {
+                opening["pkce"] = json!("none");
+            })),
+            refused("a key of an opening that is absent", changed(|opening| {
+                if let Some(members) = opening.as_object_mut() {
+                    members.remove("revoke");
+                }
+            })),
+            refused("a salt that is not 32 bytes", changed(|opening| {
+                opening["salt"] = json!(b64u(&fixed_prefix::<16>("hidden definition salt")));
+            })),
+            refused("a host with a port", changed(|opening| {
+                opening["host"] = json!("mcp.provider.example:8443");
+            })),
+            refused("a token path that is a path a token goes to", changed(|opening| {
+                opening["token"] = json!("/mcp");
+            })),
+            refused("a resource of another host", changed(|opening| {
+                opening["resource"] = json!("https://mcp.other.example/mcp");
+            })),
+            refused("a client without a secret that states one", changed(|opening| {
+                opening["client_auth"] = json!("basic");
+            })),
+            refused("no path", changed(|opening| {
+                opening["paths"] = json!([]);
+                opening["resource"] = json!("");
+            })),
+        ],
+    })
+}
+
 /// The whole file.
 fn vectors() -> Value {
     json!({
@@ -2433,6 +2526,7 @@ fn vectors() -> Value {
         "vault_release": vault_release_section(),
         "vault_totp": vault_totp_section(),
         "one_time": one_time_section(),
+        "hidden_definition": hidden_definition_section(),
     })
 }
 
