@@ -221,84 +221,9 @@
       {"host": "github.com", "prefixes": [], "exact": [], "suffixes": ["/info/refs", "/git-upload-pack", "/git-receive-pack"]}
     ]
   },
-  "paysign": {
-    "client": "static",
-    "authorize": {"url": "https://new.paysign.co.kr/oauth/authorize.php", "fixed": [["resource", "https://new.paysign.co.kr/mcp"]], "allowed": ["scope"], "key_param": ""},
-    "scope_param": "scope",
-    "scope_delimiter": " ",
-    "pkce": "S256",
-    "token": {"url": "https://new.paysign.co.kr/oauth/token.php", "client_auth": "basic", "body": "form", "headers": [], "bearer": "", "fixed": [["resource", "https://new.paysign.co.kr/mcp"]], "ok_field": ""},
-    "token_container": "",
-    "revoke": {"url": "https://new.paysign.co.kr/oauth/revoke.php", "client_auth": "basic", "bearer": ""},
-    "inject": {"header": "Authorization", "prefix": "Bearer ", "paths": ["access_token"]},
-    "public": [
-      {"path": "scope", "type": "string", "max": 8192},
-      {"path": "expires_in", "type": "integer"},
-      {"path": "token_type", "type": "string", "max": 32}
-    ],
-    "id_token_claims": [],
-    "api": [
-      {"host": "new.paysign.co.kr", "prefixes": [], "exact": ["/mcp"]}
-    ]
-  },
-  "paysign_test": {
-    "client": "static",
-    "authorize": {"url": "https://newdev.paysign.co.kr/oauth/authorize.php", "fixed": [["resource", "https://newdev.paysign.co.kr/mcp"]], "allowed": ["scope"], "key_param": ""},
-    "scope_param": "scope",
-    "scope_delimiter": " ",
-    "pkce": "S256",
-    "token": {"url": "https://newdev.paysign.co.kr/oauth/token.php", "client_auth": "basic", "body": "form", "headers": [], "bearer": "", "fixed": [["resource", "https://newdev.paysign.co.kr/mcp"]], "ok_field": ""},
-    "token_container": "",
-    "revoke": {"url": "https://newdev.paysign.co.kr/oauth/revoke.php", "client_auth": "basic", "bearer": ""},
-    "inject": {"header": "Authorization", "prefix": "Bearer ", "paths": ["access_token"]},
-    "public": [
-      {"path": "scope", "type": "string", "max": 8192},
-      {"path": "expires_in", "type": "integer"},
-      {"path": "token_type", "type": "string", "max": 32}
-    ],
-    "id_token_claims": [],
-    "api": [
-      {"host": "newdev.paysign.co.kr", "prefixes": [], "exact": ["/mcp"]}
-    ]
-  },
-  "dontaxi": {
-    "client": "dynamic",
-    "authorize": {"url": "https://api.don.taxi/auth/oauth2/authorize", "fixed": [["resource", "https://api.don.taxi/mcp"]], "allowed": ["scope"], "key_param": ""},
-    "scope_param": "scope",
-    "scope_delimiter": " ",
-    "pkce": "S256",
-    "token": {"url": "https://api.don.taxi/auth/oauth2/token", "client_auth": "none", "body": "form", "headers": [], "bearer": "", "fixed": [["resource", "https://api.don.taxi/mcp"]], "ok_field": ""},
-    "token_container": "",
-    "revoke": null,
-    "inject": {"header": "Authorization", "prefix": "Bearer ", "paths": ["access_token"]},
-    "public": [
-      {"path": "scope", "type": "string", "max": 8192},
-      {"path": "expires_in", "type": "integer"},
-      {"path": "token_type", "type": "string", "max": 32}
-    ],
-    "id_token_claims": [],
-    "api": [
-      {"host": "api.don.taxi", "prefixes": [], "exact": ["/mcp"]}
-    ]
-  },
-  "dontaxi_test": {
-    "client": "dynamic",
-    "authorize": {"url": "https://dev.api.don.taxi/auth/oauth2/authorize", "fixed": [["resource", "https://dev.api.don.taxi/mcp"]], "allowed": ["scope"], "key_param": ""},
-    "scope_param": "scope",
-    "scope_delimiter": " ",
-    "pkce": "S256",
-    "token": {"url": "https://dev.api.don.taxi/auth/oauth2/token", "client_auth": "none", "body": "form", "headers": [], "bearer": "", "fixed": [["resource", "https://dev.api.don.taxi/mcp"]], "ok_field": ""},
-    "token_container": "",
-    "revoke": null,
-    "inject": {"header": "Authorization", "prefix": "Bearer ", "paths": ["access_token"]},
-    "public": [
-      {"path": "scope", "type": "string", "max": 8192},
-      {"path": "expires_in", "type": "integer"},
-      {"path": "token_type", "type": "string", "max": 32}
-    ],
-    "id_token_claims": [],
-    "api": [
-      {"host": "dev.api.don.taxi", "prefixes": [], "exact": ["/mcp"]}
-    ]
-  }
+  "hidden_4796acacc5f42710fd2c5b7f2642e0a829449a7e94266a986fbf084f51cbef16": {},
+  "hidden_4d29d1b19bf743d347dc9ff777244e8b48e52614fe5ecae6f8781fb564f3228e": {},
+  "hidden_673540a03b155507ab1b3a0993e4f2c5bdcaf17baecd479d5b134fa71a5f8ada": {},
+  "hidden_79abfee4656373b9855235856da0a13a14060012e488d852413e8e6786801e8e": {},
+  "hidden_cf8b8b810450f6c85724d5073de9f4dd22864bf3eaef6bd8e5e3a4a0438bd619": {}
 }

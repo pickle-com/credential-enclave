@@ -1354,11 +1354,15 @@ mod tests {
     #[test]
     fn the_definitions_of_the_first_release_keep_the_rules() {
         let definitions = Definitions::parse(FIRST_RELEASE).unwrap();
+        // The file states these definitions in full, and every other name of it is the name of
+        // a hidden definition.
+        let (hidden, in_full): (Vec<&str>, Vec<&str>) = definitions
+            .names()
+            .into_iter()
+            .partition(|name| is_hidden_name(name));
         assert_eq!(
-            definitions.names(),
+            in_full,
             vec![
-                "dontaxi",
-                "dontaxi_test",
                 "github",
                 "google_workspace",
                 "granola",
@@ -1366,12 +1370,14 @@ mod tests {
                 "mercury",
                 "microsoft",
                 "notion",
-                "paysign",
-                "paysign_test",
                 "slack",
                 "x",
             ]
         );
+        assert!(!hidden.is_empty());
+        assert!(hidden
+            .iter()
+            .all(|name| definitions.states_hidden(name) && definitions.get(name).is_none()));
         let google = definitions.get("google_workspace").unwrap();
         assert_eq!(google.pkce, Pkce::S256);
         assert_eq!(
@@ -1957,13 +1963,7 @@ mod tests {
         // definition the file states.
         let file: Value = serde_json::from_slice(FIRST_RELEASE).unwrap();
         let mut compared = 0;
-        for name in [
-            "mercury",
-            "dontaxi",
-            "dontaxi_test",
-            "paysign",
-            "paysign_test",
-        ] {
+        for name in ["mercury"] {
             let Some(stated) = file.get(name) else {
                 continue;
             };
