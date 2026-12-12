@@ -6183,5 +6183,262 @@
       "value": "900101-1234567",
       "deposited_ms": 1794555465999
     }
+  },
+  "hidden_definition": {
+    "commitment_context_text": "pickle.secure.v4.definition-commitment\n",
+    "name_context_text": "pickle.secure.v4.definition-host\n",
+    "cases": [
+      {
+        "name": "a client without a secret, one path and a resource",
+        "opening_text": "{\"salt\":\"CicN5XIj5CETstXm-pCvmpuPfAxeqyI1VCUDBUNSHp4\",\"host\":\"mcp.provider.example\",\"client\":\"dynamic\",\"client_auth\":\"none\",\"authorize\":\"/oauth/authorize\",\"token\":\"/oauth/token\",\"revoke\":null,\"resource\":\"https://mcp.provider.example/mcp\",\"paths\":[\"/mcp\"]}",
+        "definition_name": "hidden_b807eb97e445a7c33d7ac5f57c250f62fa0564943a253f936028df583e0feb27",
+        "commitment": "350a12612f261053d3d6d1ca72bbc1bbd9fbb920a14f1ac9c36502f3507f87cf",
+        "definition": {
+          "client": "dynamic",
+          "authorize": {
+            "url": "https://mcp.provider.example/oauth/authorize",
+            "fixed": [
+              [
+                "resource",
+                "https://mcp.provider.example/mcp"
+              ]
+            ],
+            "allowed": [
+              "scope"
+            ],
+            "key_param": ""
+          },
+          "scope_param": "scope",
+          "scope_delimiter": " ",
+          "pkce": "S256",
+          "token": {
+            "url": "https://mcp.provider.example/oauth/token",
+            "client_auth": "none",
+            "body": "form",
+            "headers": [],
+            "bearer": "",
+            "fixed": [
+              [
+                "resource",
+                "https://mcp.provider.example/mcp"
+              ]
+            ],
+            "ok_field": ""
+          },
+          "token_container": "",
+          "revoke": null,
+          "inject": {
+            "header": "Authorization",
+            "prefix": "Bearer ",
+            "paths": [
+              "access_token"
+            ]
+          },
+          "public": [
+            {
+              "path": "scope",
+              "type": "string",
+              "max": 8192
+            },
+            {
+              "path": "expires_in",
+              "type": "integer"
+            },
+            {
+              "path": "token_type",
+              "type": "string",
+              "max": 32
+            }
+          ],
+          "id_token_claims": [],
+          "api": [
+            {
+              "host": "mcp.provider.example",
+              "prefixes": [],
+              "exact": [
+                "/mcp"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "name": "a client with a secret, a revocation address and two paths",
+        "opening_text": "{\"salt\":\"CicN5XIj5CETstXm-pCvmpuPfAxeqyI1VCUDBUNSHp4\",\"host\":\"mcp.provider.example\",\"client\":\"static\",\"client_auth\":\"basic\",\"authorize\":\"/oauth/authorize\",\"token\":\"/oauth/token\",\"revoke\":\"/oauth/revoke\",\"resource\":\"\",\"paths\":[\"/mcp\",\"/mcp/v2\"]}",
+        "definition_name": "hidden_b807eb97e445a7c33d7ac5f57c250f62fa0564943a253f936028df583e0feb27",
+        "commitment": "bb5f9b10749cb660ab53ed8c394864fb7aae2b3b8bf18480fcd0d846afc72e05",
+        "definition": {
+          "client": "static",
+          "authorize": {
+            "url": "https://mcp.provider.example/oauth/authorize",
+            "fixed": [],
+            "allowed": [
+              "scope"
+            ],
+            "key_param": ""
+          },
+          "scope_param": "scope",
+          "scope_delimiter": " ",
+          "pkce": "S256",
+          "token": {
+            "url": "https://mcp.provider.example/oauth/token",
+            "client_auth": "basic",
+            "body": "form",
+            "headers": [],
+            "bearer": "",
+            "fixed": [],
+            "ok_field": ""
+          },
+          "token_container": "",
+          "revoke": {
+            "url": "https://mcp.provider.example/oauth/revoke",
+            "client_auth": "basic",
+            "bearer": ""
+          },
+          "inject": {
+            "header": "Authorization",
+            "prefix": "Bearer ",
+            "paths": [
+              "access_token"
+            ]
+          },
+          "public": [
+            {
+              "path": "scope",
+              "type": "string",
+              "max": 8192
+            },
+            {
+              "path": "expires_in",
+              "type": "integer"
+            },
+            {
+              "path": "token_type",
+              "type": "string",
+              "max": 32
+            }
+          ],
+          "id_token_claims": [],
+          "api": [
+            {
+              "host": "mcp.provider.example",
+              "prefixes": [],
+              "exact": [
+                "/mcp",
+                "/mcp/v2"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "name": "another host under the same salt: another name",
+        "opening_text": "{\"salt\":\"CicN5XIj5CETstXm-pCvmpuPfAxeqyI1VCUDBUNSHp4\",\"host\":\"mcp.other.example\",\"client\":\"dynamic\",\"client_auth\":\"none\",\"authorize\":\"/oauth/authorize\",\"token\":\"/oauth/token\",\"revoke\":null,\"resource\":\"https://mcp.other.example/mcp\",\"paths\":[\"/mcp\"]}",
+        "definition_name": "hidden_60e144dee755f7daf3bf16d6cf3d07eeefb32a682fab9964d2949d33a38efdbd",
+        "commitment": "a103119f65dfc0284ab6f8e94eb32abdc34092cfb58d1b68e67612f46bc05731",
+        "definition": {
+          "client": "dynamic",
+          "authorize": {
+            "url": "https://mcp.other.example/oauth/authorize",
+            "fixed": [
+              [
+                "resource",
+                "https://mcp.other.example/mcp"
+              ]
+            ],
+            "allowed": [
+              "scope"
+            ],
+            "key_param": ""
+          },
+          "scope_param": "scope",
+          "scope_delimiter": " ",
+          "pkce": "S256",
+          "token": {
+            "url": "https://mcp.other.example/oauth/token",
+            "client_auth": "none",
+            "body": "form",
+            "headers": [],
+            "bearer": "",
+            "fixed": [
+              [
+                "resource",
+                "https://mcp.other.example/mcp"
+              ]
+            ],
+            "ok_field": ""
+          },
+          "token_container": "",
+          "revoke": null,
+          "inject": {
+            "header": "Authorization",
+            "prefix": "Bearer ",
+            "paths": [
+              "access_token"
+            ]
+          },
+          "public": [
+            {
+              "path": "scope",
+              "type": "string",
+              "max": 8192
+            },
+            {
+              "path": "expires_in",
+              "type": "integer"
+            },
+            {
+              "path": "token_type",
+              "type": "string",
+              "max": 32
+            }
+          ],
+          "id_token_claims": [],
+          "api": [
+            {
+              "host": "mcp.other.example",
+              "prefixes": [],
+              "exact": [
+                "/mcp"
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "refused": [
+      {
+        "name": "a key that is no key of an opening",
+        "opening_text": "{\"salt\":\"CicN5XIj5CETstXm-pCvmpuPfAxeqyI1VCUDBUNSHp4\",\"host\":\"mcp.provider.example\",\"client\":\"dynamic\",\"client_auth\":\"none\",\"authorize\":\"/oauth/authorize\",\"token\":\"/oauth/token\",\"revoke\":null,\"resource\":\"https://mcp.provider.example/mcp\",\"paths\":[\"/mcp\"],\"pkce\":\"none\"}"
+      },
+      {
+        "name": "a key of an opening that is absent",
+        "opening_text": "{\"salt\":\"CicN5XIj5CETstXm-pCvmpuPfAxeqyI1VCUDBUNSHp4\",\"host\":\"mcp.provider.example\",\"client\":\"dynamic\",\"client_auth\":\"none\",\"authorize\":\"/oauth/authorize\",\"token\":\"/oauth/token\",\"paths\":[\"/mcp\"],\"resource\":\"https://mcp.provider.example/mcp\"}"
+      },
+      {
+        "name": "a salt that is not 32 bytes",
+        "opening_text": "{\"salt\":\"CicN5XIj5CETstXm-pCvmg\",\"host\":\"mcp.provider.example\",\"client\":\"dynamic\",\"client_auth\":\"none\",\"authorize\":\"/oauth/authorize\",\"token\":\"/oauth/token\",\"revoke\":null,\"resource\":\"https://mcp.provider.example/mcp\",\"paths\":[\"/mcp\"]}"
+      },
+      {
+        "name": "a host with a port",
+        "opening_text": "{\"salt\":\"CicN5XIj5CETstXm-pCvmpuPfAxeqyI1VCUDBUNSHp4\",\"host\":\"mcp.provider.example:8443\",\"client\":\"dynamic\",\"client_auth\":\"none\",\"authorize\":\"/oauth/authorize\",\"token\":\"/oauth/token\",\"revoke\":null,\"resource\":\"https://mcp.provider.example/mcp\",\"paths\":[\"/mcp\"]}"
+      },
+      {
+        "name": "a token path that is a path a token goes to",
+        "opening_text": "{\"salt\":\"CicN5XIj5CETstXm-pCvmpuPfAxeqyI1VCUDBUNSHp4\",\"host\":\"mcp.provider.example\",\"client\":\"dynamic\",\"client_auth\":\"none\",\"authorize\":\"/oauth/authorize\",\"token\":\"/mcp\",\"revoke\":null,\"resource\":\"https://mcp.provider.example/mcp\",\"paths\":[\"/mcp\"]}"
+      },
+      {
+        "name": "a resource of another host",
+        "opening_text": "{\"salt\":\"CicN5XIj5CETstXm-pCvmpuPfAxeqyI1VCUDBUNSHp4\",\"host\":\"mcp.provider.example\",\"client\":\"dynamic\",\"client_auth\":\"none\",\"authorize\":\"/oauth/authorize\",\"token\":\"/oauth/token\",\"revoke\":null,\"resource\":\"https://mcp.other.example/mcp\",\"paths\":[\"/mcp\"]}"
+      },
+      {
+        "name": "a client without a secret that states one",
+        "opening_text": "{\"salt\":\"CicN5XIj5CETstXm-pCvmpuPfAxeqyI1VCUDBUNSHp4\",\"host\":\"mcp.provider.example\",\"client\":\"dynamic\",\"client_auth\":\"basic\",\"authorize\":\"/oauth/authorize\",\"token\":\"/oauth/token\",\"revoke\":null,\"resource\":\"https://mcp.provider.example/mcp\",\"paths\":[\"/mcp\"]}"
+      },
+      {
+        "name": "no path",
+        "opening_text": "{\"salt\":\"CicN5XIj5CETstXm-pCvmpuPfAxeqyI1VCUDBUNSHp4\",\"host\":\"mcp.provider.example\",\"client\":\"dynamic\",\"client_auth\":\"none\",\"authorize\":\"/oauth/authorize\",\"token\":\"/oauth/token\",\"revoke\":null,\"resource\":\"\",\"paths\":[]}"
+      }
+    ]
   }
 }

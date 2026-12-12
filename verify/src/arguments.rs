@@ -10,7 +10,8 @@ usage:
                                  --log-account ACCOUNT --log-buckets COUNT
   credential-enclave-verify proof PROOF --kind KIND [--file FILE]
                                  [--operator-signature SIGNATURE --env ENV]
-  credential-enclave-verify definitions FILE
+  credential-enclave-verify definitions FILE [--opening OPENING]...
+  credential-enclave-verify hidden OPENING
   credential-enclave-verify statement STATEMENT PROOF
 
   MATERIAL   the verification material of a node:
@@ -18,6 +19,7 @@ usage:
   PROOF      the proof of a release (proof.json)
   KIND       node, program or definitions
   FILE       the source of a secure program or a definition file
+  OPENING    the opening of a hidden definition
   SIGNATURE  an operator signature: {\"v\":4,\"env\":...,\"key\":...,\"sig\":...}
   STATEMENT  the statement.json of a build of your own
   ENV        prod, dev, alpha or local
@@ -41,11 +43,18 @@ pub enum Command {
         /// The file of an operator signature and the env it is verified for.
         operator_signature: Option<(String, Env)>,
     },
-    /// Judge a definition file by the rules of the provider definitions.
-    Definitions { file: String },
+    /// Judge a definition file by the rules of the provider definitions, and the openings of
+    /// hidden definitions by that file.
+    Definitions { file: String, openings: Vec<String> },
+    /// Judge the opening of a hidden definition by the rules of openings, and write the name,
+    /// the commitment and the definition it gives.
+    Hidden { opening: String },
     /// Compare the statement of a build of one's own with the statement of a proof.
     Statement { statement: String, proof: String },
 }
+
+/// The options a command line may give more than once.
+const REPEATED: [&str; 1] = ["opening"];
 
 /// The words of a command line behind the subcommand: the files in their order, and the
 /// options with their values.
@@ -65,7 +74,7 @@ impl Words {
                     let value = rest
                         .next()
                         .ok_or_else(|| format!("--{name} needs a value"))?;
-                    if options.iter().any(|(known, _)| known == name) {
+                    if !REPEATED.contains(&name) && options.iter().any(|(known, _)| known == name) {
                         return Err(format!("--{name} is given twice"));
                     }
                     options.push((name.to_string(), value.clone()));
@@ -80,6 +89,15 @@ impl Words {
     fn take(&mut self, name: &str) -> Option<String> {
         let index = self.options.iter().position(|(known, _)| known == name)?;
         Some(self.options.remove(index).1)
+    }
+
+    /// Takes every value of an option that may be given more than once, in their order.
+    fn take_all(&mut self, name: &str) -> Vec<String> {
+        let mut values = Vec::new();
+        while let Some(value) = self.take(name) {
+            values.push(value);
+        }
+        values
     }
 
     fn required(&mut self, name: &str) -> Result<String, String> {
@@ -148,8 +166,13 @@ pub fn parse(arguments: &[String]) -> Result<Command, String> {
             })
         }
         "definitions" => {
+            let openings = words.take_all("opening");
             let [file] = words.files()?;
-            Ok(Command::Definitions { file })
+            Ok(Command::Definitions { file, openings })
+        }
+        "hidden" => {
+            let [opening] = words.files()?;
+            Ok(Command::Hidden { opening })
         }
         "statement" => {
             let [statement, proof] = words.files()?;

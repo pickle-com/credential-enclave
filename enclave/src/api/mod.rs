@@ -969,6 +969,7 @@ pub fn missing(key: &'static str) -> ApiError {
         "secret_access_key" => "secret_access_key is missing or invalid",
         "session_token" => "session_token is missing or invalid",
         "expires_ms" => "expires_ms is missing or invalid",
+        "openings" => "openings is missing or invalid",
         _ => "a field is missing or invalid",
     })
 }

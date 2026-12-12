@@ -112,6 +112,11 @@ pub mod purpose {
     pub const OPERATOR_APPROVAL: &str = "pickle.secure.v4.operator-approval\n";
     /// HPKE info of a vault value that `vault/release` hands out.
     pub const VAULT_RELEASE: &str = "pickle.secure.v4.vault-release";
+    /// The head of the hash that gives the commitment of the opening of a hidden definition.
+    pub const DEFINITION_COMMITMENT: &str = "pickle.secure.v4.definition-commitment\n";
+    /// The head of the hash that gives the name of a hidden definition from its salt and its
+    /// host.
+    pub const DEFINITION_HOST: &str = "pickle.secure.v4.definition-host\n";
 }
 
 /// The constants of the formats.
@@ -176,6 +181,12 @@ pub mod limits {
     pub const OPERATOR_KEYS_MAX: usize = 16;
     /// Longest definition file, in bytes.
     pub const DEFINITIONS_BYTES: usize = 262_144;
+    /// Longest opening of a hidden definition, in bytes.
+    pub const OPENING_BYTES: usize = 4_096;
+    /// Most paths of the opening of a hidden definition.
+    pub const OPENING_PATHS: usize = 16;
+    /// Most openings one request of `definitions` carries.
+    pub const OPENINGS: usize = 64;
     /// Longest address `forward` takes, in bytes.
     pub const ADDRESS_BYTES: usize = 8_192;
     /// Longest body of a request to a provider: 64 MiB.

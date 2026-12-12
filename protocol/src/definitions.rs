@@ -35,14 +35,58 @@
 //! | `inject` | how `forward` puts the credential into a request: one rule or a list of rules, each `{"host", "header", "prefix", "basic_user", "paths"}` (`host` and `basic_user` are optional) |
 //! | `public`, `id_token_claims` | the values of a token response a node hands to its caller as public fields |
 //! | `api` | the addresses a request with a token of the provider can go to: a list of rules, each `{"host", "prefixes", "exact"}` with the optional `encoded_slash`, `denied` and `suffixes` |
+//!
+//! A file states a definition in one of two forms. A definition **stated in full** is an
+//! object of the table above. A **hidden definition** is the object
+//! `{"commitment": "<64 lower-case hexadecimal characters>"}`: the file states the commitment of
+//! an opening and not the definition, so the file does not show the host of the provider. An
+//! **opening** is at most 4,096 bytes and one JSON object of these keys and no other:
+//!
+//! | Key | Value |
+//! | --- | --- |
+//! | `salt` | 32 random bytes, in base64url (43 characters) |
+//! | `host` | the one host of the provider: a DNS name in lower case |
+//! | `client` | `static` or `dynamic` |
+//! | `client_auth` | `none`, `basic` or `body`: how a client states itself at the token address and at the revocation address. `none` for the client `dynamic` |
+//! | `authorize` | the path of the authorization address |
+//! | `token` | the path of the token address |
+//! | `revoke` | the path of the revocation address, or null |
+//! | `resource` | the empty string, or `https://`, the host and one path of `paths` |
+//! | `paths` | the paths of the host a request with a token of the provider can go to: 1 to 16 paths, each once |
+//!
+//! A path starts with `/` and holds no `//`, `?`, `#` or `%`.
+//!
+//! ```text
+//! commitment = hex(SHA-256(UTF-8("pickle.secure.v4.definition-commitment\n") || the bytes of the opening))
+//! name       = "hidden_" + hex(SHA-256(UTF-8("pickle.secure.v4.definition-host\n") || salt || UTF-8(host)))
+//! ```
+//!
+//! A node uses a hidden definition only with its opening ([`Definitions::open`]): the opening
+//! gives the name the file states the definition under, and the commitment the file states for
+//! that name. A node does not read the definition out of the opening: it makes the definition
+//! ([`Opening::read`]). What an opening chooses is one host and paths of that host. How an
+//! authorization is made (PKCE with `S256`), the parameters of an authorization request and of
+//! a token request (`scope` from the caller, and `resource`), the header a token travels in
+//! (`Authorization: Bearer`) and the values of a token response that leave the node (`scope`,
+//! `expires_in`, `token_type`) are fixed here. Nobody outside the operator reads a hidden
+//! definition, so what a reader of a definition stated in full checks is what this module
+//! leaves an opening no choice in:
+//!
+//! - Every address of a hidden definition lies on the one host of its opening. A token that was
+//!   issued under a hidden definition goes to the host that issued it and to no other host.
+//! - The name of a hidden definition is computed from that host. The record of a token is bound
+//!   to the name of its provider, so no definition file can state a definition of another host
+//!   under the name a record is bound to.
 
 use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
-use crate::encoding::read_strict_json;
+use crate::encoding::{b64u_decode_array, hex, hex_decode, is_hex, read_strict_json};
 use crate::record::MAIL_PROVIDER;
-use crate::{is_valid_name, limits, ProtocolError};
+use crate::{is_valid_name, limits, purpose, ProtocolError};
 
 /// How many times the comparison with the denied paths of a rule decodes the percent escapes
 /// of a path: it reads a path that was encoded up to three times.
@@ -319,9 +363,10 @@ pub struct Definition {
     pub id_token_claims: Vec<PublicField>,
     /// Every address a credential of this provider may be sent to.
     pub api: Vec<ApiRule>,
-    /// The token address and the revocation address as destinations. They are set when the
-    /// definitions document was validated ([`Definitions`]): a definition that did not come
-    /// from there has none, and no token request can be made for it.
+    /// The token address and the revocation address as destinations. They are set when a
+    /// definition file was read ([`Definitions`]) or an opening was read ([`Opening`]), after
+    /// the definition kept the rules: a definition that did not come from there has none, and
+    /// no token request can be made for it.
     #[serde(skip)]
     token_destination: Option<Destination>,
     #[serde(skip)]
@@ -674,6 +719,17 @@ impl Definition {
         })
     }
 
+    /// Sets the token address and the revocation address as destinations: the step a
+    /// definition takes once it kept the rules ([`Definition::validate`]).
+    fn settle(&mut self) -> Result<(), String> {
+        self.token_destination = Some(Destination::of(endpoint(&self.token.url)?));
+        self.revoke_destination = match &self.revoke {
+            Some(revoke) => Some(Destination::of(endpoint(&revoke.url)?)),
+            None => None,
+        };
+        Ok(())
+    }
+
     /// Where a token request goes: the token address of the definition.
     pub fn token_destination(&self) -> Result<Destination, ProtocolError> {
         self.token_destination
@@ -888,11 +944,72 @@ impl Definition {
     }
 }
 
-/// The provider definitions of one definition file. Only [`Definitions::parse`] creates a
-/// value, so every definition of it kept the rules.
+/// The front of the name of a hidden definition. The name of a definition that is stated in
+/// full does not begin with it.
+pub const HIDDEN_PREFIX: &str = "hidden_";
+
+/// True for the name of a hidden definition: [`HIDDEN_PREFIX`] and 64 lower-case hexadecimal
+/// characters.
+pub fn is_hidden_name(name: &str) -> bool {
+    name.strip_prefix(HIDDEN_PREFIX)
+        .is_some_and(|digest| is_hex(digest, 64))
+}
+
+/// The commitment of an opening: the SHA-256 of its purpose string and the bytes of the
+/// opening. A definition file states a hidden definition by this value.
+pub fn commitment(opening: &[u8]) -> [u8; 32] {
+    let mut hashed = Sha256::new();
+    hashed.update(purpose::DEFINITION_COMMITMENT.as_bytes());
+    hashed.update(opening);
+    hashed.finalize().into()
+}
+
+/// The name of the hidden definition of `host` under `salt`: [`HIDDEN_PREFIX`] and the SHA-256
+/// of its purpose string, the salt and the host, in lower-case hexadecimal.
+pub fn hidden_name(salt: &[u8; 32], host: &str) -> String {
+    let mut hashed = Sha256::new();
+    hashed.update(purpose::DEFINITION_HOST.as_bytes());
+    hashed.update(salt);
+    hashed.update(host.as_bytes());
+    format!("{HIDDEN_PREFIX}{}", hex(&hashed.finalize()))
+}
+
+/// The provider definitions of one definition file: the definitions the file states in full,
+/// and the commitment of every hidden definition of the file. Only [`Definitions::parse`]
+/// creates a value, so every definition of it kept the rules.
 #[derive(Clone, Debug)]
 pub struct Definitions {
     providers: BTreeMap<String, Definition>,
+    /// The commitment of every hidden definition of the file, by its name.
+    hidden: BTreeMap<String, [u8; 32]>,
+}
+
+/// The commitment a member of a definition file states, when the member is a hidden
+/// definition: an object that holds the key `commitment`. Such a member holds that key alone,
+/// its value is 64 lower-case hexadecimal characters, and its name is the name of a hidden
+/// definition.
+fn hidden_commitment(name: &str, member: &Value) -> Result<Option<[u8; 32]>, String> {
+    let Some(object) = member.as_object() else {
+        return Ok(None);
+    };
+    let Some(stated) = object.get("commitment") else {
+        return Ok(None);
+    };
+    if object.len() != 1 {
+        return Err(format!(
+            "{name}: a hidden definition holds its commitment and no other key"
+        ));
+    }
+    let commitment = stated.as_str().and_then(hex_decode::<32>).ok_or_else(|| {
+        format!("{name}: the commitment is not 64 lower-case hexadecimal characters")
+    })?;
+    if !is_hidden_name(name) {
+        return Err(format!(
+            "{name}: the name of a hidden definition is hidden_ and 64 lower-case hexadecimal \
+             characters"
+        ));
+    }
+    Ok(Some(commitment))
 }
 
 impl Definitions {
@@ -902,6 +1019,11 @@ impl Definitions {
     /// - The bytes are at most 262,144 bytes of UTF-8 and one JSON object, with at most 32
     ///   arrays and objects inside one another and no object that names a key twice. The name
     ///   of a provider keeps the rule of the names and is not `naver_mail`.
+    /// - A member that holds the key `commitment` is a hidden definition: it holds that key
+    ///   alone, the value is 64 lower-case hexadecimal characters, and the name of the member
+    ///   is `hidden_` and 64 lower-case hexadecimal characters. Every other member is a
+    ///   definition stated in full, its name does not begin with `hidden_`, and the rules below
+    ///   are its rules.
     /// - A definition holds the keys of the table of this module and no other key, in any of
     ///   its objects, and each value is one the table names.
     /// - The authorization address, the token address and the revocation address have the
@@ -930,30 +1052,255 @@ impl Definitions {
         if bytes.len() > limits::DEFINITIONS_BYTES {
             return Err("the definitions are longer than 262,144 bytes".to_string());
         }
-        let value = read_strict_json(bytes)
-            .filter(serde_json::Value::is_object)
-            .ok_or("the definitions are not one JSON object that is read in one way")?;
-        let mut providers: BTreeMap<String, Definition> =
-            serde_json::from_value(value).map_err(|error| error.to_string())?;
-        for (name, definition) in &mut providers {
-            definition.validate(name)?;
-            definition.token_destination = Some(Destination::of(endpoint(&definition.token.url)?));
-            definition.revoke_destination = match &definition.revoke {
-                Some(revoke) => Some(Destination::of(endpoint(&revoke.url)?)),
-                None => None,
-            };
+        let Some(Value::Object(members)) = read_strict_json(bytes) else {
+            return Err(
+                "the definitions are not one JSON object that is read in one way".to_string(),
+            );
+        };
+        let mut providers = BTreeMap::new();
+        let mut hidden = BTreeMap::new();
+        for (name, member) in members {
+            if let Some(commitment) = hidden_commitment(&name, &member)? {
+                hidden.insert(name, commitment);
+                continue;
+            }
+            if name.starts_with(HIDDEN_PREFIX) {
+                return Err(format!(
+                    "{name}: a name that begins with hidden_ is the name of a hidden definition"
+                ));
+            }
+            let mut definition: Definition =
+                serde_json::from_value(member).map_err(|error| format!("{name}: {error}"))?;
+            definition.validate(&name)?;
+            definition.settle()?;
+            providers.insert(name, definition);
         }
-        Ok(Definitions { providers })
+        Ok(Definitions { providers, hidden })
     }
 
-    /// The definition of a provider.
+    /// The definition of a provider the file states in full.
     pub fn get(&self, provider: &str) -> Option<&Definition> {
         self.providers.get(provider)
     }
 
-    /// The names of the providers, in byte order.
+    /// The commitment of the hidden definition of this name, when the file states one.
+    pub fn commitment(&self, name: &str) -> Option<&[u8; 32]> {
+        self.hidden.get(name)
+    }
+
+    /// The names of the providers, in byte order: the definitions stated in full and the
+    /// hidden definitions.
     pub fn names(&self) -> Vec<&str> {
-        self.providers.keys().map(String::as_str).collect()
+        let mut names: Vec<&str> = self
+            .providers
+            .keys()
+            .chain(self.hidden.keys())
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Opens a hidden definition of this file: reads the opening ([`Opening::read`]) and takes
+    /// it when the file states a hidden definition under the name the opening gives, with the
+    /// commitment the opening gives. So the definition a node uses for that name is the one of
+    /// the commitment the definition release states, whatever opening its caller carries.
+    pub fn open(&self, opening: &[u8]) -> Result<Opening, String> {
+        let opening = Opening::read(opening)?;
+        match self.hidden.get(&opening.name) {
+            Some(stated) if *stated == opening.commitment => Ok(opening),
+            Some(_) => Err(format!(
+                "{}: the file states another commitment than the one of the opening",
+                opening.name
+            )),
+            None => Err(format!(
+                "{}: the file states no hidden definition of the name of the opening",
+                opening.name
+            )),
+        }
+    }
+}
+
+/// What an opening states: the keys of the table of this module, every one of them, and no
+/// other key.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpeningText {
+    salt: String,
+    host: String,
+    client: String,
+    client_auth: String,
+    authorize: String,
+    token: String,
+    #[serde(deserialize_with = "path_or_null")]
+    revoke: Option<String>,
+    resource: String,
+    paths: Vec<String>,
+}
+
+/// A path or `null` under a key that stands in the object: read through this function, a key
+/// that is absent is an error and not `null`.
+fn path_or_null<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+}
+
+/// True for a path of an opening: it starts with `/` and holds no `//`, `?`, `#` or `%`, the
+/// rule of the paths of `api`.
+fn is_opening_path(path: &str) -> bool {
+    path.starts_with('/') && !path.contains("//") && !path.contains(['?', '#', '%'])
+}
+
+/// The opening of a hidden definition, read: the name and the commitment the opening gives, and
+/// the definition this module makes of it.
+///
+/// Only [`Opening::read`] creates a value. So the definition of an opening kept the rules of a
+/// definition that is stated in full, every address of it lies on the one host of the opening,
+/// and what the module doc lists as fixed is the same for every hidden definition.
+#[derive(Clone, Debug)]
+pub struct Opening {
+    name: String,
+    commitment: [u8; 32],
+    host: String,
+    stated_in_full: Value,
+    definition: Definition,
+}
+
+impl Opening {
+    /// Reads the bytes of an opening and makes its definition. The error says which rule the
+    /// opening breaks, and an opening that breaks one gives no definition.
+    ///
+    /// - The bytes are at most 4,096 bytes of UTF-8 and one JSON object that names no key
+    ///   twice. The object holds the keys of the table of this module, every one of them, and
+    ///   no other key.
+    /// - `salt` is 32 bytes in base64url. `host` is a DNS name in lower case.
+    /// - `authorize`, `token`, `revoke` (unless it is null) and every path of `paths` start
+    ///   with `/` and hold no `//`, `?`, `#` or `%`. `paths` holds 1 to 16 paths, each once.
+    /// - `resource` is the empty string, or `https://`, the host and one path of `paths`.
+    /// - The definition made of these values keeps every rule of a definition that is stated
+    ///   in full ([`Definitions::parse`]), under the name the opening gives. Among them: the
+    ///   `client_auth` of the client `dynamic` is `none`, and neither the token path nor the
+    ///   revocation path is a path of `paths`.
+    pub fn read(bytes: &[u8]) -> Result<Opening, String> {
+        let fail = |what: &str| Err(format!("the opening: {what}"));
+        if bytes.len() > limits::OPENING_BYTES {
+            return fail("it is longer than 4,096 bytes");
+        }
+        let Some(value) = read_strict_json(bytes).filter(Value::is_object) else {
+            return fail("it is not one JSON object that is read in one way");
+        };
+        let stated: OpeningText =
+            serde_json::from_value(value).map_err(|error| format!("the opening: {error}"))?;
+        let Ok(salt) = b64u_decode_array::<32>(&stated.salt) else {
+            return fail("the salt is not 32 bytes in base64url");
+        };
+        if !is_host_name(&stated.host) {
+            return fail("the host is not a DNS name in lower case");
+        }
+        let endpoints = [
+            Some(&stated.authorize),
+            Some(&stated.token),
+            stated.revoke.as_ref(),
+        ];
+        if endpoints
+            .into_iter()
+            .flatten()
+            .chain(&stated.paths)
+            .any(|path| !is_opening_path(path))
+        {
+            return fail("a path does not start with / or holds //, ?, # or %");
+        }
+        let distinct: HashSet<&str> = stated.paths.iter().map(String::as_str).collect();
+        if stated.paths.is_empty()
+            || stated.paths.len() > limits::OPENING_PATHS
+            || distinct.len() != stated.paths.len()
+        {
+            return fail("paths does not hold 1 to 16 paths, each once");
+        }
+        let origin = format!("https://{}", stated.host);
+        let names_a_path = stated
+            .paths
+            .iter()
+            .any(|path| stated.resource == format!("{origin}{path}"));
+        if !stated.resource.is_empty() && !names_a_path {
+            return fail("the resource is not the address of one of the paths");
+        }
+        // The definition is written here as the definition a file would state in full, and it
+        // is read by the reader and judged by the rules of such a definition.
+        let fixed = if stated.resource.is_empty() {
+            json!([])
+        } else {
+            json!([["resource", stated.resource]])
+        };
+        let revoke = match &stated.revoke {
+            Some(path) => json!({"url": format!("{origin}{path}"),
+                                 "client_auth": stated.client_auth, "bearer": ""}),
+            None => Value::Null,
+        };
+        let stated_in_full = json!({
+            "client": stated.client,
+            "authorize": {"url": format!("{origin}{}", stated.authorize), "fixed": fixed,
+                          "allowed": ["scope"], "key_param": ""},
+            "scope_param": "scope",
+            "scope_delimiter": " ",
+            "pkce": "S256",
+            "token": {"url": format!("{origin}{}", stated.token),
+                      "client_auth": stated.client_auth, "body": "form", "headers": [],
+                      "bearer": "", "fixed": fixed, "ok_field": ""},
+            "token_container": "",
+            "revoke": revoke,
+            "inject": {"header": "Authorization", "prefix": "Bearer ", "paths": ["access_token"]},
+            "public": [{"path": "scope", "type": "string", "max": 8192},
+                       {"path": "expires_in", "type": "integer"},
+                       {"path": "token_type", "type": "string", "max": 32}],
+            "id_token_claims": [],
+            "api": [{"host": stated.host, "prefixes": [], "exact": stated.paths}],
+        });
+        let name = hidden_name(&salt, &stated.host);
+        let mut definition: Definition = serde_json::from_value(stated_in_full.clone())
+            .map_err(|error| format!("the opening: {error}"))?;
+        definition.validate(&name)?;
+        definition.settle()?;
+        Ok(Opening {
+            name,
+            commitment: commitment(bytes),
+            host: stated.host,
+            stated_in_full,
+            definition,
+        })
+    }
+
+    /// The name of the hidden definition: the name a definition file states it under.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The commitment of the opening: what a definition file states for that name.
+    pub fn commitment(&self) -> &[u8; 32] {
+        &self.commitment
+    }
+
+    /// The one host of the definition.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The definition made of the opening.
+    pub fn definition(&self) -> &Definition {
+        &self.definition
+    }
+
+    /// The definition made of the opening, as the JSON value a definition file would state in
+    /// full.
+    pub fn stated_in_full(&self) -> &Value {
+        &self.stated_in_full
+    }
+
+    /// The name and the definition, for whoever keeps the opened definition.
+    pub fn into_definition(self) -> (String, Definition) {
+        (self.name, self.definition)
     }
 }
 
@@ -1222,5 +1569,373 @@ mod tests {
             "Bearer "
         );
         assert!(is_token("X-Api-Key") && !is_token("a b") && !is_token(""));
+    }
+
+    /// One opening, as the bytes a definition file commits to.
+    const OPENING: &str = r#"{"salt":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","host":"mcp.provider.test","client":"dynamic","client_auth":"none","authorize":"/oauth/authorize","token":"/oauth/token","revoke":"/oauth/revoke","resource":"https://mcp.provider.test/mcp","paths":["/mcp"]}"#;
+    /// The name and the commitment of that opening, computed apart from this crate.
+    const OPENING_NAME: &str =
+        "hidden_26e9ae1e7524ebe8f71ed05a330bd171fe879435a1620dbe849a832882c1d897";
+    const OPENING_COMMITMENT: &str =
+        "1586a46553dc358de3b3e7b3b834cb0c6ea5f0b92caf27e6fba93b678328013b";
+
+    fn opening() -> serde_json::Value {
+        serde_json::from_str(OPENING).unwrap()
+    }
+
+    fn opening_bytes(opening: &serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(opening).unwrap()
+    }
+
+    /// A definition file that states `sample` in full and one hidden definition.
+    fn file_with(name: &str, commitment: &str) -> Result<Definitions, String> {
+        Definitions::parse(
+            &serde_json::to_vec(&serde_json::json!({
+                "sample": sample(),
+                name: {"commitment": commitment},
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn an_opening_gives_the_name_the_commitment_and_the_definition_of_one_host() {
+        use serde_json::json;
+        let opened = Opening::read(OPENING.as_bytes()).unwrap();
+        assert_eq!(opened.name(), OPENING_NAME);
+        assert_eq!(hex(opened.commitment()), OPENING_COMMITMENT);
+        assert_eq!(opened.host(), "mcp.provider.test");
+        // The definition is the one a file would state in full with these values.
+        assert_eq!(
+            *opened.stated_in_full(),
+            json!({
+                "client": "dynamic",
+                "authorize": {"url": "https://mcp.provider.test/oauth/authorize",
+                              "fixed": [["resource", "https://mcp.provider.test/mcp"]],
+                              "allowed": ["scope"], "key_param": ""},
+                "scope_param": "scope",
+                "scope_delimiter": " ",
+                "pkce": "S256",
+                "token": {"url": "https://mcp.provider.test/oauth/token", "client_auth": "none",
+                          "body": "form", "headers": [], "bearer": "",
+                          "fixed": [["resource", "https://mcp.provider.test/mcp"]], "ok_field": ""},
+                "token_container": "",
+                "revoke": {"url": "https://mcp.provider.test/oauth/revoke", "client_auth": "none",
+                           "bearer": ""},
+                "inject": {"header": "Authorization", "prefix": "Bearer ", "paths": ["access_token"]},
+                "public": [{"path": "scope", "type": "string", "max": 8192},
+                           {"path": "expires_in", "type": "integer"},
+                           {"path": "token_type", "type": "string", "max": 32}],
+                "id_token_claims": [],
+                "api": [{"host": "mcp.provider.test", "prefixes": [], "exact": ["/mcp"]}],
+            })
+        );
+        // A token of the definition goes to the host of the opening and to no other.
+        let definition = opened.definition();
+        assert_eq!(definition.pkce, Pkce::S256);
+        let token = definition.token_destination().unwrap();
+        assert_eq!(
+            (token.host(), token.request_target()),
+            ("mcp.provider.test", "/oauth/token")
+        );
+        let revoke = definition.revoke_destination().unwrap();
+        assert_eq!(
+            (revoke.host(), revoke.request_target()),
+            ("mcp.provider.test", "/oauth/revoke")
+        );
+        assert!(definition
+            .check_address("https://mcp.provider.test/mcp")
+            .is_ok());
+        for address in [
+            "https://mcp.provider.test/mcp/other",
+            "https://mcp.provider.test/oauth/token",
+            "https://mcp.provider.test/oauth/revoke",
+            "https://other.provider.test/mcp",
+            "https://provider.test/mcp",
+        ] {
+            assert!(definition.check_address(address).is_err(), "{address}");
+        }
+
+        // An opening without a revocation address and without a resource, of a client the
+        // operator registered, and with the most paths.
+        let mut other = opening();
+        other["client"] = json!("static");
+        other["client_auth"] = json!("basic");
+        other["revoke"] = json!(null);
+        other["resource"] = json!("");
+        other["paths"] = json!((0..16).map(|at| format!("/mcp/{at}")).collect::<Vec<_>>());
+        let opened = Opening::read(&opening_bytes(&other)).unwrap();
+        // The salt and the host are the same, so the name is: the commitment is another one.
+        assert_eq!(opened.name(), OPENING_NAME);
+        assert_ne!(hex(opened.commitment()), OPENING_COMMITMENT);
+        assert_eq!(opened.stated_in_full()["revoke"], json!(null));
+        assert_eq!(opened.stated_in_full()["authorize"]["fixed"], json!([]));
+        assert_eq!(opened.stated_in_full()["token"]["fixed"], json!([]));
+        assert_eq!(
+            opened.stated_in_full()["token"]["client_auth"],
+            json!("basic")
+        );
+        assert!(opened.definition().revoke_destination().is_none());
+        let mut body = opening();
+        body["client"] = json!("static");
+        body["client_auth"] = json!("body");
+        assert!(Opening::read(&opening_bytes(&body)).is_ok());
+
+        // Another host under the same salt is another name.
+        let mut moved = opening();
+        moved["host"] = json!("other.provider.test");
+        moved["resource"] = json!("https://other.provider.test/mcp");
+        assert_eq!(
+            Opening::read(&opening_bytes(&moved)).unwrap().name(),
+            "hidden_ba605d2362e80055d3c05a1ce854903ae5e994c18bc9b5771cb0dd0e8170cbca"
+        );
+    }
+
+    #[test]
+    fn an_opening_that_breaks_a_rule_gives_no_definition() {
+        use serde_json::json;
+        let broken = |change: fn(&mut serde_json::Value)| {
+            let mut opening = opening();
+            change(&mut opening);
+            Opening::read(&opening_bytes(&opening)).is_err()
+        };
+        // A key no reader of this source knows, and a key that is absent.
+        assert!(broken(|o| o["pkce"] = json!("none")));
+        assert!(broken(|o| o["public"] = json!([])));
+        for key in [
+            "salt",
+            "host",
+            "client",
+            "client_auth",
+            "authorize",
+            "token",
+            "revoke",
+            "resource",
+            "paths",
+        ] {
+            let mut opening = opening();
+            opening.as_object_mut().unwrap().remove(key);
+            assert!(Opening::read(&opening_bytes(&opening)).is_err(), "{key}");
+        }
+        // The salt.
+        assert!(broken(
+            |o| o["salt"] = json!(crate::encoding::b64u(&[7u8; 31]))
+        ));
+        assert!(broken(
+            |o| o["salt"] = json!(crate::encoding::b64u(&[7u8; 33]))
+        ));
+        assert!(broken(|o| o["salt"] = json!(hex(&[7u8; 32]))));
+        // The host.
+        assert!(broken(|o| o["host"] = json!("MCP.provider.test")));
+        assert!(broken(|o| o["host"] = json!("mcp.provider.test:8443")));
+        assert!(broken(|o| o["host"] = json!("mcp.provider.test.")));
+        assert!(broken(|o| o["host"] = json!("127.0.0.1")));
+        assert!(broken(|o| o["host"] = json!("user@mcp.provider.test")));
+        assert!(broken(|o| o["host"] = json!("mcp.provider.test/x")));
+        assert!(broken(|o| o["host"] = json!("")));
+        // The client.
+        assert!(broken(|o| o["client"] = json!("public")));
+        assert!(broken(|o| o["client_auth"] = json!("bearer")));
+        assert!(broken(|o| o["client_auth"] = json!("basic")));
+        assert!(broken(|o| o["client_auth"] = json!("body")));
+        // The paths of the three addresses.
+        assert!(broken(|o| o["authorize"] = json!("oauth/authorize")));
+        assert!(broken(|o| o["authorize"] = json!("")));
+        assert!(broken(|o| o["authorize"] = json!("/oauth//authorize")));
+        assert!(broken(|o| o["authorize"] = json!("/oauth/authorize?x=1")));
+        assert!(broken(|o| o["token"] = json!("/oauth/token#x")));
+        assert!(broken(|o| o["token"] = json!("/oauth/t%6fken")));
+        assert!(broken(|o| o["token"] = json!("/oauth/../token")));
+        assert!(broken(|o| o["token"] = json!("/oauth/to ken")));
+        assert!(broken(
+            |o| o["token"] = json!("https://other.provider.test/token")
+        ));
+        assert!(broken(|o| o["revoke"] = json!("oauth/revoke")));
+        assert!(broken(|o| o["revoke"] = json!(7)));
+        // The token address and the revocation address are out of the reach of forward.
+        assert!(broken(|o| o["token"] = json!("/mcp")));
+        assert!(broken(|o| o["revoke"] = json!("/mcp")));
+        // The paths a token goes to.
+        assert!(broken(|o| o["paths"] = json!([])));
+        assert!(broken(|o| o["paths"] = json!(["/mcp", "/mcp"])));
+        assert!(broken(|o| o["paths"] = json!(["mcp"])));
+        assert!(broken(|o| o["paths"] = json!(["/mcp?x=1"])));
+        assert!(broken(|o| o["paths"] = json!(["/mcp", "/a//b"])));
+        assert!(broken(|o| o["paths"] = json!("/mcp")));
+        assert!(broken(|o| {
+            o["paths"] = json!((0..17).map(|at| format!("/mcp/{at}")).collect::<Vec<_>>());
+            o["resource"] = json!("");
+        }));
+        // The resource.
+        assert!(broken(
+            |o| o["resource"] = json!("https://other.provider.test/mcp")
+        ));
+        assert!(broken(
+            |o| o["resource"] = json!("https://mcp.provider.test/other")
+        ));
+        assert!(broken(
+            |o| o["resource"] = json!("http://mcp.provider.test/mcp")
+        ));
+        assert!(broken(
+            |o| o["resource"] = json!("https://mcp.provider.test/mcp/")
+        ));
+        assert!(broken(|o| o["resource"] = json!(null)));
+        // The bytes: a key that stands twice, a value that is no object, and the length.
+        let twice = OPENING.replacen("\"host\":", "\"host\":\"a.provider.test\",\"host\":", 1);
+        assert_ne!(twice, OPENING);
+        assert!(Opening::read(twice.as_bytes()).is_err());
+        assert!(Opening::read(format!("[{OPENING}]").as_bytes()).is_err());
+        assert!(Opening::read(b"").is_err());
+        let fits = format!(
+            "{OPENING}{}",
+            " ".repeat(limits::OPENING_BYTES - OPENING.len())
+        );
+        assert!(Opening::read(fits.as_bytes()).is_ok());
+        assert!(Opening::read(format!("{fits} ").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_file_states_a_definition_in_full_or_by_its_commitment() {
+        use serde_json::json;
+        let definitions = file_with(OPENING_NAME, OPENING_COMMITMENT).unwrap();
+        // The names are the names of both forms, and a hidden definition is no definition
+        // before it is opened.
+        assert_eq!(definitions.names(), vec![OPENING_NAME, "sample"]);
+        assert!(definitions.get("sample").is_some());
+        assert!(definitions.get(OPENING_NAME).is_none());
+        assert_eq!(
+            definitions.commitment(OPENING_NAME).map(|bytes| hex(bytes)),
+            Some(OPENING_COMMITMENT.to_string())
+        );
+        assert!(definitions.commitment("sample").is_none());
+        assert!(is_hidden_name(OPENING_NAME) && !is_hidden_name("sample"));
+
+        // The commitment: 64 hexadecimal characters in lower case, and nothing beside it.
+        assert!(file_with(OPENING_NAME, &OPENING_COMMITMENT.to_uppercase()).is_err());
+        assert!(file_with(OPENING_NAME, &OPENING_COMMITMENT[..62]).is_err());
+        assert!(file_with(OPENING_NAME, "").is_err());
+        let parse =
+            |file: serde_json::Value| Definitions::parse(&serde_json::to_vec(&file).unwrap());
+        assert!(parse(json!({OPENING_NAME: {"commitment": 7}})).is_err());
+        assert!(parse(
+            json!({OPENING_NAME: {"commitment": OPENING_COMMITMENT, "client": "static"}})
+        )
+        .is_err());
+        assert!(parse(json!({OPENING_NAME: {}})).is_err());
+        // The name of a hidden definition, and the name of a definition stated in full.
+        for name in [
+            "sample",
+            "hidden_",
+            "hidden_26e9",
+            &OPENING_NAME.to_uppercase(),
+            &OPENING_NAME.replace("hidden_", "Hidden_"),
+            &format!("{OPENING_NAME}0"),
+        ] {
+            assert!(file_with(name, OPENING_COMMITMENT).is_err(), "{name}");
+        }
+        assert!(parse(json!({OPENING_NAME: sample()})).is_err());
+        assert!(parse(json!({"hidden_sample": sample()})).is_err());
+        assert!(parse(json!({"hiddensample": sample()})).is_ok());
+    }
+
+    #[test]
+    fn a_file_opens_only_the_hidden_definition_it_states() {
+        use serde_json::json;
+        let definitions = file_with(OPENING_NAME, OPENING_COMMITMENT).unwrap();
+        let opened = definitions.open(OPENING.as_bytes()).unwrap();
+        assert_eq!(opened.name(), OPENING_NAME);
+        let (name, definition) = opened.into_definition();
+        assert_eq!(name, OPENING_NAME);
+        assert!(definition
+            .check_address("https://mcp.provider.test/mcp")
+            .is_ok());
+
+        // The same bytes in another writing are another opening: the commitment is of the
+        // bytes.
+        assert!(definitions.open(format!("{OPENING} ").as_bytes()).is_err());
+        // Another path of the same host under the same salt: the name of the file, and another
+        // commitment than the one the file states.
+        let mut widened = opening();
+        widened["paths"] = json!(["/mcp", "/admin"]);
+        let widened = opening_bytes(&widened);
+        assert_eq!(Opening::read(&widened).unwrap().name(), OPENING_NAME);
+        assert!(definitions.open(&widened).is_err());
+        // Another host or another salt: a name the file does not state.
+        let mut moved = opening();
+        moved["host"] = json!("other.provider.test");
+        moved["resource"] = json!("https://other.provider.test/mcp");
+        let moved = opening_bytes(&moved);
+        assert!(definitions.open(&moved).is_err());
+        let mut salted = opening();
+        salted["salt"] = json!(crate::encoding::b64u(&[8u8; 32]));
+        assert!(definitions.open(&opening_bytes(&salted)).is_err());
+        // A file that states the commitment of an opening under the name of another host does
+        // not open with it: the name is the one the opening gives.
+        let moved_opening = Opening::read(&moved).unwrap();
+        let mismatched = file_with(OPENING_NAME, &hex(moved_opening.commitment())).unwrap();
+        assert!(mismatched.open(&moved).is_err());
+        let renamed = file_with(moved_opening.name(), OPENING_COMMITMENT).unwrap();
+        assert!(renamed.open(OPENING.as_bytes()).is_err());
+        // An opening that breaks a rule opens nothing, whatever the file states.
+        let mut broken = opening();
+        broken["token"] = json!("/mcp");
+        let broken = opening_bytes(&broken);
+        let stated = file_with(OPENING_NAME, &hex(&commitment(&broken))).unwrap();
+        assert!(stated.open(&broken).is_err());
+    }
+
+    #[test]
+    fn the_definition_of_an_opening_is_the_definition_a_file_states_in_full() {
+        use serde_json::{json, Value};
+        // The definitions of this repository that have the form of a hidden definition: the
+        // opening of each, made of the host and the paths the file states, gives the
+        // definition the file states.
+        let file: Value = serde_json::from_slice(FIRST_RELEASE).unwrap();
+        let mut compared = 0;
+        for name in [
+            "mercury",
+            "dontaxi",
+            "dontaxi_test",
+            "paysign",
+            "paysign_test",
+        ] {
+            let Some(stated) = file.get(name) else {
+                continue;
+            };
+            let host = stated["api"][0]["host"].as_str().unwrap();
+            let origin = format!("https://{host}");
+            let path = |address: &Value| {
+                address
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix(&origin)
+                    .unwrap()
+                    .to_string()
+            };
+            let resource = stated["authorize"]["fixed"]
+                .as_array()
+                .unwrap()
+                .first()
+                .map_or(json!(""), |pair| pair[1].clone());
+            let revoke = match &stated["revoke"] {
+                Value::Null => Value::Null,
+                revoke => json!(path(&revoke["url"])),
+            };
+            let opening = json!({
+                "salt": crate::encoding::b64u(&[1u8; 32]),
+                "host": host,
+                "client": stated["client"],
+                "client_auth": stated["token"]["client_auth"],
+                "authorize": path(&stated["authorize"]["url"]),
+                "token": path(&stated["token"]["url"]),
+                "revoke": revoke,
+                "resource": resource,
+                "paths": stated["api"][0]["exact"],
+            });
+            let opened = Opening::read(&opening_bytes(&opening)).unwrap();
+            assert_eq!(opened.stated_in_full(), stated, "{name}");
+            compared += 1;
+        }
+        assert!(compared > 0);
     }
 }

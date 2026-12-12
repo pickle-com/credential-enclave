@@ -3,6 +3,7 @@
 
 mod boot;
 mod commands;
+mod definitions;
 mod forward;
 mod log_list;
 mod mail;
