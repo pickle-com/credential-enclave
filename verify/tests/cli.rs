@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn vectors() -> Value {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../protocol/vectors.json");
@@ -154,6 +154,102 @@ fn a_definition_file_is_judged_by_the_rules() {
     assert!(error.starts_with("not verified: "), "{error}");
 }
 
+/// The value of a line of a report, by the name the line begins with.
+fn reported<'a>(output: &'a str, name: &str) -> Option<&'a str> {
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{name:<20}")))
+}
+
+#[test]
+fn an_opening_is_judged_by_the_rules_of_openings_and_by_the_file_that_states_it() {
+    let vectors = vectors();
+    let hidden = &vectors["hidden_definition"];
+    let committed = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../definitions/definitions.json"
+    );
+    let stated: Value = serde_json::from_slice(&std::fs::read(committed).unwrap()).unwrap();
+    let cases = hidden["cases"].as_array().unwrap();
+    // The opening a file states for a name: two cases of one host under one salt have one
+    // name, and a file states one commitment for it.
+    let mut openings = std::collections::BTreeMap::new();
+    let mut every = stated.clone();
+    for (index, case) in cases.iter().enumerate() {
+        let name = case["definition_name"].as_str().unwrap();
+        let commitment = case["commitment"].as_str().unwrap();
+        let opening = file(
+            &format!("opening-{index}.json"),
+            case["opening_text"].as_str().unwrap().as_bytes(),
+        );
+        // The opening by itself: the name and the commitment a definition file states it by,
+        // and the definition a node makes of it.
+        let (status, output, _) = run(&["hidden", &opening]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(reported(&output, "name"), Some(name));
+        assert_eq!(reported(&output, "commitment"), Some(commitment));
+        let made: Value = serde_json::from_str(reported(&output, "definition").unwrap()).unwrap();
+        assert_eq!(made, case["definition"]);
+        assert!(
+            output.ends_with("the opening keeps the rules of the openings of hidden definitions\n")
+        );
+
+        // A file that states the hidden definition takes the opening, and the committed file,
+        // which does not state it, does not.
+        let mut stating = stated.clone();
+        stating[name] = json!({"commitment": commitment});
+        every[name] = json!({"commitment": commitment});
+        let stating = file(
+            &format!("stating-{index}.json"),
+            stating.to_string().as_bytes(),
+        );
+        let (status, output, _) = run(&["definitions", &stating, "--opening", &opening]);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(reported(&output, "name"), Some(name));
+        assert!(output.ends_with(
+            "every opening gives the name and the commitment of a hidden definition of the file\n"
+        ));
+        let (status, output, error) = run(&["definitions", committed, "--opening", &opening]);
+        assert_eq!((status, output.as_str()), (1, ""));
+        assert!(error.starts_with("not verified: "), "{error}");
+        // A file that states another commitment under that name does not take it either.
+        let mut other = stated.clone();
+        other[name] = json!({"commitment": "0".repeat(64)});
+        let other = file(&format!("other-{index}.json"), other.to_string().as_bytes());
+        let (status, output, _) = run(&["definitions", &other, "--opening", &opening]);
+        assert_eq!((status, output.as_str()), (1, ""));
+        openings.insert(name, opening);
+    }
+    // Every opening of a file at once.
+    let every = file("stating-every.json", every.to_string().as_bytes());
+    let mut arguments = vec!["definitions", every.as_str()];
+    for opening in openings.values() {
+        arguments.extend(["--opening", opening.as_str()]);
+    }
+    let (status, output, _) = run(&arguments);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(
+        output
+            .lines()
+            .filter(|line| line.starts_with("commitment"))
+            .count(),
+        openings.len()
+    );
+    assert!(openings.len() > 1 && openings.len() < cases.len());
+
+    // An opening that breaks a rule gives no name and no definition.
+    for (index, case) in hidden["refused"].as_array().unwrap().iter().enumerate() {
+        let opening = file(
+            &format!("refused-opening-{index}.json"),
+            case["opening_text"].as_str().unwrap().as_bytes(),
+        );
+        let (status, output, error) = run(&["hidden", &opening]);
+        let name = case["name"].as_str().unwrap();
+        assert_eq!((status, output.as_str()), (1, ""), "{name}");
+        assert!(error.starts_with("not verified: "), "{name}: {error}");
+    }
+}
+
 #[test]
 fn a_run_without_a_verdict_ends_with_the_status_2() {
     let proof = file("unread-proof.json", b"{}");
@@ -167,6 +263,12 @@ fn a_run_without_a_verdict_ends_with_the_status_2() {
         &["proof", "/no/such/file", "--kind", "node"],
         &["node", &proof, "--env", "prod"],
         &["definitions"],
+        &["definitions", &proof, "--opening"],
+        &["definitions", &proof, "--opening", "/no/such/file"],
+        &["definitions", &proof, "--kind", "node"],
+        &["hidden"],
+        &["hidden", "/no/such/file"],
+        &["hidden", &proof, "--opening", &proof],
         &["statement", &proof],
         &["attest", &proof],
     ] {

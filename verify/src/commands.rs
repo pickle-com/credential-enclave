@@ -1,9 +1,9 @@
-//! The four subcommands: each reads the files of its arguments and ends with a verdict.
+//! The five subcommands: each reads the files of its arguments and ends with a verdict.
 
 use std::fmt::Write as _;
 
 use credential_enclave_protocol::binding::{Env, LogStore};
-use credential_enclave_protocol::definitions::Definitions;
+use credential_enclave_protocol::definitions::{Definitions, Opening};
 use credential_enclave_protocol::encoding::{hex, read_strict_json};
 use credential_enclave_protocol::release::{
     read_statement, verify_operator_signature, verify_proof, ReleaseKind, ReleaseStatement, Trust,
@@ -84,7 +84,8 @@ pub fn run(command: &Command) -> End {
                 .as_ref()
                 .map(|(path, env)| (path.as_str(), *env)),
         ),
-        Command::Definitions { file } => definitions(file),
+        Command::Definitions { file, openings } => definitions(file, openings),
+        Command::Hidden { opening } => hidden(opening),
         Command::Statement { statement, proof } => statement_of_a_build(statement, proof),
     };
     ended.unwrap_or_else(|end| end)
@@ -210,15 +211,51 @@ fn proof(
     })
 }
 
-fn definitions(file: &str) -> Result<End, End> {
+/// The lines of an opening that was read: the name and the commitment it gives, its host, and
+/// the definition a node makes of it, as one line of JSON.
+fn opened(report: &mut String, opening: &Opening) {
+    line(report, "name", opening.name());
+    line(report, "commitment", &hex(opening.commitment()));
+    line(report, "host", opening.host());
+    line(report, "definition", &opening.stated_in_full().to_string());
+}
+
+fn definitions(file: &str, openings: &[String]) -> Result<End, End> {
     let bytes = read(file)?;
     let definitions = Definitions::parse(&bytes).map_err(End::not_verified)?;
     let mut report = String::new();
     line(&mut report, "sha256", &hex(&Sha256::digest(&bytes)));
     line(&mut report, "providers", &definitions.names().join(" "));
+    for path in openings {
+        let opening = definitions
+            .open(&read(path)?)
+            .map_err(|reason| End::not_verified(format!("{path}: {reason}")))?;
+        opened(&mut report, &opening);
+    }
     let _ = writeln!(
         report,
         "the file keeps the rules of the provider definitions"
+    );
+    if !openings.is_empty() {
+        let _ = writeln!(
+            report,
+            "every opening gives the name and the commitment of a hidden definition of the file"
+        );
+    }
+    Ok(End {
+        status: VERIFIED,
+        output: report,
+        error: String::new(),
+    })
+}
+
+fn hidden(opening: &str) -> Result<End, End> {
+    let opening = Opening::read(&read(opening)?).map_err(End::not_verified)?;
+    let mut report = String::new();
+    opened(&mut report, &opening);
+    let _ = writeln!(
+        report,
+        "the opening keeps the rules of the openings of hidden definitions"
     );
     Ok(End {
         status: VERIFIED,
