@@ -4,6 +4,7 @@
 mod boot;
 mod commands;
 mod forward;
+mod hidden;
 mod log_list;
 mod mail;
 mod oauth;

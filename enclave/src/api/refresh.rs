@@ -30,21 +30,22 @@ use axum::http::header::{HeaderValue, CONTENT_TYPE};
 use axum::response::Response;
 use credential_enclave_protocol::definitions::ClientKind;
 use credential_enclave_protocol::encoding::to_json;
-use credential_enclave_protocol::record::{Kind, Record};
+use credential_enclave_protocol::record::Record;
 use credential_enclave_protocol::ProtocolError;
 use hyper::body::Bytes;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use super::definitions::{definition_of, release_of};
+use super::definitions::{definition_of, provider_event, release_of};
 use super::oauth::{Client, ClientUse};
 use super::responses::Tokens;
-use super::{event, provider_of, record_of, respond_use, ApiError, JsonBody, Use};
+use super::{provider_of, record_of, respond_use, ApiError, JsonBody, Use};
 use crate::limits::Reservation;
 use crate::oauth::{
-    call_token_address, token_request, ClientId, ClientValues, OauthPlaintext, OauthRecord,
-    ProviderError, TokenGrant, TOKEN_RECORD_SHARE_BYTES, TOKEN_RESPONSE_SHARE_BYTES, TOKEN_TIMEOUT,
+    call_token_address, record_kinds, token_request, ClientId, ClientValues, OauthPlaintext,
+    OauthRecord, ProviderError, TokenGrant, TOKEN_RECORD_SHARE_BYTES, TOKEN_RESPONSE_SHARE_BYTES,
+    TOKEN_TIMEOUT,
 };
 use crate::state::{DefinitionRelease, Joined, Node, Refreshed, View};
 
@@ -112,7 +113,7 @@ async fn refreshed(node: &Arc<Node>, request: Request) -> Result<Response, ApiEr
     let client = Client::read(&body, definition, ClientUse::Token)?;
     drop(body);
     // 4 and 5
-    let (view, plaintext) = call.open(&record, &[Kind::Oauth, Kind::OauthImported])?;
+    let (view, plaintext) = call.open(&record, record_kinds(definition))?;
     let kind = record.kind().ok_or(ProtocolError::RecordInvalid)?;
     let opened = OauthRecord::of(kind, plaintext).ok_or(ProtocolError::NotAllowed)?;
 
@@ -202,11 +203,12 @@ impl Run {
     async fn prepare(&self, call: &Use<'_>, opened: OauthRecord) -> Result<Prepared, ApiError> {
         let definition = definition_of(&self.release, &self.record.provider)?;
         let destination = definition.token_destination()?;
-        let refresh = event(
+        let refresh = provider_event(
             "token_refresh",
             self.node.now_ms(),
             Some(&self.record.id),
             &self.context,
+            definition,
             json!({
                 "provider": self.record.provider,
                 "definitions": self.release.release,

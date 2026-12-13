@@ -44,6 +44,7 @@ pub const MAIL_PROVIDER: &str = "naver_mail";
 /// | --- | --- | --- | --- |
 /// | `oauth` | the name of a provider definition | `{"token":{token object},"obtained_ms":n}`, with `"client_id"` for a provider whose definition has the client `dynamic` | a node, from a token response it received itself |
 /// | `oauth_imported` | the name of a provider definition | as `oauth` | no component makes a new record of this kind. A refresh writes one again under the same kind |
+/// | `oauth_hidden` | the name of a hidden definition | as `oauth` | a node, from a token response it received itself under a hidden definition |
 /// | `app_password` | `naver_mail` | `{"username":"...","password":"..."}` | the secure program, or a node from a value the operator domain gave it |
 /// | `vault_password` | `vault` | `{"value":"..."}`, with `"source":"operator"` when a node made it | the secure program, or a node from a value the operator domain gave it |
 /// | `vault_totp` | `vault` | `{"value":"<the seed in base32>"}` | the secure program |
@@ -53,6 +54,7 @@ pub const MAIL_PROVIDER: &str = "naver_mail";
 pub enum Kind {
     Oauth,
     OauthImported,
+    OauthHidden,
     AppPassword,
     VaultPassword,
     VaultTotp,
@@ -62,9 +64,10 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 8] = [
         Kind::Oauth,
         Kind::OauthImported,
+        Kind::OauthHidden,
         Kind::AppPassword,
         Kind::VaultPassword,
         Kind::VaultTotp,
@@ -77,6 +80,7 @@ impl Kind {
         match self {
             Kind::Oauth => "oauth",
             Kind::OauthImported => "oauth_imported",
+            Kind::OauthHidden => "oauth_hidden",
             Kind::AppPassword => "app_password",
             Kind::VaultPassword => "vault_password",
             Kind::VaultTotp => "vault_totp",

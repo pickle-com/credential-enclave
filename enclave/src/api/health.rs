@@ -28,7 +28,9 @@ pub async fn health(State(node): State<Arc<Node>>) -> Response {
         role: boot.map(|boot| boot.values.role.as_str()),
         // The capabilities a node release added to the calls of this protocol. A caller
         // chooses what it does by a name in this list, not by the name of a release.
-        capabilities: [],
+        // `hidden_definitions`: the node reads a definition file with hidden definitions and
+        // takes their openings.
+        capabilities: ["hidden_definitions"],
         closing: node.is_closing(),
         credentials_expires_ms: node.store.credentials_expires_ms(now_ms),
         filled: node.is_filled(),

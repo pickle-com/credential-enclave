@@ -24,7 +24,7 @@ use axum::response::Response;
 use credential_enclave_protocol::definitions::{Definition, Inject, Target};
 use credential_enclave_protocol::encoding::hex;
 use credential_enclave_protocol::limits::BODY_BYTES;
-use credential_enclave_protocol::record::{Kind, Record};
+use credential_enclave_protocol::record::Record;
 use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::ProtocolError;
 use hyper::body::Bytes;
@@ -32,13 +32,15 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use super::definitions::{definition_of, release_of};
+use super::definitions::{definition_of, provider_event, release_of};
 use super::responses::{frame_response, stream_response, ForwardMeta, StreamElement, StreamEnd};
-use super::{event, provider_of, record_of, respond_use, ApiError, FrameRequest, JsonBody, Use};
+use super::{provider_of, record_of, respond_use, ApiError, FrameRequest, JsonBody, Use};
 use crate::egress::{self, EgressError, Exchange, OutboundBody, OutboundHeader, OutboundRequest};
 use crate::frame;
 use crate::limits::Reservation;
-use crate::oauth::{Credential, OauthPlaintext, OauthRecord, TOKEN_RECORD_SHARE_BYTES};
+use crate::oauth::{
+    record_kinds, Credential, OauthPlaintext, OauthRecord, TOKEN_RECORD_SHARE_BYTES,
+};
 use crate::response_check::{self, check_memory_bound, CheckedResponse, StreamCheck};
 use crate::state::{DefinitionRelease, Node};
 
@@ -212,6 +214,7 @@ fn caller_headers(request: &Value, rule: &Inject) -> Result<Vec<OutboundHeader>,
 /// A request object (`method`, `url`, `headers`) with its body, after the checks of its form:
 /// the method, the address check of the definition, and the headers of the caller.
 pub struct Checked<'a> {
+    definition: &'a Definition,
     method: String,
     target: Target,
     rule: &'a Inject,
@@ -244,6 +247,7 @@ impl<'a> Checked<'a> {
             .ok_or(ProtocolError::NotAllowed)?;
         let headers = caller_headers(request, rule)?;
         Ok(Checked {
+            definition,
             method: method.to_string(),
             target,
             rule,
@@ -261,11 +265,12 @@ impl<'a> Checked<'a> {
         context: &str,
         now_ms: u64,
     ) -> Value {
-        event(
+        provider_event(
             "provider_request",
             now_ms,
             Some(&record.id),
             context,
+            self.definition,
             json!({
                 "provider": record.provider,
                 "definitions": release.release,
@@ -533,7 +538,7 @@ async fn forwarded(node: &Arc<Node>, request: Request) -> Result<Response, ApiEr
     )?;
     let checked = Checked::read(meta.value(), payload, definition)?;
     // 4 and 5
-    let (view, plaintext) = call.open(&record, &[Kind::Oauth, Kind::OauthImported])?;
+    let (view, plaintext) = call.open(&record, record_kinds(definition))?;
     let kind = record.kind().ok_or(ProtocolError::RecordInvalid)?;
     let opened = OauthRecord::of(kind, plaintext).ok_or(ProtocolError::NotAllowed)?;
     // 6 to 9

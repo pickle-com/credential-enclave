@@ -11,6 +11,7 @@ usage:
   credential-enclave-verify proof PROOF --kind KIND [--file FILE]
                                  [--operator-signature SIGNATURE --env ENV]
   credential-enclave-verify definitions FILE
+  credential-enclave-verify opening OPENING
   credential-enclave-verify statement STATEMENT PROOF
 
   MATERIAL   the verification material of a node:
@@ -18,6 +19,7 @@ usage:
   PROOF      the proof of a release (proof.json)
   KIND       node, program or definitions
   FILE       the source of a secure program or a definition file
+  OPENING    the opening of a hidden definition
   SIGNATURE  an operator signature: {\"v\":4,\"env\":...,\"key\":...,\"sig\":...}
   STATEMENT  the statement.json of a build of your own
   ENV        prod, dev, alpha or local
@@ -43,6 +45,8 @@ pub enum Command {
     },
     /// Judge a definition file by the rules of the provider definitions.
     Definitions { file: String },
+    /// Judge the opening of a hidden definition, and name the definition it opens.
+    Opening { file: String },
     /// Compare the statement of a build of one's own with the statement of a proof.
     Statement { statement: String, proof: String },
 }
@@ -150,6 +154,10 @@ pub fn parse(arguments: &[String]) -> Result<Command, String> {
         "definitions" => {
             let [file] = words.files()?;
             Ok(Command::Definitions { file })
+        }
+        "opening" => {
+            let [file] = words.files()?;
+            Ok(Command::Opening { file })
         }
         "statement" => {
             let [statement, proof] = words.files()?;

@@ -1,9 +1,9 @@
-//! The four subcommands: each reads the files of its arguments and ends with a verdict.
+//! The five subcommands: each reads the files of its arguments and ends with a verdict.
 
 use std::fmt::Write as _;
 
 use credential_enclave_protocol::binding::{Env, LogStore};
-use credential_enclave_protocol::definitions::Definitions;
+use credential_enclave_protocol::definitions::{hidden_definition, Definitions};
 use credential_enclave_protocol::encoding::{hex, read_strict_json};
 use credential_enclave_protocol::release::{
     read_statement, verify_operator_signature, verify_proof, ReleaseKind, ReleaseStatement, Trust,
@@ -85,6 +85,7 @@ pub fn run(command: &Command) -> End {
                 .map(|(path, env)| (path.as_str(), *env)),
         ),
         Command::Definitions { file } => definitions(file),
+        Command::Opening { file } => opening(file),
         Command::Statement { statement, proof } => statement_of_a_build(statement, proof),
     };
     ended.unwrap_or_else(|end| end)
@@ -216,10 +217,38 @@ fn definitions(file: &str) -> Result<End, End> {
     let mut report = String::new();
     line(&mut report, "sha256", &hex(&Sha256::digest(&bytes)));
     line(&mut report, "providers", &definitions.names().join(" "));
+    line(&mut report, "hidden", &definitions.hidden_names().join(" "));
     let _ = writeln!(
         report,
         "the file keeps the rules of the provider definitions"
     );
+    Ok(End {
+        status: VERIFIED,
+        output: report,
+        error: String::new(),
+    })
+}
+
+/// Judges the opening of a hidden definition as a node does, and names the definition it
+/// opens: the entry a definition file has for it, the one host of its addresses, and its
+/// label.
+fn opening(file: &str) -> Result<End, End> {
+    let bytes = read(file)?;
+    let (name, definition) = hidden_definition(&bytes).map_err(End::not_verified)?;
+    let hidden = definition.hidden();
+    let mut report = String::new();
+    line(&mut report, "name", &name);
+    line(
+        &mut report,
+        "host",
+        hidden.map_or("", |hidden| hidden.host.as_str()),
+    );
+    line(
+        &mut report,
+        "label",
+        hidden.map_or("", |hidden| hidden.label.as_str()),
+    );
+    let _ = writeln!(report, "the file keeps the rules of an opening");
     Ok(End {
         status: VERIFIED,
         output: report,

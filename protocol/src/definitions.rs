@@ -35,12 +35,23 @@
 //! | `inject` | how `forward` puts the credential into a request: one rule or a list of rules, each `{"host", "header", "prefix", "basic_user", "paths"}` (`host` and `basic_user` are optional) |
 //! | `public`, `id_token_claims` | the values of a token response a node hands to its caller as public fields |
 //! | `api` | the addresses a request with a token of the provider can go to: a list of rules, each `{"host", "prefixes", "exact"}` with the optional `encoded_slash`, `denied` and `suffixes` |
+//!
+//! A value of the file can also be `null`. Such an entry is a hidden definition: its text is
+//! not in the file, and its name is `hidden_` followed by the SHA-256 of its opening. An
+//! opening is the text of one hidden definition with a random value, kept by the operator and
+//! given to a node together with the file ([`Definitions::opened`]). Nobody can read a hidden
+//! definition, so an opening cannot state what a reader checks in a public definition: it
+//! holds the keys of [`Opening`] and no other, a label, one host, the paths of that host and
+//! how a client states itself, and everything else of the definition is fixed by this module.
+//! The name of a hidden definition says nothing to a reader, so the events of its calls state
+//! its host and its label in place of the name ([`Hidden`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
-use crate::encoding::read_strict_json;
+use crate::encoding::{b64u, b64u_decode, hex, read_strict_json};
 use crate::record::MAIL_PROVIDER;
 use crate::{is_valid_name, limits, ProtocolError};
 
@@ -326,6 +337,19 @@ pub struct Definition {
     token_destination: Option<Destination>,
     #[serde(skip)]
     revoke_destination: Option<Destination>,
+    /// The host and the label of a hidden definition: set for a definition made of an
+    /// opening ([`Definitions::opened`]) and for no other.
+    #[serde(skip)]
+    hidden: Option<Hidden>,
+}
+
+/// What a hidden definition states of itself in the events of its calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hidden {
+    /// The one host all the addresses of the definition are of.
+    pub host: String,
+    /// The label of the opening of the definition.
+    pub label: String,
 }
 
 /// The host and the request target of a request to a provider.
@@ -687,6 +711,12 @@ impl Definition {
         self.revoke_destination.clone()
     }
 
+    /// The host and the label of a hidden definition. `None` for a definition whose text is
+    /// in the definition file.
+    pub fn hidden(&self) -> Option<&Hidden> {
+        self.hidden.as_ref()
+    }
+
     /// True when the address `host` + `path` is one a credential may be sent to.
     pub fn allows(&self, host: &str, path: &str) -> bool {
         self.api
@@ -700,6 +730,18 @@ impl Definition {
         self.inject
             .iter()
             .find(|rule| rule.host.is_empty() || rule.host == host)
+    }
+
+    /// The definition after it kept the rules of [`Definition::validate`], with the
+    /// destinations of its token address and its revocation address.
+    fn checked(mut self, name: &str) -> Result<Definition, String> {
+        self.validate(name)?;
+        self.token_destination = Some(Destination::of(endpoint(&self.token.url)?));
+        self.revoke_destination = match &self.revoke {
+            Some(revoke) => Some(Destination::of(endpoint(&revoke.url)?)),
+            None => None,
+        };
+        Ok(self)
     }
 
     /// The rules a definition keeps, besides the form of its JSON (the keys of the table of
@@ -888,11 +930,269 @@ impl Definition {
     }
 }
 
-/// The provider definitions of one definition file. Only [`Definitions::parse`] creates a
-/// value, so every definition of it kept the rules.
+/// The front of the name of a hidden definition.
+pub const HIDDEN_PREFIX: &str = "hidden_";
+
+/// True when `name` has the form of the name of a hidden definition: `hidden_` followed by 64
+/// lower-case hexadecimal characters.
+pub fn is_hidden_name(name: &str) -> bool {
+    name.strip_prefix(HIDDEN_PREFIX).is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// The name of the hidden definition an opening opens: `hidden_` and the SHA-256 of the bytes
+/// of the opening. A name names one text: an opening that differs in one byte has another name.
+pub fn hidden_name(opening: &[u8]) -> String {
+    format!("{HIDDEN_PREFIX}{}", hex(&Sha256::digest(opening)))
+}
+
+/// True when `host` can be the host of a hidden definition: at most 80 bytes, two labels or
+/// more, each label 1 to 63 characters of `a` to `z`, `0` to `9` and `-` that neither begins
+/// nor ends with `-`, and a last label that begins with a letter.
+///
+/// The access record of a device shows this host on every row of a use of the definition,
+/// and the host is what tells the reader which server the definition is of. So the form is
+/// narrower than the one of the host of a public definition: a host that is long enough to be
+/// cut on a display, or whose last label a reader could take for a number, is no host of a
+/// hidden definition.
+pub fn is_hidden_host(host: &str) -> bool {
+    if host.len() > limits::HIDDEN_HOST_BYTES {
+        return false;
+    }
+    let labels: Vec<&[u8]> = host.split('.').map(str::as_bytes).collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            (1..=limits::HOST_LABEL_BYTES).contains(&label.len())
+                && label
+                    .iter()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+                && label.first() != Some(&b'-')
+                && label.last() != Some(&b'-')
+        })
+        && labels
+            .last()
+            .and_then(|label| label.first())
+            .is_some_and(u8::is_ascii_lowercase)
+}
+
+/// True when `label` can be the label of a hidden definition: 1 to 64 characters of `a` to
+/// `z`, `0` to `9` and `_`, the first of them a letter.
+///
+/// The label is the name the operator gave the server of the definition. The access record
+/// of a device shows it beside the host, so its form is one a display shows whole and that
+/// cannot be taken for a host: it holds no `.`.
+pub fn is_hidden_label(label: &str) -> bool {
+    (1..=limits::HIDDEN_LABEL_BYTES).contains(&label.len())
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        && label.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+}
+
+/// True when `path` can be a path of an opening: it begins with `/`, is printable ASCII, and
+/// holds neither `//`, `?`, `#`, `%` nor `\`. So `https://{host}{path}` is an address of the
+/// host of the opening and of no other host, however an address is read.
+fn is_opening_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        && !path.contains("//")
+        && !path.contains(['?', '#', '%', '\\'])
+}
+
+/// The paths of the host of a hidden definition a credential may be sent to.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpeningApi {
+    pub exact: Vec<String>,
+    pub prefixes: Vec<String>,
+}
+
+/// The opening of a hidden definition: everything a hidden definition can state.
+///
+/// | Key | Meaning |
+/// | --- | --- |
+/// | `salt` | the base64url of 32 random bytes. It keeps a reader from finding the text of a hidden definition by hashing guesses |
+/// | `label` | the name the operator gave the server of the definition ([`is_hidden_label`]). The events of the calls under the definition state it beside the host |
+/// | `host` | the host of the definition ([`is_hidden_host`]). Every address of the definition is an address of this host |
+/// | `authorize`, `token` | the paths of the authorization address and of the token address |
+/// | `revoke` | the path of the revocation address, or null |
+/// | `client` | `static` or `dynamic`, as in a public definition |
+/// | `client_auth` | how a client states itself at the token address and at the revocation address: `basic`, `body` or `none` |
+/// | `resource` | a path, or null. With a path, an authorization address and a token request carry the parameter `resource` with `https://{host}{path}` |
+/// | `api` | `{"exact", "prefixes"}`: the paths of the host a request with a token may go to |
+///
+/// An opening holds these keys, all of them, and no other. What a public definition states
+/// besides them is fixed by [`Opening::definition`]: PKCE with `S256`, `scope` as the one
+/// parameter a caller may set, a token request with a form body and no further header, the
+/// token in `Authorization: Bearer`, and `scope`, `expires_in` and `token_type` as the only
+/// values of a token response that leave the node. A reader checks these in a public
+/// definition. Nobody reads a hidden one, so it cannot state them.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Opening {
+    pub salt: String,
+    pub label: String,
+    pub host: String,
+    pub authorize: String,
+    pub token: String,
+    pub revoke: Option<String>,
+    pub client: ClientKind,
+    pub client_auth: ClientAuth,
+    pub resource: Option<String>,
+    pub api: OpeningApi,
+}
+
+/// The keys of an opening.
+const OPENING_KEYS: [&str; 10] = [
+    "salt",
+    "label",
+    "host",
+    "authorize",
+    "token",
+    "revoke",
+    "client",
+    "client_auth",
+    "resource",
+    "api",
+];
+
+impl Opening {
+    /// Reads the bytes of an opening: at most 4,096 bytes of UTF-8, one JSON object that is
+    /// read in one way and holds the keys of the table of [`Opening`], all of them and no
+    /// other. The salt is the base64url of 32 bytes, the label keeps [`is_hidden_label`], and
+    /// the host keeps [`is_hidden_host`].
+    pub fn read(bytes: &[u8]) -> Result<Opening, String> {
+        if bytes.len() > limits::OPENING_BYTES {
+            return Err("an opening is longer than 4,096 bytes".to_string());
+        }
+        let value = read_strict_json(bytes)
+            .filter(serde_json::Value::is_object)
+            .ok_or("an opening is not one JSON object that is read in one way")?;
+        let keys = value.as_object().map_or(0, serde_json::Map::len);
+        if keys != OPENING_KEYS.len() || OPENING_KEYS.iter().any(|key| value.get(key).is_none()) {
+            return Err("an opening does not hold exactly the keys of an opening".to_string());
+        }
+        let opening: Opening = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        let salt = b64u_decode(&opening.salt).map_err(|_| "the salt is not base64url")?;
+        if salt.len() != 32 || b64u(&salt) != opening.salt {
+            return Err("the salt is not the base64url of 32 bytes".to_string());
+        }
+        if !is_hidden_label(&opening.label) {
+            return Err("the label is no label of a hidden definition".to_string());
+        }
+        if !is_hidden_host(&opening.host) {
+            return Err("the host is no host of a hidden definition".to_string());
+        }
+        let paths = [&opening.authorize, &opening.token]
+            .into_iter()
+            .chain(&opening.revoke)
+            .chain(&opening.resource)
+            .chain(&opening.api.exact)
+            .chain(&opening.api.prefixes);
+        for path in paths {
+            if !is_opening_path(path) {
+                return Err(format!("{path}: no path of an opening"));
+            }
+        }
+        Ok(opening)
+    }
+
+    /// The definition this opening states, before the rules of a definition are checked.
+    fn definition(&self) -> Definition {
+        let address = |path: &str| format!("https://{}{path}", self.host);
+        let fixed: Vec<(String, String)> = self
+            .resource
+            .iter()
+            .map(|path| ("resource".to_string(), address(path)))
+            .collect();
+        let field = |path: &str, kind: FieldType, max: Option<usize>| PublicField {
+            path: path.to_string(),
+            kind,
+            max,
+        };
+        Definition {
+            client: self.client,
+            authorize: Authorize {
+                url: address(&self.authorize),
+                fixed: fixed.clone(),
+                allowed: vec!["scope".to_string()],
+                key_param: String::new(),
+            },
+            scope_param: "scope".to_string(),
+            scope_delimiter: " ".to_string(),
+            scopes: None,
+            pkce: Pkce::S256,
+            token: Token {
+                url: address(&self.token),
+                client_auth: self.client_auth,
+                body: BodyFormat::Form,
+                headers: Vec::new(),
+                bearer: String::new(),
+                fixed,
+                ok_field: String::new(),
+            },
+            token_container: String::new(),
+            revoke: self.revoke.as_ref().map(|path| Revoke {
+                url: address(path),
+                client_auth: self.client_auth,
+                bearer: String::new(),
+            }),
+            inject: vec![Inject {
+                host: String::new(),
+                header: "Authorization".to_string(),
+                prefix: "Bearer ".to_string(),
+                basic_user: String::new(),
+                paths: vec!["access_token".to_string()],
+            }],
+            public: vec![
+                field("scope", FieldType::String, Some(PUBLIC_STRING_BYTES)),
+                field("expires_in", FieldType::Integer, None),
+                field("token_type", FieldType::String, Some(32)),
+            ],
+            id_token_claims: Vec::new(),
+            api: vec![ApiRule {
+                host: self.host.clone(),
+                prefixes: self.api.prefixes.clone(),
+                exact: self.api.exact.clone(),
+                suffixes: Vec::new(),
+                encoded_slash: false,
+                denied: Vec::new(),
+            }],
+            token_destination: None,
+            revoke_destination: None,
+            hidden: Some(Hidden {
+                host: self.host.clone(),
+                label: self.label.clone(),
+            }),
+        }
+    }
+}
+
+/// The name and the definition of the hidden definition the bytes of an opening state: what
+/// a node makes of an opening. The opening keeps the rules of [`Opening::read`], and the
+/// definition it states keeps every rule of a definition.
+pub fn hidden_definition(opening: &[u8]) -> Result<(String, Definition), String> {
+    let name = hidden_name(opening);
+    let definition = Opening::read(opening)
+        .map_err(|error| format!("{name}: {error}"))?
+        .definition()
+        .checked(&name)?;
+    Ok((name, definition))
+}
+
+/// The provider definitions of one definition file. Only [`Definitions::parse`] and
+/// [`Definitions::opened`] create a value, so every definition of it kept the rules.
 #[derive(Clone, Debug)]
 pub struct Definitions {
+    /// The definitions a call can be handled by: those whose text is in the file, and the
+    /// hidden ones an opening was given for.
     providers: BTreeMap<String, Definition>,
+    /// The names of the hidden definitions of the file, opened or not.
+    hidden: BTreeSet<String>,
 }
 
 impl Definitions {
@@ -902,6 +1202,9 @@ impl Definitions {
     /// - The bytes are at most 262,144 bytes of UTF-8 and one JSON object, with at most 32
     ///   arrays and objects inside one another and no object that names a key twice. The name
     ///   of a provider keeps the rule of the names and is not `naver_mail`.
+    /// - A value is a definition or `null`. An entry whose value is `null` is a hidden
+    ///   definition, and its name has the form of [`is_hidden_name`]. No other entry has a
+    ///   name of that form.
     /// - A definition holds the keys of the table of this module and no other key, in any of
     ///   its objects, and each value is one the table names.
     /// - The authorization address, the token address and the revocation address have the
@@ -930,30 +1233,86 @@ impl Definitions {
         if bytes.len() > limits::DEFINITIONS_BYTES {
             return Err("the definitions are longer than 262,144 bytes".to_string());
         }
-        let value = read_strict_json(bytes)
-            .filter(serde_json::Value::is_object)
-            .ok_or("the definitions are not one JSON object that is read in one way")?;
-        let mut providers: BTreeMap<String, Definition> =
-            serde_json::from_value(value).map_err(|error| error.to_string())?;
-        for (name, definition) in &mut providers {
-            definition.validate(name)?;
-            definition.token_destination = Some(Destination::of(endpoint(&definition.token.url)?));
-            definition.revoke_destination = match &definition.revoke {
-                Some(revoke) => Some(Destination::of(endpoint(&revoke.url)?)),
-                None => None,
-            };
+        let entries = match read_strict_json(bytes) {
+            Some(serde_json::Value::Object(entries)) => entries,
+            _ => {
+                return Err(
+                    "the definitions are not one JSON object that is read in one way".to_string(),
+                )
+            }
+        };
+        let mut providers = BTreeMap::new();
+        let mut hidden = BTreeSet::new();
+        for (name, entry) in entries {
+            if entry.is_null() {
+                if !is_hidden_name(&name) {
+                    return Err(format!(
+                        "{name}: a hidden definition whose name is not hidden_ and a SHA-256"
+                    ));
+                }
+                hidden.insert(name);
+                continue;
+            }
+            if is_hidden_name(&name) {
+                return Err(format!(
+                    "{name}: a definition with the name of a hidden definition"
+                ));
+            }
+            let definition: Definition =
+                serde_json::from_value(entry).map_err(|error| format!("{name}: {error}"))?;
+            providers.insert(name.clone(), definition.checked(&name)?);
         }
-        Ok(Definitions { providers })
+        Ok(Definitions { providers, hidden })
     }
 
-    /// The definition of a provider.
+    /// The definitions with the hidden definitions the openings open. An opening is used
+    /// only when `hidden_` and the SHA-256 of its bytes is the name of a hidden definition of
+    /// this file: so the public ledger, which records the file, binds the whole text of a
+    /// hidden definition. The definition an opening states keeps every rule of a definition.
+    /// One opening that is not taken refuses all of them, as one rule a file breaks refuses
+    /// the file.
+    ///
+    /// The openings together are at most 262,144 bytes.
+    pub fn opened(&self, openings: &[Vec<u8>]) -> Result<Definitions, String> {
+        let total: usize = openings.iter().map(Vec::len).sum();
+        if total > limits::DEFINITIONS_BYTES {
+            return Err("the openings are longer than 262,144 bytes".to_string());
+        }
+        let mut providers = self.providers.clone();
+        for bytes in openings {
+            let (name, definition) = hidden_definition(bytes)?;
+            if !self.hidden.contains(&name) {
+                return Err(format!(
+                    "{name}: an opening of no hidden definition of the file"
+                ));
+            }
+            providers.insert(name, definition);
+        }
+        Ok(Definitions {
+            providers,
+            hidden: self.hidden.clone(),
+        })
+    }
+
+    /// The definition of a provider: one whose text is in the file, or a hidden one that was
+    /// opened.
     pub fn get(&self, provider: &str) -> Option<&Definition> {
         self.providers.get(provider)
     }
 
-    /// The names of the providers, in byte order.
+    /// True when `provider` is the name of a hidden definition of the file, opened or not.
+    pub fn is_hidden(&self, provider: &str) -> bool {
+        self.hidden.contains(provider)
+    }
+
+    /// The names of the providers a call can be handled by, in byte order.
     pub fn names(&self) -> Vec<&str> {
         self.providers.keys().map(String::as_str).collect()
+    }
+
+    /// The names of the hidden definitions of the file, opened or not, in byte order.
+    pub fn hidden_names(&self) -> Vec<&str> {
+        self.hidden.iter().map(String::as_str).collect()
     }
 }
 
@@ -969,8 +1328,6 @@ mod tests {
         assert_eq!(
             definitions.names(),
             vec![
-                "dontaxi",
-                "dontaxi_test",
                 "github",
                 "google_workspace",
                 "granola",
@@ -978,12 +1335,17 @@ mod tests {
                 "mercury",
                 "microsoft",
                 "notion",
-                "paysign",
-                "paysign_test",
                 "slack",
                 "x",
             ]
         );
+        // The hidden definitions of the file: no call is handled by one before its opening
+        // was given.
+        assert_eq!(definitions.hidden_names().len(), 5);
+        for name in definitions.hidden_names() {
+            assert!(is_hidden_name(name));
+            assert!(definitions.get(name).is_none());
+        }
         let google = definitions.get("google_workspace").unwrap();
         assert_eq!(google.pkce, Pkce::S256);
         assert_eq!(
@@ -1020,6 +1382,228 @@ mod tests {
 
     fn parse(definition: &serde_json::Value) -> Result<Definitions, String> {
         Definitions::parse(&serde_json::to_vec(&serde_json::json!({"sample": definition})).unwrap())
+    }
+
+    /// One opening that keeps the rules, as the bytes of a JSON value a test changes.
+    fn opening(change: impl Fn(&mut serde_json::Value)) -> Vec<u8> {
+        let mut value = serde_json::json!({
+            "salt": b64u(&[7u8; 32]),
+            "label": "provider_test",
+            "host": "mcp.provider.test",
+            "authorize": "/oauth/authorize",
+            "token": "/oauth/token",
+            "revoke": "/oauth/revoke",
+            "client": "dynamic",
+            "client_auth": "none",
+            "resource": "/mcp",
+            "api": {"exact": ["/mcp"], "prefixes": []},
+        });
+        change(&mut value);
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    /// A definition file whose one entry is the hidden definition `opening` opens.
+    fn hidden_file(opening: &[u8]) -> Definitions {
+        let file = serde_json::json!({ hidden_name(opening): null });
+        Definitions::parse(&serde_json::to_vec(&file).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_hidden_definition_is_the_text_its_name_is_the_hash_of() {
+        let bytes = opening(|_| {});
+        let name = hidden_name(&bytes);
+        let file = hidden_file(&bytes);
+        assert!(file.is_hidden(&name));
+        assert!(file.get(&name).is_none());
+        assert!(file.names().is_empty());
+
+        let opened = file.opened(std::slice::from_ref(&bytes)).unwrap();
+        assert_eq!(opened.names(), vec![name.as_str()]);
+        let definition = opened.get(&name).unwrap();
+        assert_eq!(
+            definition.hidden(),
+            Some(&Hidden {
+                host: "mcp.provider.test".to_string(),
+                label: "provider_test".to_string(),
+            })
+        );
+        assert_eq!(definition.pkce, Pkce::S256);
+        assert_eq!(
+            definition.authorize.url,
+            "https://mcp.provider.test/oauth/authorize"
+        );
+        let resource = vec![(
+            "resource".to_string(),
+            "https://mcp.provider.test/mcp".to_string(),
+        )];
+        assert_eq!(definition.authorize.fixed, resource);
+        assert_eq!(definition.token.fixed, resource);
+        assert_eq!(definition.authorize.allowed, vec!["scope"]);
+        assert!(definition.authorize.key_param.is_empty());
+        assert!(definition.token.headers.is_empty());
+        assert_eq!(
+            definition.token_destination().unwrap().host(),
+            "mcp.provider.test"
+        );
+        assert_eq!(
+            definition.revoke_destination().unwrap().host(),
+            "mcp.provider.test"
+        );
+        assert!(definition.allows("mcp.provider.test", "/mcp"));
+        assert!(!definition.allows("mcp.provider.test", "/oauth/token"));
+        let public: Vec<&str> = definition
+            .public
+            .iter()
+            .map(|field| field.path.as_str())
+            .collect();
+        assert_eq!(public, vec!["scope", "expires_in", "token_type"]);
+
+        // An opening that differs in one byte has another name: the file does not take it,
+        // and one opening that is not taken refuses all of them.
+        let other = opening(|value| value["token"] = "/oauth/other".into());
+        assert!(file.opened(std::slice::from_ref(&other)).is_err());
+        assert!(file.opened(&[bytes.clone(), other]).is_err());
+        // An opening with another label is another definition.
+        let relabelled = opening(|value| value["label"] = "provider".into());
+        assert_ne!(hidden_name(&relabelled), name);
+        assert!(file.opened(std::slice::from_ref(&relabelled)).is_err());
+        // A definition whose text is in a file is no hidden definition.
+        let public = parse(&sample()).unwrap();
+        assert_eq!(public.get("sample").unwrap().hidden(), None);
+    }
+
+    #[test]
+    fn a_hidden_entry_and_a_definition_are_told_apart_by_the_name_and_the_value() {
+        let name = hidden_name(&opening(|_| {}));
+        let file =
+            |value: serde_json::Value| Definitions::parse(&serde_json::to_vec(&value).unwrap());
+        use serde_json::json;
+        assert!(file(json!({ name.clone(): null, "sample": sample() })).is_ok());
+        // A definition under the name of a hidden definition, and null under another name.
+        assert!(file(json!({ name.clone(): sample() })).is_err());
+        assert!(file(json!({ "sample": null })).is_err());
+        assert!(file(json!({ "hidden_abc": null })).is_err());
+        assert!(file(json!({ name.to_uppercase(): null })).is_err());
+        // A value that is neither a definition nor null.
+        assert!(file(json!({ name.clone(): {} })).is_err());
+        assert!(file(json!({ name: true })).is_err());
+    }
+
+    #[test]
+    fn an_opening_states_its_keys_and_nothing_else() {
+        let taken = |bytes: &[u8]| hidden_file(bytes).opened(&[bytes.to_vec()]).is_ok();
+        assert!(taken(&opening(|_| {})));
+        assert!(taken(&opening(
+            |value| value["revoke"] = serde_json::Value::Null
+        )));
+        assert!(taken(&opening(
+            |value| value["resource"] = serde_json::Value::Null
+        )));
+        assert!(taken(&opening(|value| {
+            value["client"] = "static".into();
+            value["client_auth"] = "basic".into();
+        })));
+        assert!(taken(&opening(|value| {
+            value["api"] = serde_json::json!({"exact": [], "prefixes": ["/v1"]})
+        })));
+        use serde_json::json;
+        let refused: [fn(&mut serde_json::Value); 19] = [
+            // A key an opening does not have: what a public definition states besides the
+            // keys of an opening is not stated by a hidden one.
+            |value| value["pkce"] = json!("none"),
+            |value| value["fixed"] = json!([["code_challenge", "known"]]),
+            |value| value["headers"] = json!([["Host", "other.test"]]),
+            |value| value["public"] = json!([{"path": "secret", "type": "string", "max": 64}]),
+            // A key that is missing.
+            |value| {
+                value.as_object_mut().unwrap().remove("revoke");
+            },
+            |value| {
+                value.as_object_mut().unwrap().remove("resource");
+            },
+            |value| {
+                value.as_object_mut().unwrap().remove("label");
+            },
+            // The salt, the label and the host.
+            |value| value["salt"] = json!("short"),
+            |value| value["label"] = json!("Provider"),
+            |value| value["host"] = json!("localhost"),
+            |value| value["host"] = json!("Mcp.provider.test"),
+            // An address of another host cannot be written: a path is a path of the host.
+            |value| value["token"] = json!("//other.test/token"),
+            |value| value["authorize"] = json!("oauth/authorize"),
+            |value| value["resource"] = json!("/mcp?x=1"),
+            |value| value["revoke"] = json!("/oauth\\revoke"),
+            |value| value["token"] = json!("@other.test/token"),
+            // A client without a secret states its id only.
+            |value| value["client_auth"] = json!("basic"),
+            // The token address is not reachable by a request with a token.
+            |value| value["api"] = json!({"exact": ["/oauth/token"], "prefixes": []}),
+            |value| value["api"] = json!({"exact": [], "prefixes": []}),
+        ];
+        for change in refused {
+            let bytes = opening(change);
+            assert!(!taken(&bytes), "{}", String::from_utf8_lossy(&bytes));
+        }
+        // More than 4,096 bytes.
+        let long = opening(|value| {
+            value["api"] = json!({"exact": ["/".to_string() + &"a".repeat(4096)], "prefixes": []})
+        });
+        assert!(!taken(&long));
+    }
+
+    #[test]
+    fn the_label_of_a_hidden_definition_is_a_name_that_is_no_host() {
+        for label in ["a", "provider", "provider_test", "p2", &"a".repeat(64)] {
+            assert!(is_hidden_label(label), "{label}");
+        }
+        for label in [
+            "",
+            "Provider",
+            "2provider",
+            "_provider",
+            "provider.test",
+            "provider-test",
+            "provider test",
+            "provider\n",
+            &"a".repeat(65),
+        ] {
+            assert!(!is_hidden_label(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn the_host_of_a_hidden_definition_is_one_a_display_shows_whole() {
+        for host in [
+            "mcp.provider.test",
+            "a.co",
+            "dev-api.provider-name.example.co.kr",
+            "xn--9t4b11yi5a.kr",
+        ] {
+            assert!(is_hidden_host(host), "{host}");
+        }
+        let long = format!("{}.test", "a".repeat(76));
+        assert_eq!(long.len(), 81);
+        for host in [
+            "",
+            "localhost",
+            "provider.123",
+            "provider.0x7f",
+            ".provider.test",
+            "provider.test.",
+            "provider..test",
+            "-a.provider.test",
+            "a-.provider.test",
+            "Provider.test",
+            "provider.test:443",
+            "provider.test/path",
+            "1.2.3.4",
+            long.as_str(),
+        ] {
+            assert!(!is_hidden_host(host), "{host}");
+        }
+        assert!(is_hidden_host(&format!("{}.test", "a".repeat(63))));
+        assert!(!is_hidden_host(&format!("{}.test", "a".repeat(64))));
     }
 
     #[test]

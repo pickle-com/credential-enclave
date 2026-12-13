@@ -2,18 +2,20 @@
 //! the revocation address, the token object, its merge rules and the public fields.
 //!
 //! Tokens are issued to the node and stay in it. This module owns the types that hold them:
-//! the response of a token address ([`TokenResponse`]), the plaintext of a record of kind
-//! `oauth` or `oauth_imported` ([`OauthRecord`], [`OauthPlaintext`]), the credential of a
-//! request ([`Credential`]) and the PKCE verifier ([`PkceVerifier`]). Their fields are private
-//! to this module and are secrets of the protocol crate, so no other module of the node can
-//! read a token.
+//! the response of a token address ([`TokenResponse`]), the plaintext of a record that holds
+//! a token ([`OauthRecord`], [`OauthPlaintext`]), the credential of a request ([`Credential`])
+//! and the PKCE verifier ([`PkceVerifier`]). Their fields are private to this module and are
+//! secrets of the protocol crate, so no other module of the node can read a token.
 //!
 //! The kind of a record says where its token came from. A record of kind `oauth` holds a token
-//! a node received from the token address itself. A record of kind `oauth_imported` holds a
-//! token the operator domain had before the device of the account encrypted it. The node keeps
-//! the two apart: a plaintext carries its kind from the record it was opened from to the
-//! record it is sealed into, a token response becomes kind `oauth` only, and `oauth/merge`
-//! takes kind `oauth` only.
+//! a node received from the token address of a definition whose text is public. A record of
+//! kind `oauth_hidden` holds a token a node received from the token address of a hidden
+//! definition. A record of kind `oauth_imported` holds a token the operator domain had before
+//! the device of the account encrypted it. The node keeps the three apart: a plaintext
+//! carries its kind from the record it was opened from to the record it is sealed into, a
+//! token response becomes the kind of its definition only ([`issued_kind`]), `oauth/merge`
+//! takes that kind only, and a call uses a record with a definition only when the kind of
+//! the record is one of that definition ([`record_kinds`]).
 //!
 //! What leaves this module, and in which form:
 //!
@@ -77,10 +79,9 @@ const TOKEN_RESPONSE_STRING_BYTES: usize = PUBLIC_STRING_BYTES;
 const PARAM_VALUE_CHARS: usize = 1024;
 
 /// The most room the JSON text of a token object may take once it is parsed
-/// ([`parsed_bound`]): 262,144 bytes. A token object is the plaintext of a record of kind
-/// `oauth` or `oauth_imported`, and what a node keeps of the response of a token address
-/// ([`kept_of`]). A node parses no plaintext that would take more, and takes no response
-/// whose kept part does.
+/// ([`parsed_bound`]): 262,144 bytes. A token object is the plaintext of a record that holds
+/// a token, and what a node keeps of the response of a token address ([`kept_of`]). A node
+/// parses no plaintext that would take more, and takes no response whose kept part does.
 ///
 /// The token objects of the defined providers have up to some thirty values. The bound
 /// leaves a text of the longest plaintext, 65,536 bytes, 384 arrays and objects or 438
@@ -127,26 +128,30 @@ impl From<Unusable> for ProtocolError {
 }
 
 /// The successful response of a token address, as a node keeps it ([`kept_of`]): a JSON
-/// object with an access token in the token place, and a bound of the room of that object
-/// ([`parsed_bound`] of its text). The whole of it is a secret. Only
+/// object with an access token in the token place, a bound of the room of that object
+/// ([`parsed_bound`] of its text), and the kind of the record a node makes of it: the one of
+/// the definition the response was judged under. The whole of the object is a secret. Only
 /// [`call_token_address`] creates one.
-pub struct TokenResponse(Secret<Value>, usize);
+pub struct TokenResponse(Secret<Value>, usize, TokenKind);
 
-/// The opened plaintext of a record of kind `oauth` or `oauth_imported`, before it is parsed.
-/// Only [`OauthRecord::of`] creates one, from the bytes of a record that opened under the user
-/// key of a delegation and names that kind in its AAD.
+/// The opened plaintext of a record that holds a token (kind `oauth`, `oauth_imported` or
+/// `oauth_hidden`), before it is parsed. Only [`OauthRecord::of`] creates one, from the bytes
+/// of a record that opened under the user key of a delegation and names that kind in its AAD.
 pub struct OauthRecord {
     kind: TokenKind,
     plaintext: Secret<Vec<u8>>,
 }
 
-/// The two kinds of a record that holds a token.
+/// The three kinds of a record that holds a token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TokenKind {
-    /// The node received the token from the token address.
+    /// The node received the token from the token address of a definition whose text is
+    /// public.
     Issued,
     /// The device of the account encrypted a token the operator domain held.
     Imported,
+    /// The node received the token from the token address of a hidden definition.
+    Hidden,
 }
 
 impl TokenKind {
@@ -154,6 +159,7 @@ impl TokenKind {
         match kind {
             Kind::Oauth => Some(TokenKind::Issued),
             Kind::OauthImported => Some(TokenKind::Imported),
+            Kind::OauthHidden => Some(TokenKind::Hidden),
             Kind::VaultPassword
             | Kind::VaultTotp
             | Kind::VaultCard
@@ -166,11 +172,45 @@ impl TokenKind {
         match self {
             TokenKind::Issued => Kind::Oauth,
             TokenKind::Imported => Kind::OauthImported,
+            TokenKind::Hidden => Kind::OauthHidden,
+        }
+    }
+
+    /// The kind of the record a node makes of a token response of `definition`.
+    fn issued_by(definition: &Definition) -> TokenKind {
+        match definition.hidden() {
+            Some(_) => TokenKind::Hidden,
+            None => TokenKind::Issued,
         }
     }
 }
 
-/// The plaintext of a record of kind `oauth` or `oauth_imported`:
+/// The kind of the record a node makes of a token response of `definition`: `oauth_hidden`
+/// for a hidden definition, `oauth` for a definition whose text is public.
+pub fn issued_kind(definition: &Definition) -> Kind {
+    TokenKind::issued_by(definition).kind()
+}
+
+/// The kinds of the records a call uses with `definition`.
+///
+/// The token of a hidden definition is in a record of kind `oauth_hidden`, and a record of
+/// that kind is used with a hidden definition and with no other. A node release that does
+/// not know hidden definitions reads a name of the hidden form as the name of an ordinary
+/// definition. With one kind for both, a record of a hidden definition could be opened on
+/// such a node with a definition published under the same name, and its token sent to the
+/// addresses of that definition, and a record such a node made under that name could be used
+/// here with the hidden definition. With a kind of its own neither can be done: a node that
+/// does not know hidden definitions opens no record of this kind, and this node uses no
+/// record of another kind with a hidden definition.
+pub fn record_kinds(definition: &Definition) -> &'static [Kind] {
+    match definition.hidden() {
+        Some(_) => &[Kind::OauthHidden],
+        None => &[Kind::Oauth, Kind::OauthImported],
+    }
+}
+
+/// The plaintext of a record that holds a token (kind `oauth`, `oauth_imported` or
+/// `oauth_hidden`):
 /// `{"token": {...}, "obtained_ms": n}`, with `"client_id"` for a dynamically registered
 /// client.
 ///
@@ -266,10 +306,11 @@ impl OauthRecord {
 impl TokenResponse {
     /// The plaintext of the record of a first exchange: the response as the token object, the
     /// node time, and the client identifier of a dynamically registered client. The node
-    /// received this token itself, so the record is of kind `oauth`.
+    /// received this token itself, so the record is of kind `oauth`, or of kind
+    /// `oauth_hidden` when the token address was the one of a hidden definition.
     pub fn into_plaintext(self, obtained_ms: u64, client_id: Option<&str>) -> OauthPlaintext {
         let token = object_of(self.0.expose_secret()).clone();
-        OauthPlaintext::from_parts(TokenKind::Issued, token, obtained_ms, client_id, self.1)
+        OauthPlaintext::from_parts(self.2, token, obtained_ms, client_id, self.1)
     }
 }
 
@@ -1185,7 +1226,7 @@ fn judge_token_response(
     if room > TOKEN_OBJECT_ROOM_BYTES {
         return Err(unread);
     }
-    Ok(TokenResponse(kept, room))
+    Ok(TokenResponse(kept, room, TokenKind::issued_by(definition)))
 }
 
 /// The paths of a token object at which `definition` has a token: `access_token`,
@@ -1517,10 +1558,11 @@ pub mod tests {
         OauthPlaintext::from_parts(TokenKind::Issued, object(token), 77, None, room)
     }
 
-    /// The response of a token address that the node took: the object `response`.
+    /// The response of a token address of a definition whose text is public that the node
+    /// took: the object `response`.
     fn answered(response: Value) -> TokenResponse {
         let room = parsed_bound(&to_json(&response));
-        TokenResponse(Secret::new(response), room)
+        TokenResponse(Secret::new(response), room, TokenKind::Issued)
     }
 
     fn public(definition: &Definition, token: Value) -> Value {

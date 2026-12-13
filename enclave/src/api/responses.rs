@@ -122,7 +122,7 @@ pub struct Health<'a> {
     pub booted: bool,
     pub env: Option<&'a str>,
     pub role: Option<&'a str>,
-    pub capabilities: [&'a str; 0],
+    pub capabilities: [&'a str; 1],
     pub closing: bool,
     pub credentials_expires_ms: u64,
     pub filled: bool,
