@@ -239,6 +239,51 @@ test("the access log screen is drawn from what the device keeps and filled as th
   assert.deepEqual(await procedure.ended, {});
 });
 
+test("a row of a hidden definition has the host of the definition as its provider and names its label", async () => {
+  const world = new World();
+  const { device, keys } = await delegated(world, 14);
+  const now = world.clock.now;
+  const host = "mcp.provider.example";
+  const put = (ago, event) => world.putEvents(nodeKeys(keys), [Object.assign({ time_ms: now - ago, record_id: "r" }, event)], now - ago);
+  // The events of a hidden definition: the provider is its host, and the label is the name the
+  // operator gave the server. A label of the list of the labels has its name and its image.
+  put(12000, { t: "token_exchange", provider: host, label: "paysign", host: host, path: "/oauth/token" });
+  put(11000, request(now - 11000, { provider: host, label: "paysign", host: host, path: "/mcp" }));
+  put(10000, { t: "token_merge", provider: host, label: "paysign", previous_record_id: "p" });
+  put(9000, { t: "token_revoke", provider: host, label: "paysign", host: "", path: "", sent: false });
+  // A label outside the list shows as it is, without an image, also when it is the name of a
+  // provider whose definition is public or of a product of one.
+  put(8000, request(now - 8000, { provider: host, label: "partner_test", host: host, path: "/mcp" }));
+  put(7000, request(now - 7000, { provider: host, label: "slack", host: host, path: "/mcp" }));
+  put(6000, request(now - 6000, { provider: host, label: "gmail", host: host, path: "/mcp" }));
+  // An event of a definition whose text is public has no label. One whose name is a label of the
+  // list shows the host its event states under the name, and none when the event names no host.
+  put(5000, request(now - 5000, { provider: "paysign", host: "api.provider.example", path: "/mcp" }));
+  put(4000, { t: "token_refresh", provider: "paysign", host: host, path: "/oauth/token" });
+  put(3000, { t: "token_merge", provider: "paysign", previous_record_id: "p" });
+  // A value that is no label is none: the row is the one of its provider.
+  put(2000, { t: "token_refresh", provider: host, label: "Pay Sign" });
+  put(1000, { t: "token_refresh", provider: "slack", label: 7, host: "slack.com", path: "/api/oauth.v2.access" });
+  await open(device, "open_access_log", {});
+  const rows = rowsOf(device.screen).filter((row) => row.kind !== "access_on");
+  assert.deepEqual(rows.map((row) => [row.kind, row.provider_name, row.service_name, row.label_name, row.host, row.icon_image]), [
+    ["signed_in", "Slack", "Slack", "", "", ""],
+    ["signed_in", host, host, "", "", ""],
+    ["signed_in", "PaySign", "PaySign", "", "", ""],
+    ["signed_in", "PaySign", "PaySign", "", host, ""],
+    ["request", "PaySign", "PaySign", "", "api.provider.example", "definition_image/connection-icon-paysign"],
+    ["request", host, host, "gmail", host, ""],
+    ["request", host, host, "slack", host, ""],
+    ["request", host, host, "partner_test", host, ""],
+    ["disconnected", host, host, "PaySign", host, ""],
+    ["signed_in", host, host, "PaySign", host, ""],
+    ["request", host, host, "PaySign", host, "definition_image/connection-icon-paysign"],
+    ["connected", host, host, "PaySign", host, ""],
+  ]);
+  // Requests to one host under several labels are a row each.
+  assert.deepEqual(rows.slice(5, 8).map((row) => [row.count, row.requests[0].target]), [[1, host + "/mcp"], [1, host + "/mcp"], [1, host + "/mcp"]]);
+});
+
 test("the older records are read into the screen page by page", async () => {
   const world = new World();
   const { device, keys } = await delegated(world);
