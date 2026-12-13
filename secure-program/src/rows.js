@@ -33,6 +33,18 @@ const SERVICES = new Map([
   ["paysign_test", { name: "PaySign", image: "connection-icon-paysign", glyph: false }],
 ]);
 
+// The labels of hidden definitions that have a name and an image in the two tables. An event of a
+// hidden definition states the host of the definition as its provider and the label of the
+// definition beside it (labelOf). A label is a name the operator gave a server, so a label
+// outside this list shows as it is, without an image: a row of a hidden definition never shows
+// the name or the image of a provider whose definition is public.
+//
+// A name of this list is also the name of the definition that server had while its text was
+// public. A reader cannot look such a name up in the definition file, so a row of an event of
+// that definition shows the host its event states under the name, as a row of a hidden
+// definition does (hostOf).
+const LABELS = new Set(["paysign", "paysign_test"]);
+
 /** The service id of a provider request: google_workspace is split by host and path into Gmail,
  *  Calendar and Drive, microsoft by path into Teams, mail and calendar, and every other provider
  *  is the provider itself. */
@@ -64,6 +76,24 @@ function providerName(provider) {
 function serviceName(service) {
   const entry = SERVICES.get(service);
   return entry === undefined ? providerName(service) : entry.name;
+}
+
+/** The label an event of a hidden definition states, or the empty text for every other event.
+ *  The text of a hidden definition is in no public file, so a node writes the one host of the
+ *  definition as the provider of its events, and beside it the label of the definition: the name
+ *  the operator gave that server (1 to 64 characters of a to z, 0 to 9 and _, the first of them a
+ *  letter). What a node established of the server is the host. */
+function labelOf(event) {
+  return typeof event.label === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(event.label) ? event.label : "";
+}
+
+/** The host a row shows under its name, or the empty text for a row that shows none. An event of
+ *  a hidden definition (one with a label) states that host as its provider. An event of a
+ *  definition whose name is one of LABELS states it as the host of its request, and such an event
+ *  that names no host (a merge, a revocation without an address) shows none. */
+function hostOf(event, provider, label) {
+  if (label !== "") return provider;
+  return LABELS.has(provider) ? textOf(event.host) : "";
 }
 
 // The kinds of the text the caller (the operator domain) declared. The definition chooses its
@@ -198,7 +228,7 @@ function newItem(id, timeMs, kind) {
   return {
     id: id, time_ms: timeMs, kind: kind, action: "", provider: "", service: "", context: "", name: "",
     field: "", detail: "", count: 1, opened: true, definitions: "", method: "", target: "", request: false,
-    merge: "",
+    merge: "", label: "", host: "",
   };
 }
 
@@ -214,6 +244,12 @@ function eventItem(id, timeMs, event) {
   item.definitions = isHex(event.definitions_sha256, 64) ? event.definitions_sha256 : "";
   item.provider = provider;
   item.service = provider;
+  // Only an event of a call under a provider definition has a label and a host under its name.
+  if (kind === "provider_request" || kind === "token_exchange" || kind === "token_revoke" ||
+      kind === "token_refresh" || kind === "token_merge") {
+    item.label = labelOf(event);
+    item.host = hostOf(event, provider, item.label);
+  }
   if (kind === "setting") {
     item.kind = event.state === "on" ? "access_on" : "access_off";
     item.detail = event.state === "on" && isPeriod(event.days) ? String(event.days) : "";
@@ -370,10 +406,18 @@ function yesterdayKey(now, today) {
 }
 
 /** Turns items (latest first) into rows. Request items of opened records that follow one another
- *  and share the day, the provider, the service, the action, the declared text and the
- *  definitions are one row: count is their number and requests are their requests, earliest
- *  first. Every other item is a row of its own. nowMs is the time of the node at the read; today
- *  and yesterday are judged by it and not by the clock of the device. */
+ *  and share the day, the provider, the label, the host under the name, the service, the action,
+ *  the declared text and the definitions are one row: count is their number and requests are
+ *  their requests, earliest first. Every other item is a row of its own. nowMs is the time of the
+ *  node at the read; today and yesterday are judged by it and not by the clock of the device.
+ *
+ *  A row of a hidden definition (an item with a label) has the host of the definition as its
+ *  provider, its service and their names, so a definition that reads those names shows the host.
+ *  label_name is the name of its label: the name of the table of the providers when the label is
+ *  one of LABELS, otherwise the label as it is. The image of such a row is the one of its label,
+ *  when the label is one of LABELS. label_name is the empty text on every other row. host is the
+ *  host a row shows under its name (hostOf). A definition that knows the two values shows
+ *  label_name, where a row has one, as the name of the row, and host under the name. */
 function groupRows(items, nowMs) {
   const today = formatTime(nowMs, "date");
   const yesterday = yesterdayKey(nowMs, today);
@@ -382,13 +426,16 @@ function groupRows(items, nowMs) {
     const last = rows.length === 0 ? null : rows[rows.length - 1];
     const dayKey = formatTime(item.time_ms, "date");
     if (last !== null && item.kind === "request" && last.kind === "request" && item.opened && last.opened &&
-        last.day_key === dayKey && last.provider === item.provider && last.service === item.service &&
-        last.action === item.action && last.context === item.context && last.definitions === item.definitions) {
+        last.day_key === dayKey && last.provider === item.provider && last.label === item.label &&
+        last.host === item.host && last.service === item.service && last.action === item.action &&
+        last.context === item.context && last.definitions === item.definitions) {
       last.count += 1;
       last.requests.unshift(requestOf(item));
       continue;
     }
-    const service = SERVICES.get(item.service);
+    const hidden = item.label !== "";
+    const known = hidden && LABELS.has(item.label);
+    const service = SERVICES.get(hidden ? (known ? item.label : "") : item.service);
     const drawn = item.kind === "request" && service !== undefined;
     rows.push({
       id: item.id, time_ms: item.time_ms, time_text: formatTime(item.time_ms, "time"),
@@ -396,6 +443,7 @@ function groupRows(items, nowMs) {
       kind: item.kind, action: item.action,
       provider: item.provider, provider_name: item.provider === "" ? "" : providerName(item.provider),
       service: item.service, service_name: item.service === "" ? "" : serviceName(item.service),
+      label: item.label, label_name: known ? providerName(item.label) : item.label, host: item.host,
       icon_image: drawn ? "definition_image/" + service.image : "", icon_glyph: drawn && service.glyph,
       context: item.context, context_kind: contextKind(item.context),
       name: item.name, field: item.field, detail: item.detail, count: item.count,

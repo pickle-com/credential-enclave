@@ -146,10 +146,52 @@ fn a_definition_file_is_judged_by_the_rules() {
     assert_eq!(status, 0, "{output}");
     assert!(output.ends_with("the file keeps the rules of the provider definitions\n"));
     assert!(output.starts_with("sha256              "));
+    // The hidden definitions of the file are named beside its providers.
+    let hidden = output
+        .lines()
+        .find_map(|line| line.strip_prefix("hidden              "))
+        .unwrap();
+    assert!(hidden.split(' ').all(|name| name.starts_with("hidden_")));
 
     // A key the rules do not know.
     let unknown = file("definitions-unknown.json", br#"{"example":{"later":1}}"#);
     let (status, output, error) = run(&["definitions", &unknown]);
+    assert_eq!((status, output.as_str()), (1, ""));
+    assert!(error.starts_with("not verified: "), "{error}");
+}
+
+#[test]
+fn an_opening_is_judged_as_a_node_judges_it_and_named_by_its_hash() {
+    let vectors = vectors();
+    let given = &vectors["hidden_definition"];
+    let opening = file(
+        "opening.json",
+        given["opening_text"].as_str().unwrap().as_bytes(),
+    );
+    let (status, output, _) = run(&["opening", &opening]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(
+        output,
+        format!(
+            "{:<20}{}\n{:<20}{}\n{:<20}{}\nthe file keeps the rules of an opening\n",
+            "name",
+            given["name"].as_str().unwrap(),
+            "host",
+            given["host"].as_str().unwrap(),
+            "label",
+            given["label"].as_str().unwrap()
+        )
+    );
+    // An opening with a key an opening does not have states nothing a node takes.
+    let other = file(
+        "opening-other.json",
+        given["opening_text"]
+            .as_str()
+            .unwrap()
+            .replacen('{', r#"{"pkce":"none","#, 1)
+            .as_bytes(),
+    );
+    let (status, output, error) = run(&["opening", &other]);
     assert_eq!((status, output.as_str()), (1, ""));
     assert!(error.starts_with("not verified: "), "{error}");
 }
@@ -167,6 +209,7 @@ fn a_run_without_a_verdict_ends_with_the_status_2() {
         &["proof", "/no/such/file", "--kind", "node"],
         &["node", &proof, "--env", "prod"],
         &["definitions"],
+        &["opening"],
         &["statement", &proof],
         &["attest", &proof],
     ] {

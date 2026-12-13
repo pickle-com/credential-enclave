@@ -18,20 +18,19 @@ use axum::response::Response;
 use credential_enclave_protocol::definitions::{ClientKind, Definition, Pkce};
 use credential_enclave_protocol::encoding::b64u;
 use credential_enclave_protocol::keys::is_key_id;
-use credential_enclave_protocol::record::Kind;
 use credential_enclave_protocol::secret::Secret;
 use credential_enclave_protocol::statement;
 use credential_enclave_protocol::ProtocolError;
 use serde_json::{json, Value};
 
-use super::definitions::{definition_of, release_of};
+use super::definitions::{definition_of, provider_event, release_of};
 use super::responses::{Begun, Tokens};
 use super::{
-    event, json_ok, missing, provider_of, record_of, respond, respond_use, ApiError, JsonBody, Use,
+    json_ok, missing, provider_of, record_of, respond, respond_use, ApiError, JsonBody, Use,
 };
 use crate::oauth::{
-    authorization_url, call_token_address, check_params, token_request, ClientId, ClientValues,
-    OauthRecord, PkceVerifier, ProviderError, TokenGrant, TOKEN_RECORD_SHARE_BYTES,
+    authorization_url, call_token_address, check_params, issued_kind, token_request, ClientId,
+    ClientValues, OauthRecord, PkceVerifier, ProviderError, TokenGrant, TOKEN_RECORD_SHARE_BYTES,
     TOKEN_RESPONSE_SHARE_BYTES, TOKEN_TIMEOUT,
 };
 use crate::state::{Authorization, Node, AUTHORIZATION_MS};
@@ -291,11 +290,12 @@ async fn completed(node: &Node, request: Request) -> Result<Response, ApiError> 
     let nonce = node.random::<12>()?;
     let destination = definition.token_destination()?;
     let record_id = b64u(&id);
-    let exchange = event(
+    let exchange = provider_event(
         "token_exchange",
         node.now_ms(),
         Some(&record_id),
         &context,
+        definition,
         json!({
             "provider": authorization.provider,
             "definitions": release.release,
@@ -409,16 +409,19 @@ async fn merged(node: &Node, request: Request) -> Result<Response, ApiError> {
             "the two records are of different keys or providers",
         ));
     }
-    // 4 and 5. Both records are of kind `oauth`: the refresh token of an imported record is
-    // not moved into a record a node made of a token response.
-    let (view, new) = call.open(&record, &[Kind::Oauth])?;
-    let old = call.open_with(&view, &previous, &[Kind::Oauth])?;
+    // 4 and 5. Both records are of the kind of a record a node makes of a token response of
+    // this definition: the refresh token of an imported record is not moved into a record a
+    // node made of a token response.
+    let kind = issued_kind(definition);
+    let (view, new) = call.open(&record, &[kind])?;
+    let old = call.open_with(&view, &previous, &[kind])?;
     // 6 to 9
-    let merge = event(
+    let merge = provider_event(
         "token_merge",
         node.now_ms(),
         Some(&record.id),
         &context,
+        definition,
         json!({
             "provider": record.provider,
             "definitions": release.release,
@@ -429,11 +432,11 @@ async fn merged(node: &Node, request: Request) -> Result<Response, ApiError> {
     let log_item = call.record(&view, vec![merge]).await?;
     // 10
     let invalid = || ApiError::from(ProtocolError::RecordInvalid);
-    let new = OauthRecord::of(Kind::Oauth, new)
+    let new = OauthRecord::of(kind, new)
         .ok_or_else(invalid)?
         .parse()
         .map_err(ProtocolError::from)?;
-    let old = OauthRecord::of(Kind::Oauth, old)
+    let old = OauthRecord::of(kind, old)
         .ok_or_else(invalid)?
         .parse()
         .map_err(ProtocolError::from)?;

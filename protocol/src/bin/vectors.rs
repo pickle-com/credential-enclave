@@ -30,6 +30,7 @@ use credential_enclave_protocol::command::{
     deposit_payload, off_payload, open_command, open_reply, renew_payload, reply, seal_command,
     set_payload, Addressed, Reply,
 };
+use credential_enclave_protocol::definitions::{hidden_name, Definitions};
 use credential_enclave_protocol::encoding::{b64u, b64u_decode, hex, to_json, Signed};
 use credential_enclave_protocol::keys::{record_key, AccountKeys, NodeKeys};
 use credential_enclave_protocol::log::{
@@ -1535,6 +1536,44 @@ fn statement_section() -> Value {
     })
 }
 
+/// The bytes of the opening of the hidden definition of the vectors.
+fn hidden_opening() -> Vec<u8> {
+    to_json(&json!({
+        "salt": b64u(&fixed("opening salt")),
+        "label": "provider_example",
+        "host": "mcp.provider.example",
+        "authorize": "/oauth/authorize",
+        "token": "/oauth/token",
+        "revoke": "/oauth/revoke",
+        "client": "dynamic",
+        "client_auth": "none",
+        "resource": "/mcp",
+        "api": {"exact": ["/mcp"], "prefixes": []},
+    }))
+}
+
+/// A hidden definition: the name of an opening, and the definition a node makes of it. A
+/// component that keeps openings finds the name of the entry of the definition file by it.
+fn hidden_definition_section() -> Value {
+    let opening = hidden_opening();
+    let name = hidden_name(&opening);
+    let file = to_json(&json!({ name.clone(): null }));
+    let definitions = Definitions::parse(&file)
+        .and_then(|closed| closed.opened(std::slice::from_ref(&opening)))
+        .expect("the opening of the vectors keeps the rules");
+    let definition = definitions.get(&name).expect("the opening was taken");
+    let hidden = definition.hidden().expect("the definition of an opening");
+    json!({
+        "opening_text": text(&opening),
+        "name": name,
+        "definitions_text": text(&file),
+        "host": hidden.host,
+        "label": hidden.label,
+        "authorize": definition.authorize.url,
+        "token": definition.token.url,
+    })
+}
+
 /// The proof a device gives the backend that it holds the private key of the key it registers
 /// for its account. A node does not read it: the secure program signs it and the backend
 /// verifies it.
@@ -2425,6 +2464,7 @@ fn vectors() -> Value {
         "list": list_section(),
         "transfer": transfer_section(),
         "statement": statement_section(),
+        "hidden_definition": hidden_definition_section(),
         "registration": registration_section(),
         "operator_approval": operator_approval_section(),
         "verification": verification_section(),

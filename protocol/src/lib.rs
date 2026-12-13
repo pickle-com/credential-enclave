@@ -174,8 +174,15 @@ pub mod limits {
     pub const PROOF_HASHES: usize = 64;
     /// Most operator keys of the trust.
     pub const OPERATOR_KEYS_MAX: usize = 16;
-    /// Longest definition file, in bytes.
+    /// Longest definition file, in bytes. Also the most bytes of the openings one request
+    /// gives a node.
     pub const DEFINITIONS_BYTES: usize = 262_144;
+    /// Longest opening of a hidden definition, in bytes.
+    pub const OPENING_BYTES: usize = 4_096;
+    /// Longest host of a hidden definition, in bytes: a host a display shows without cutting.
+    pub const HIDDEN_HOST_BYTES: usize = 80;
+    /// Longest label of a hidden definition, in bytes.
+    pub const HIDDEN_LABEL_BYTES: usize = 64;
     /// Longest address `forward` takes, in bytes.
     pub const ADDRESS_BYTES: usize = 8_192;
     /// Longest body of a request to a provider: 64 MiB.

@@ -68,7 +68,7 @@ makes one:
 
 | Call | Role | Module | What the node does |
 | --- | --- | --- | --- |
-| `POST /v4/definitions` | `call` | `api/definitions.rs` | takes the provider definitions of a definition release, after it verified the proof and the operator signature of that release |
+| `POST /v4/definitions` | `call` | `api/definitions.rs` | takes the provider definitions of a definition release, after it verified the proof and the operator signature of that release, and the openings of the hidden definitions of that release |
 | `POST /v4/oauth/begin` | `call` | `api/oauth.rs` | begins an authorization at a provider: it makes the PKCE secret, keeps it in its memory, and signs the address the user's browser is to open |
 | `POST /v4/oauth/complete` | `call` | `api/oauth.rs` | exchanges the authorization code for tokens at the token address of the provider, with the secret only this node holds, and makes the credential record |
 | `POST /v4/oauth/merge` | `call` | `api/oauth.rs` | makes a record that carries the refresh token of an earlier record of the same key and provider, for a provider that issued none at a repeated authorization |
@@ -115,9 +115,10 @@ that no node holds one.
 ```text
 GET  /v4/health
      -> {"node":"<node>","release":"v3.0.0","platform":"nitro","booted":true,"env":"prod","role":"call",
-         "capabilities":[],"closing":false,"credentials_expires_ms":0,"filled":true,"ready":true,
-         "started_ms":0,"time_ms":0,"slots":256,"slots_in_use":0,"delegations":0,
-         "pending_authorizations":0,"lingering_connections":0,"counts":{...},"memory":{...}}
+         "capabilities":["hidden_definitions"],"closing":false,"credentials_expires_ms":0,
+         "filled":true,"ready":true,"started_ms":0,"time_ms":0,"slots":256,"slots_in_use":0,
+         "delegations":0,"pending_authorizations":0,"lingering_connections":0,"counts":{...},
+         "memory":{...}}
 
 POST /v4/boot
      {"env":"prod","role":"call","log":{"name":"...","region":"us-west-2","account":"...","buckets":1024},
@@ -163,7 +164,8 @@ POST /v4/fill/complete
 
 POST /v4/definitions
      {"definitions":"<b64u of the definition bytes>","proof":<proof of that definition release>,
-      "operator_signature":<its operator signature>}
+      "operator_signature":<its operator signature>,
+      "openings":["<b64u of the bytes of an opening>"]}
      -> {"definitions_sha256":"<64 hex characters>","release":"definitions-v7","providers":["..."]}
 
 POST /v4/oauth/begin
@@ -216,6 +218,22 @@ POST /v4/vault/discard
 `public` in an answer of the OAuth calls holds the parts of the token response the provider
 definitions name as public (the granted scope, the lifetime of the access token and the like).
 The tokens themselves are in `record`, encrypted.
+
+`capabilities` in the answer of `health` names what the node release of that node added to
+these calls. A caller chooses what it does by a name of this list, not by the name of a
+release. A node that states `hidden_definitions` reads definition bytes with an entry whose
+value is `null`, takes openings, and handles the calls of hidden definitions
+([protocol.md](protocol.md)).
+
+`openings` of `definitions` is optional: the openings of hidden definitions of that release. A
+node takes an opening only when its name is an entry of those definition bytes and it keeps
+the rules of an opening, and one opening that fails refuses every opening of the request
+(`not_allowed`). The openings of a request add to the ones the node already holds for that
+release. `providers` in the answer names the definitions the node handles a call by: the ones
+whose text is in the bytes, and the hidden ones it holds the opening of. A call that names a
+hidden definition of a release the node holds without that opening is answered with
+`definitions_unknown`, and the caller gives the release again with its openings. A call under a
+hidden definition has the body and the answer of the same call under any other definition.
 
 **Calls with a frame.** `forward`, `forward/batch` and the mail calls carry a body of bytes
 beside their JSON, in a frame:

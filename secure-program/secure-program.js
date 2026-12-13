@@ -1,7 +1,7 @@
 // Pickle secure program. Source: https://github.com/pickle-com/credential-enclave (secure-program/).
 (function () {
   "use strict";
-  const VERSION = 106;
+  const VERSION = 107;
   // ---- bytes.js ----
   // Bytes and their written forms. The bridge speaks base64url without padding; this module parses
   // and writes formats only (base64, UTF-8, hexadecimal, JSON).
@@ -289,7 +289,7 @@
   // keys of the transparency logs (transparency_logs), the public repository (repository: address,
   // id, owner_id) and the operator signing keys (operator_keys: key, public). Certificates are the
   // base64url of their DER, public keys the base64url of their uncompressed point.
-  const TRUST = {"certificate_authorities":[{"intermediate":"MIICGjCCAaGgAwIBAgIUALnViVfnU0brJasmRkHrn_UnfaQwCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMjA0MTMyMDA2MTVaFw0zMTEwMDUxMzU2NThaMDcxFTATBgNVBAoTDHNpZ3N0b3JlLmRldjEeMBwGA1UEAxMVc2lnc3RvcmUtaW50ZXJtZWRpYXRlMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE8RVS_ysH-NOvuDZyPIZtilgUF9NlarYpAd9HP1vBBH1U5CV77LSS7s0ZiH4nE7Hv7ptS6LvvR_STk798LVgMzLlJ4HeIfF3tHSaexLcYpSASr1kS0N_RgBJz_9jWCiXno3sweTAOBgNVHQ8BAf8EBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwMwEgYDVR0TAQH_BAgwBgEB_wIBADAdBgNVHQ4EFgQU39Ppz1YkEZb5qNjpKFWixi4YZD8wHwYDVR0jBBgwFoAUWMAeX5FFpWapesyQoZMi0CrFxfowCgYIKoZIzj0EAwMDZwAwZAIwPCsQK4DYiZYDPIaDi5HFKnfxXx6ASSVmERfsynYBiX2X6SJRnZU84_9DZdnFvvxmAjBOt6QpBlc4J_0DxvkTCqpclvziL6BCCPnjdlIB3Pu3BxsPmygUY7Ii2zbdCdliiow","root":"MIIB9zCCAXygAwIBAgIUALZNAPFdxHPwjeDloDwyYChAO_4wCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMTEwMDcxMzU2NTlaFw0zMTEwMDUxMzU2NThaMCoxFTATBgNVBAoTDHNpZ3N0b3JlLmRldjERMA8GA1UEAxMIc2lnc3RvcmUwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAT7XeFT4rb3PQGwS4IajtLk3_OlnpgangaBclYpsYBr5i-4ynB07ceb3LP0OIOZdxexX69c5iVuyJRQ-Hz05yi-UF3uBWAlHpiS5sh0-H2GHE7SXrk1EC5m1Tr19L9gg92jYzBhMA4GA1UdDwEB_wQEAwIBBjAPBgNVHRMBAf8EBTADAQH_MB0GA1UdDgQWBBRYwB5fkUWlZql6zJChkyLQKsXF-jAfBgNVHSMEGDAWgBRYwB5fkUWlZql6zJChkyLQKsXF-jAKBggqhkjOPQQDAwNpADBmAjEAj1nHeXZp-13NWBNa-EDsDP8G1WWg1tCMWP_WHPqpaVo0jhsweNFZgSs0eE7wYI4qAjEA2WB9ot98sIkoF3vZYdd3_VtWB5b9TNMea7Ix_stJ5TfcLLeABLE4BNJOsQ4vnBHJ"}],"nitro_roots":["MIICETCCAZagAwIBAgIRAPkxdWgbkK_hHUbMtOTn-FYwCgYIKoZIzj0EAwMwSTELMAkGA1UEBhMCVVMxDzANBgNVBAoMBkFtYXpvbjEMMAoGA1UECwwDQVdTMRswGQYDVQQDDBJhd3Mubml0cm8tZW5jbGF2ZXMwHhcNMTkxMDI4MTMyODA1WhcNNDkxMDI4MTQyODA1WjBJMQswCQYDVQQGEwJVUzEPMA0GA1UECgwGQW1hem9uMQwwCgYDVQQLDANBV1MxGzAZBgNVBAMMEmF3cy5uaXRyby1lbmNsYXZlczB2MBAGByqGSM49AgEGBSuBBAAiA2IABPwCVOumCMHzaHDimtqQvkY4MpJzbolL__Zy2YlES1BR5TSksfbb48C8WBoyt7F2Bw7eEtaaP-ohG2bnUs990d0JX28TcPQXCEPZ3BABIeTPYwEoCWZEh8l5YoQwTcU_9KNCMEAwDwYDVR0TAQH_BAUwAwEB_zAdBgNVHQ4EFgQUkCW1DdkFR-eWw5b6cp3PmanfS5YwDgYDVR0PAQH_BAQDAgGGMAoGCCqGSM49BAMDA2kAMGYCMQCjfy-Rocm9Xue4YnwWmNJVA44fA0P5W2OpYow9OYCVRaEevL8uO1XYru5xtMPWrfMCMQCi85sWBbJwKKXdS6BptQFuZbT73o_gBh1qUxl_nNr12UO8Yfwr6wPLb-6NIwLz3_Y"],"operator_keys":[{"key":"d7f37c9078039593","public":"BMmAKgzDJrstCVvT7NlSQxUEqOAGTX4IECkxeAD6GvJ7XcMi2Gd6vBkCfXvFBO-zk1PF3zDbVTUI8Q8lgqXI3pU"},{"key":"3da468360f48585d","public":"BNMWk6iRqq6bzUIKNZkNwIgQVOApLg2oen0AkkhrT7SJP-rL3BMpWcSwHnCIj3_sUvYRMQJR9BaYh3yJWb9QFss"},{"key":"25966fcd07ef9a08","public":"BFB21MAaY0tOJV9qcED16E1pY0P1OvsWzr8T-rqt7mpqhsLDJmfVfufDmHP7-7ANpqZMisXc3JdFA0bwWn3VGy8"}],"repository":{"address":"https://github.com/pickle-com/credential-enclave","id":"1400118248","owner_id":"151645824"},"transparency_logs":["BNhtmPtrWm3U1eQXBogSMdGvXwBcK5AW5i0hrZLOC96l-smGNM7nwZ4QvFK_4sueRoVj__QP22Ni4Qt9DPfkWLc"]};
+  const TRUST = {"certificate_authorities":[{"intermediate":"MIICGjCCAaGgAwIBAgIUALnViVfnU0brJasmRkHrn_UnfaQwCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMjA0MTMyMDA2MTVaFw0zMTEwMDUxMzU2NThaMDcxFTATBgNVBAoTDHNpZ3N0b3JlLmRldjEeMBwGA1UEAxMVc2lnc3RvcmUtaW50ZXJtZWRpYXRlMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE8RVS_ysH-NOvuDZyPIZtilgUF9NlarYpAd9HP1vBBH1U5CV77LSS7s0ZiH4nE7Hv7ptS6LvvR_STk798LVgMzLlJ4HeIfF3tHSaexLcYpSASr1kS0N_RgBJz_9jWCiXno3sweTAOBgNVHQ8BAf8EBAMCAQYwEwYDVR0lBAwwCgYIKwYBBQUHAwMwEgYDVR0TAQH_BAgwBgEB_wIBADAdBgNVHQ4EFgQU39Ppz1YkEZb5qNjpKFWixi4YZD8wHwYDVR0jBBgwFoAUWMAeX5FFpWapesyQoZMi0CrFxfowCgYIKoZIzj0EAwMDZwAwZAIwPCsQK4DYiZYDPIaDi5HFKnfxXx6ASSVmERfsynYBiX2X6SJRnZU84_9DZdnFvvxmAjBOt6QpBlc4J_0DxvkTCqpclvziL6BCCPnjdlIB3Pu3BxsPmygUY7Ii2zbdCdliiow","root":"MIIB9zCCAXygAwIBAgIUALZNAPFdxHPwjeDloDwyYChAO_4wCgYIKoZIzj0EAwMwKjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0yMTEwMDcxMzU2NTlaFw0zMTEwMDUxMzU2NThaMCoxFTATBgNVBAoTDHNpZ3N0b3JlLmRldjERMA8GA1UEAxMIc2lnc3RvcmUwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAT7XeFT4rb3PQGwS4IajtLk3_OlnpgangaBclYpsYBr5i-4ynB07ceb3LP0OIOZdxexX69c5iVuyJRQ-Hz05yi-UF3uBWAlHpiS5sh0-H2GHE7SXrk1EC5m1Tr19L9gg92jYzBhMA4GA1UdDwEB_wQEAwIBBjAPBgNVHRMBAf8EBTADAQH_MB0GA1UdDgQWBBRYwB5fkUWlZql6zJChkyLQKsXF-jAfBgNVHSMEGDAWgBRYwB5fkUWlZql6zJChkyLQKsXF-jAKBggqhkjOPQQDAwNpADBmAjEAj1nHeXZp-13NWBNa-EDsDP8G1WWg1tCMWP_WHPqpaVo0jhsweNFZgSs0eE7wYI4qAjEA2WB9ot98sIkoF3vZYdd3_VtWB5b9TNMea7Ix_stJ5TfcLLeABLE4BNJOsQ4vnBHJ"}],"nitro_roots":["MIICETCCAZagAwIBAgIRAPkxdWgbkK_hHUbMtOTn-FYwCgYIKoZIzj0EAwMwSTELMAkGA1UEBhMCVVMxDzANBgNVBAoMBkFtYXpvbjEMMAoGA1UECwwDQVdTMRswGQYDVQQDDBJhd3Mubml0cm8tZW5jbGF2ZXMwHhcNMTkxMDI4MTMyODA1WhcNNDkxMDI4MTQyODA1WjBJMQswCQYDVQQGEwJVUzEPMA0GA1UECgwGQW1hem9uMQwwCgYDVQQLDANBV1MxGzAZBgNVBAMMEmF3cy5uaXRyby1lbmNsYXZlczB2MBAGByqGSM49AgEGBSuBBAAiA2IABPwCVOumCMHzaHDimtqQvkY4MpJzbolL__Zy2YlES1BR5TSksfbb48C8WBoyt7F2Bw7eEtaaP-ohG2bnUs990d0JX28TcPQXCEPZ3BABIeTPYwEoCWZEh8l5YoQwTcU_9KNCMEAwDwYDVR0TAQH_BAUwAwEB_zAdBgNVHQ4EFgQUkCW1DdkFR-eWw5b6cp3PmanfS5YwDgYDVR0PAQH_BAQDAgGGMAoGCCqGSM49BAMDA2kAMGYCMQCjfy-Rocm9Xue4YnwWmNJVA44fA0P5W2OpYow9OYCVRaEevL8uO1XYru5xtMPWrfMCMQCi85sWBbJwKKXdS6BptQFuZbT73o_gBh1qUxl_nNr12UO8Yfwr6wPLb-6NIwLz3_Y"],"operator_keys":[{"key":"d7f37c9078039593","public":"BMmAKgzDJrstCVvT7NlSQxUEqOAGTX4IECkxeAD6GvJ7XcMi2Gd6vBkCfXvFBO-zk1PF3zDbVTUI8Q8lgqXI3pU"},{"key":"3da468360f48585d","public":"BNMWk6iRqq6bzUIKNZkNwIgQVOApLg2oen0AkkhrT7SJP-rL3BMpWcSwHnCIj3_sUvYRMQJR9BaYh3yJWb9QFss"},{"key":"25966fcd07ef9a08","public":"BFB21MAaY0tOJV9qcED16E1pY0P1OvsWzr8T-rqt7mpqhsLDJmfVfufDmHP7-7ANpqZMisXc3JdFA0bwWn3VGy8"},{"key":"9ec1d5c0f3b7db6b","public":"BHSfQ2AOi_NE_cCj2NPnQoCG84jyttBQj4a9nc7rnImsLUKRLdxXy_5jEUsIRT6FFmKbfW03MvGiqpY4s8LHqGU"}],"repository":{"address":"https://github.com/pickle-com/credential-enclave","id":"1400118248","owner_id":"151645824"},"transparency_logs":["BNhtmPtrWm3U1eQXBogSMdGvXwBcK5AW5i0hrZLOC96l-smGNM7nwZ4QvFK_4sueRoVj__QP22Ni4Qt9DPfkWLc"]};
 
   // The log store of each env: the value that names the buckets, the AWS region, the AWS account
   // that owns the buckets and the number of buckets. A node receives the user key only when the log
@@ -2717,6 +2717,18 @@
     ["paysign_test", { name: "PaySign", image: "connection-icon-paysign", glyph: false }],
   ]);
 
+  // The labels of hidden definitions that have a name and an image in the two tables. An event of a
+  // hidden definition states the host of the definition as its provider and the label of the
+  // definition beside it (labelOf). A label is a name the operator gave a server, so a label
+  // outside this list shows as it is, without an image: a row of a hidden definition never shows
+  // the name or the image of a provider whose definition is public.
+  //
+  // A name of this list is also the name of the definition that server had while its text was
+  // public. A reader cannot look such a name up in the definition file, so a row of an event of
+  // that definition shows the host its event states under the name, as a row of a hidden
+  // definition does (hostOf).
+  const LABELS = new Set(["paysign", "paysign_test"]);
+
   /** The service id of a provider request: google_workspace is split by host and path into Gmail,
    *  Calendar and Drive, microsoft by path into Teams, mail and calendar, and every other provider
    *  is the provider itself. */
@@ -2748,6 +2760,24 @@
   function serviceName(service) {
     const entry = SERVICES.get(service);
     return entry === undefined ? providerName(service) : entry.name;
+  }
+
+  /** The label an event of a hidden definition states, or the empty text for every other event.
+   *  The text of a hidden definition is in no public file, so a node writes the one host of the
+   *  definition as the provider of its events, and beside it the label of the definition: the name
+   *  the operator gave that server (1 to 64 characters of a to z, 0 to 9 and _, the first of them a
+   *  letter). What a node established of the server is the host. */
+  function labelOf(event) {
+    return typeof event.label === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(event.label) ? event.label : "";
+  }
+
+  /** The host a row shows under its name, or the empty text for a row that shows none. An event of
+   *  a hidden definition (one with a label) states that host as its provider. An event of a
+   *  definition whose name is one of LABELS states it as the host of its request, and such an event
+   *  that names no host (a merge, a revocation without an address) shows none. */
+  function hostOf(event, provider, label) {
+    if (label !== "") return provider;
+    return LABELS.has(provider) ? textOf(event.host) : "";
   }
 
   // The kinds of the text the caller (the operator domain) declared. The definition chooses its
@@ -2882,7 +2912,7 @@
     return {
       id: id, time_ms: timeMs, kind: kind, action: "", provider: "", service: "", context: "", name: "",
       field: "", detail: "", count: 1, opened: true, definitions: "", method: "", target: "", request: false,
-      merge: "",
+      merge: "", label: "", host: "",
     };
   }
 
@@ -2898,6 +2928,12 @@
     item.definitions = isHex(event.definitions_sha256, 64) ? event.definitions_sha256 : "";
     item.provider = provider;
     item.service = provider;
+    // Only an event of a call under a provider definition has a label and a host under its name.
+    if (kind === "provider_request" || kind === "token_exchange" || kind === "token_revoke" ||
+        kind === "token_refresh" || kind === "token_merge") {
+      item.label = labelOf(event);
+      item.host = hostOf(event, provider, item.label);
+    }
     if (kind === "setting") {
       item.kind = event.state === "on" ? "access_on" : "access_off";
       item.detail = event.state === "on" && isPeriod(event.days) ? String(event.days) : "";
@@ -3054,10 +3090,18 @@
   }
 
   /** Turns items (latest first) into rows. Request items of opened records that follow one another
-   *  and share the day, the provider, the service, the action, the declared text and the
-   *  definitions are one row: count is their number and requests are their requests, earliest
-   *  first. Every other item is a row of its own. nowMs is the time of the node at the read; today
-   *  and yesterday are judged by it and not by the clock of the device. */
+   *  and share the day, the provider, the label, the host under the name, the service, the action,
+   *  the declared text and the definitions are one row: count is their number and requests are
+   *  their requests, earliest first. Every other item is a row of its own. nowMs is the time of the
+   *  node at the read; today and yesterday are judged by it and not by the clock of the device.
+   *
+   *  A row of a hidden definition (an item with a label) has the host of the definition as its
+   *  provider, its service and their names, so a definition that reads those names shows the host.
+   *  label_name is the name of its label: the name of the table of the providers when the label is
+   *  one of LABELS, otherwise the label as it is. The image of such a row is the one of its label,
+   *  when the label is one of LABELS. label_name is the empty text on every other row. host is the
+   *  host a row shows under its name (hostOf). A definition that knows the two values shows
+   *  label_name, where a row has one, as the name of the row, and host under the name. */
   function groupRows(items, nowMs) {
     const today = formatTime(nowMs, "date");
     const yesterday = yesterdayKey(nowMs, today);
@@ -3066,13 +3110,16 @@
       const last = rows.length === 0 ? null : rows[rows.length - 1];
       const dayKey = formatTime(item.time_ms, "date");
       if (last !== null && item.kind === "request" && last.kind === "request" && item.opened && last.opened &&
-          last.day_key === dayKey && last.provider === item.provider && last.service === item.service &&
-          last.action === item.action && last.context === item.context && last.definitions === item.definitions) {
+          last.day_key === dayKey && last.provider === item.provider && last.label === item.label &&
+          last.host === item.host && last.service === item.service && last.action === item.action &&
+          last.context === item.context && last.definitions === item.definitions) {
         last.count += 1;
         last.requests.unshift(requestOf(item));
         continue;
       }
-      const service = SERVICES.get(item.service);
+      const hidden = item.label !== "";
+      const known = hidden && LABELS.has(item.label);
+      const service = SERVICES.get(hidden ? (known ? item.label : "") : item.service);
       const drawn = item.kind === "request" && service !== undefined;
       rows.push({
         id: item.id, time_ms: item.time_ms, time_text: formatTime(item.time_ms, "time"),
@@ -3080,6 +3127,7 @@
         kind: item.kind, action: item.action,
         provider: item.provider, provider_name: item.provider === "" ? "" : providerName(item.provider),
         service: item.service, service_name: item.service === "" ? "" : serviceName(item.service),
+        label: item.label, label_name: known ? providerName(item.label) : item.label, host: item.host,
         icon_image: drawn ? "definition_image/" + service.image : "", icon_glyph: drawn && service.glyph,
         context: item.context, context_kind: contextKind(item.context),
         name: item.name, field: item.field, detail: item.detail, count: item.count,
@@ -3780,7 +3828,7 @@
   // released with, or null for a program released without one. The definition is no part of this
   // source: an app binary draws the definition whose bytes have this SHA-256, and no other. The
   // assembly puts the value into the line below from secure-program/SCREENS_SHA256.
-  const SCREENS_DIGEST = "b6412b74868e5717f534dc3728b70737208b3085b4e8abd712a5b1235afcc372";
+  const SCREENS_DIGEST = "b8688ee9debab139fa24273c0168d2a9b2c8386f7f3cd15e9e42780415cddfb3";
 
   // The protected screen this runtime opened and did not close (a session of showScreen), or null.
   let openScreen = null;

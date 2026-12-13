@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use credential_enclave_protocol::assignment::assign;
 use credential_enclave_protocol::binding::{Binding, Env, LogStore, Role};
-use credential_enclave_protocol::definitions::Definitions;
+use credential_enclave_protocol::definitions::{hidden_name, Definitions};
 use credential_enclave_protocol::release::Trust;
 use credential_enclave_protocol::secret::{NodeKeys, Secret};
 use credential_enclave_protocol::vault::HeldOneTime;
@@ -663,7 +663,29 @@ pub struct DefinitionRelease {
     pub sha256: String,
     /// The tag of the verified release statement, the empty string on a development node.
     pub release: String,
+    /// The definitions of the file, with the hidden ones the node was given an opening for.
     pub definitions: Definitions,
+}
+
+impl DefinitionRelease {
+    /// This release with the hidden definitions `openings` open besides those that are open
+    /// in it: the release itself when it has all of them. An opening of a definition that is
+    /// open states the same definition, since a name is the SHA-256 of one text.
+    fn opened(self: &Arc<Self>, openings: &[Vec<u8>]) -> Result<Arc<DefinitionRelease>, String> {
+        let unopened: Vec<Vec<u8>> = openings
+            .iter()
+            .filter(|opening| self.definitions.get(&hidden_name(opening)).is_none())
+            .cloned()
+            .collect();
+        if unopened.is_empty() {
+            return Ok(self.clone());
+        }
+        Ok(Arc::new(DefinitionRelease {
+            sha256: self.sha256.clone(),
+            release: self.release.clone(),
+            definitions: self.definitions.opened(&unopened)?,
+        }))
+    }
 }
 
 /// The definition releases a node keeps, by the SHA-256 of their bytes. A release is told
@@ -689,19 +711,32 @@ impl DefinitionReleases {
         Some(release.clone())
     }
 
-    /// Keeps a release. The least recently used release leaves when the node keeps
+    /// Keeps `verified`, a release that passed verification, with the hidden definitions
+    /// `openings` open, and returns the release the node keeps for those bytes.
+    ///
+    /// When the node keeps a release of the same bytes already, the openings are added to
+    /// that one: what was opened before stays opened, whichever request gave it. An opening
+    /// the release does not take refuses all of them ([`Definitions::opened`]), and the node
+    /// keeps what it kept. The least recently used release leaves when the node keeps
     /// [`DEFINITION_RELEASES`] of them.
-    pub fn put(&self, release: Arc<DefinitionRelease>) {
+    pub fn keep(
+        &self,
+        verified: Arc<DefinitionRelease>,
+        openings: &[Vec<u8>],
+    ) -> Result<Arc<DefinitionRelease>, String> {
         let mut state = lock(&self.0);
         state.1 = state.1.wrapping_add(1);
         let tick = state.1;
-        if state
+        let kept = state
             .0
-            .iter()
-            .any(|(kept, _)| kept.sha256 == release.sha256)
-        {
-            return;
+            .iter_mut()
+            .find(|(kept, _)| kept.sha256 == verified.sha256);
+        if let Some((kept, used)) = kept {
+            *kept = kept.opened(openings)?;
+            *used = tick;
+            return Ok(kept.clone());
         }
+        let release = verified.opened(openings)?;
         if state.0.len() >= DEFINITION_RELEASES {
             let oldest = state
                 .0
@@ -713,7 +748,8 @@ impl DefinitionReleases {
                 state.0.swap_remove(index);
             }
         }
-        state.0.push((release, tick));
+        state.0.push((release.clone(), tick));
+        Ok(release)
     }
 }
 

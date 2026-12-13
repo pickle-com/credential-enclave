@@ -2011,6 +2011,15 @@
       }
     }
   },
+  "hidden_definition": {
+    "opening_text": "{\"salt\":\"n4dIvz17plLsEiecMIaW9uLp1HVVA3kxOdcVY-H1sRI\",\"label\":\"provider_example\",\"host\":\"mcp.provider.example\",\"authorize\":\"/oauth/authorize\",\"token\":\"/oauth/token\",\"revoke\":\"/oauth/revoke\",\"client\":\"dynamic\",\"client_auth\":\"none\",\"resource\":\"/mcp\",\"api\":{\"exact\":[\"/mcp\"],\"prefixes\":[]}}",
+    "name": "hidden_24b916a86b946076c016b452041604494bf9fce2e5908c8505763e3f9b9cc2fb",
+    "definitions_text": "{\"hidden_24b916a86b946076c016b452041604494bf9fce2e5908c8505763e3f9b9cc2fb\":null}",
+    "host": "mcp.provider.example",
+    "label": "provider_example",
+    "authorize": "https://mcp.provider.example/oauth/authorize",
+    "token": "https://mcp.provider.example/oauth/token"
+  },
   "registration": {
     "master_key": "7uY-kJUV44Ut3TClO8Jn3hSy_ISHLhVJdlW5ziXILgE",
     "user_id": "user-7f3a",

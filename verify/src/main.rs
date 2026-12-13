@@ -7,6 +7,7 @@
 //! credential-enclave-verify proof PROOF --kind KIND [--file FILE]
 //!                                [--operator-signature SIGNATURE --env ENV]
 //! credential-enclave-verify definitions FILE
+//! credential-enclave-verify opening OPENING
 //! credential-enclave-verify statement STATEMENT PROOF
 //! ```
 //!
@@ -14,7 +15,8 @@
 //! | --- | --- |
 //! | `node` | verifies a node from its verification material, as a device and another node do before they hand it a key: the attestation document, the proof of its node release, the operator signature, and the env and the log store it writes its records to |
 //! | `proof` | verifies the proof of a release and writes its release statement. With `--file` the SHA-256 of that file is the one the statement states. With `--operator-signature` and `--env` the operator signature approves that release for that env |
-//! | `definitions` | judges whether a definition file keeps the rules of the provider definitions |
+//! | `definitions` | judges whether a definition file keeps the rules of the provider definitions, and writes the names of its providers and of its hidden definitions |
+//! | `opening` | judges whether a file is the opening of a hidden definition a node takes, and writes the name of that definition, its host and its label. The name is the entry of the definition file that opening opens |
 //! | `statement` | judges whether the release statement of a proof is the `statement.json` of a build of your own: the same release, the same commit and the same measurement |
 //!
 //! The tool calls the functions of the `protocol` crate a node calls, with the trust that is

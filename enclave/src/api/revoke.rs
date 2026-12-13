@@ -13,16 +13,16 @@ use std::sync::Arc;
 use axum::extract::{Request, State};
 use axum::response::Response;
 use credential_enclave_protocol::definitions::ClientKind;
-use credential_enclave_protocol::record::Kind;
 use credential_enclave_protocol::ProtocolError;
 use serde_json::json;
 
-use super::definitions::{definition_of, release_of};
+use super::definitions::{definition_of, provider_event, release_of};
 use super::oauth::{Client, ClientUse};
 use super::responses::Revoked;
-use super::{event, json_ok, provider_of, record_of, respond_use, ApiError, JsonBody, Use};
+use super::{json_ok, provider_of, record_of, respond_use, ApiError, JsonBody, Use};
 use crate::oauth::{
-    revoke_request, ClientId, ClientValues, OauthRecord, REVOKE_TIMEOUT, TOKEN_RECORD_SHARE_BYTES,
+    record_kinds, revoke_request, ClientId, ClientValues, OauthRecord, REVOKE_TIMEOUT,
+    TOKEN_RECORD_SHARE_BYTES,
 };
 use crate::state::Node;
 
@@ -49,7 +49,7 @@ async fn revoked(node: &Node, request: Request) -> Result<Response, ApiError> {
     let client = Client::read(&body, definition, ClientUse::Token)?;
     drop(body);
     // 4 and 5
-    let (view, plaintext) = call.open(&record, &[Kind::Oauth, Kind::OauthImported])?;
+    let (view, plaintext) = call.open(&record, record_kinds(definition))?;
     let kind = record.kind().ok_or(ProtocolError::RecordInvalid)?;
     let opened = OauthRecord::of(kind, plaintext).ok_or(ProtocolError::NotAllowed)?;
     // 6 to 9. The record is stored before the request, so it cannot hold the outcome: it
@@ -64,11 +64,12 @@ async fn revoked(node: &Node, request: Request) -> Result<Response, ApiError> {
         Some((_, destination)) => (destination.host(), destination.request_target()),
         None => ("", ""),
     };
-    let revocation = event(
+    let revocation = provider_event(
         "token_revoke",
         node.now_ms(),
         Some(&record.id),
         &context,
+        definition,
         json!({
             "provider": record.provider,
             "definitions": release.release,

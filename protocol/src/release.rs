@@ -1314,7 +1314,12 @@ mod tests {
         );
         assert_eq!(
             trust.operator_key_ids(),
-            vec!["d7f37c9078039593", "3da468360f48585d", "25966fcd07ef9a08"]
+            vec![
+                "d7f37c9078039593",
+                "3da468360f48585d",
+                "25966fcd07ef9a08",
+                "9ec1d5c0f3b7db6b"
+            ]
         );
         // Every file trust.json names is compiled in.
         let value: Value = serde_json::from_slice(TRUST_JSON).unwrap();
