@@ -151,7 +151,11 @@ It checks `definitions/definitions.json` with `credential-enclave-verify definit
 `statement.json`, signs it into the public ledger with `definitions/definitions.json` as the
 subject, verifies the proof, and makes the GitHub release with `definitions.json`,
 `statement.json` and `proof.json`. A definition release takes no node release, no program
-release and no release of an app.
+release and no release of an app. A node release that takes definition bytes an earlier node
+release refuses states a capability for them (`capabilities` of `GET /v4/health`), and a caller
+names such a definition release only to a node that states it. So that definition release does
+not wait for the nodes of an env to be replaced. Definition bytes with an entry whose value is
+`null` take the capability `hidden_definitions`.
 
 **`.github/workflows/secure-program-release.yml`** starts with the push of a
 `secure-program-v*` tag and makes the program release.

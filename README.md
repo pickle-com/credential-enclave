@@ -85,8 +85,12 @@ operator domain                               node (AWS Nitro Enclave, state in 
   user chose (1 to 30 days, counted from the last time the user opened the app). That is a
   **delegation**. A node hands a delegation on only to a node that passes the same verification.
 - **A node sends a token to fixed places only.** OAuth tokens are issued by the provider to the
-  node directly and go only to the addresses the public provider definitions name for that
-  provider. The caller of a node cannot choose where a token goes.
+  node directly and go only to the addresses the provider definitions of a published definition
+  release name for that provider. The caller of a node cannot choose where a token goes. A
+  definition release can hold a provider definition by a hash instead of its text (a **hidden
+  definition**). Such a definition names one host and paths of that host, everything else of it
+  is fixed by the node source, and a node writes that host into the record of everything it
+  does under that definition, so the access log shows it on every row.
 - **A vault value stays out of the agent's conversation.** The agent's tools and commands take
   the name of a vault item. The code that fills a form, presses the keypad of a call or starts
   a command puts the value in, and takes the value out of what a tool returns to the model.
@@ -109,7 +113,7 @@ the guarantee: where a row does not say "proven", this design does not claim it.
 
 | Credential | Principle 1 | Why |
 | --- | --- | --- |
-| OAuth tokens | Proven. For `slack`, `notion` and `github` only after two follow-up changes: see [What is in effect today](#what-is-in-effect-today) | The provider issues the token to the node directly: only the node that began an authorization holds the secret that turns its result into a token (PKCE). The token is never in plaintext outside the node, and the node sends it only to the addresses the public provider definitions name |
+| OAuth tokens | Proven. For `slack`, `notion` and `github` only after two follow-up changes: see [What is in effect today](#what-is-in-effect-today) | The provider issues the token to the node directly: only the node that began an authorization holds the secret that turns its result into a token (PKCE). The token is never in plaintext outside the node, and the node sends it only to the addresses the provider definitions of a published definition release name |
 | A value of the vault, and a login such a value opens: a site password, a card number and its CVC, an API key, a login made with TOTP codes. And a mail app password | Not proven | At the moment of use the value, or the login it opens, is in a process the operator runs: the browser it is typed into, the phone call it is pressed on, the command it is given to. A mail app password is in this row because the web login of the mail account, a value of this kind, opens the same mailbox and issues new app passwords. A TOTP seed itself never leaves a node |
 | A value the operator domain handed to a node for storage (a value the agent obtained while working, or one backend code made) | Does not hold | The operator domain knew the value before it was stored |
 
@@ -122,7 +126,7 @@ The proof rests on the following, and on nothing else:
 
 | It rests on | What that gives |
 | --- | --- |
-| Public source and a reproducible build | The node program, the secure program and the provider definitions are in this repository. Anyone can read what they do with a user key and a plaintext. Building one commit gives the same measurement on any machine, and every input of the build is public |
+| Public source and a reproducible build | The node program, the secure program and the provider definitions are in this repository. A hidden definition is here by its name only, and what a hidden definition can state is fixed by the source of the node program. Anyone can read what they do with a user key and a plaintext. Building one commit gives the same measurement on any machine, and every input of the build is public |
 | AWS Nitro Enclaves | The memory of an enclave is not visible to whoever owns the instance it runs on. An attestation document proves the measurement of the running enclave with a certificate chain of AWS. The owner of the instance cannot set the enclave's clock |
 | The public ledger | An entry of Sigstore's Rekor is not removed or changed, and anyone can read it. Sigstore's certificate authority writes the identity of a GitHub Actions run (repository, tag, commit) into the certificate as GitHub states it |
 | Amazon S3 Object Lock | An object version with a retention in compliance mode cannot be deleted, overwritten or have its retention shortened by anyone before that date, including the root user of the AWS account |
@@ -165,6 +169,12 @@ A guarantee can be checked only when its end is stated. This is where this one e
   structure: a node cannot prevent an API that returns a credential in another form, issues a
   new one, or opens access that lasts outside the node (sharing a resource, a mail forwarding
   rule). A request to such an API is in the credential log with its address.
+- **The server of a hidden definition.** Which server a hidden definition names is shown only
+  to a person who made a connection with it: the access log shows the host on every row of
+  that connection, and the path with every request. So only a person who knows that host can
+  check that it is the server of that provider, and that the server does what this proof rests
+  on: to whom it issues a token for an authorization. The name a row shows beside the host is
+  one the operator gave that definition, and it does not prove whose server that host is.
 
 ## Verify it yourself
 
@@ -236,7 +246,7 @@ proof records. [docs/build.md](docs/build.md) describes the build and its inputs
 | `host/` | The host program: starts the enclave and relays bytes. It is in the operator domain and sees no plaintext |
 | `verify/` | The verification tool `credential-enclave-verify` |
 | `secure-program/` | The secure program that runs on the device |
-| `definitions/` | The provider definitions: for each provider, its authorization and the addresses a token may go to |
+| `definitions/` | The provider definitions: for each provider, its authorization and the addresses a token may go to, or the name of a hidden definition |
 | `build/` | The reproducible build of a node release |
 | `operator-sign/` | The tool that makes an operator signature with a key held in the Secure Enclave of a Mac |
 | `egress/secret-access.tsv` | Every function of the node program that reads the bytes of a secret, with where what it read goes. `scripts/secret-access.sh --check` compares the list with the source |

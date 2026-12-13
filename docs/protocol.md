@@ -67,8 +67,9 @@ A plaintext is at most 65,536 bytes.
 
 | kind | provider | plaintext (UTF-8 JSON) | made by |
 | --- | --- | --- | --- |
-| `oauth` | the name of a provider definition | `{"token":{token object},"obtained_ms":n}`, with `"client_id"` for a provider whose definition has the client `dynamic` | a node, from a token response it received itself |
-| `oauth_imported` | the name of a provider definition | as `oauth` | no component makes a new record of this kind. A refresh writes one again under the same kind |
+| `oauth` | the name of a provider definition that is not a hidden definition | `{"token":{token object},"obtained_ms":n}`, with `"client_id"` for a provider whose definition has the client `dynamic` | a node, from a token response it received itself |
+| `oauth_imported` | the name of a provider definition that is not a hidden definition | as `oauth` | no component makes a new record of this kind. A refresh writes one again under the same kind |
+| `oauth_hidden` | the name of a hidden definition (see "Hidden definitions" below) | as `oauth` | a node, from a token response it received itself under that hidden definition |
 | `app_password` | `naver_mail` | `{"username":"...","password":"..."}` | the secure program, or a node from a value the operator domain gave it |
 | `vault_password` | `vault` | `{"value":"..."}`, with `"source":"operator"` when a node made it | the secure program, or a node from a value the operator domain gave it |
 | `vault_totp` | `vault` | `{"value":"<the seed in base32>"}` | the secure program |
@@ -420,6 +421,19 @@ an event is one the node verified itself, so a reader of the log can show the tw
 | `token_revoke` | `revoke` | `provider`, `definitions`, `definitions_sha256`, `host`, `path` (the revocation address), `sent` (whether the node sends a request to it) |
 | `mail_request` | the mail calls | `provider`, `action` (`verify`, `folders`, `search`, `read` or `submit`), `host`, `port`, `recipients` (the number of addresses a `submit` goes to) |
 
+An event of a call under a hidden definition (see "Hidden definitions" below) holds the host of
+that definition as its `provider`, and one more key, `label`: the label of that definition. The
+name of a hidden definition tells a reader nothing and its text is in no public file, so the
+event states the one host the token of that definition is issued by and sent to, also when the
+call sends no request. The host stands in `provider`, the key a reader shows as the name of a
+row: a secure program that does not know hidden definitions shows the host too, so the operator
+domain cannot keep the host from a device by not serving it a later secure program. `label` is
+a name the operator gave that definition. A reader that knows the key shows it beside the host,
+and it does not prove whose server that host is. The secure program shows a label by a name and
+an image of its own only when the label is in a list of its source (`LABELS` of
+`secure-program/src/rows.js`), and every other label as it is. So a row of a hidden definition
+never shows the name or the image of a provider whose definition is public.
+
 The calls of the vault make events of their own kinds, by the same rules: among them
 `secret_release` and `totp_code` (a value or a code handed out, with the origin the caller
 stated).
@@ -475,7 +489,8 @@ token as a record encrypted under that key.
 `definitions/definitions.json` is one JSON object. Each key is the name of a provider and each
 value its definition: how a node begins and completes an authorization with that provider, how
 it refreshes and revokes a token, how it puts a token into a request, and the addresses a
-request with a token may go to. This is the definition of `google_workspace`, with `public`,
+request with a token may go to. A value can also be `null`: the entry of a hidden definition
+(see "Hidden definitions" below). This is the definition of `google_workspace`, with `public`,
 `id_token_claims` and `api` cut short:
 
 ```json
@@ -536,6 +551,8 @@ tied to the measurement of a node.
   no object names a key twice, and the file is at most 262,144 bytes. The name of a provider
   keeps the rule of names and is not `naver_mail`, the name the node source uses for the mail
   service.
+- A value is a definition or `null`. The name of an entry whose value is `null` is `hidden_`
+  followed by 64 lower-case hexadecimal characters, and no other entry has a name of that form.
 - A definition holds no key the table does not name, in any of its objects.
 - The authorization address, the token address and the revocation address have the form
   `https://host/path`: a lower-case DNS name without user information, port, query or fragment.
@@ -566,6 +583,75 @@ be written as a definition: adding it takes a node release that implements that 
 A node takes definition bytes with the proof of a definition release whose `sha256` is the
 SHA-256 of those bytes and with an operator signature for its env. A call that uses a token
 names the definitions it is to be handled by with `definitions_sha256`.
+
+### Hidden definitions
+
+A **hidden definition** is a provider definition whose text is not in the definition file. The
+file holds its name only, and the name is the SHA-256 of its **opening**: bytes the operator
+domain keeps and gives to a node with the definition release (`openings` of `POST
+/v4/definitions`). A node builds the definition from an opening whose hash is that name.
+
+```text
+name of a hidden definition = "hidden_" + hex(SHA-256(the bytes of the opening))          (71 characters)
+```
+
+An opening is one UTF-8 JSON object of at most 4,096 bytes, read by the rules of the definition
+bytes (at most 32 arrays and objects inside one another, no key twice in an object). It holds
+every key of this table and no other:
+
+| Key | Value |
+| --- | --- |
+| `salt` | 32 random bytes in base64url (43 characters). It keeps the text from being found by trying candidates against the name |
+| `label` | the name the operator gave the definition. The events of the calls under the definition state it beside the host |
+| `host` | the host of the definition. Every address of the definition is an address of this host |
+| `authorize`, `token` | the path of the authorization address and of the token address |
+| `revoke` | the path of the revocation address, or null |
+| `client` | `static` or `dynamic`, as in the table above |
+| `client_auth` | how the client is stated at the token address and at the revocation address: `basic`, `body` or `none`, as `token.client_auth` above |
+| `resource` | a path, or null. With a path, the authorization address and the requests to the token address carry the parameter `resource` with the value `https://{host}{that path}` |
+| `api` | `{"exact": [path], "prefixes": [path]}`: the paths of that host a request with a token may go to |
+
+- `host` is at most 80 bytes and has two labels or more, separated by `.`. A label is 1 to 63
+  characters of lower-case letters, digits and `-`, does not begin or end with `-`, and the
+  last label begins with a letter. The access log shows this value whole on every row of a
+  connection made under the definition, and it is what tells a reader which server the
+  definition is of. So the rule is narrower than the one of the host of an address above.
+- `label` is 1 to 64 characters of lower-case letters, digits and `_`, and begins with a
+  letter. It holds no `.`, so a reader cannot take it for a host.
+- A path begins with `/`, every byte of it is printable ASCII (0x21 to 0x7e), and it holds none
+  of `//`, `?`, `#`, `%` and `\`. So `https://{host}{path}` is an address of that host however
+  an address is read.
+- Everything an opening does not state is fixed by the node source. The definition a node
+  builds is the one of this table, and it keeps every rule of a definition above.
+
+  | Key of the definition | Value |
+  | --- | --- |
+  | `client` | `client` of the opening |
+  | `authorize` | `url` is `https://{host}{authorize}`. `fixed` is `[["resource", "https://{host}{resource}"]]` when `resource` is a path, and empty otherwise. `allowed` is `["scope"]` and `key_param` is the empty string |
+  | `scope_param`, `scope_delimiter`, `pkce` | `scope`, one space, `S256` |
+  | `token` | `url` is `https://{host}{token}` and `client_auth` is the one of the opening. `body` is `form`, `headers` is empty, `bearer` and `ok_field` are the empty string, and `fixed` is the one of `authorize` |
+  | `token_container`, `id_token_claims` | the empty string, an empty list |
+  | `revoke` | `{"url": "https://{host}{revoke}", "client_auth": the one of the opening, "bearer": ""}` when `revoke` is a path, and null otherwise |
+  | `inject` | `{"header": "Authorization", "prefix": "Bearer ", "paths": ["access_token"]}` |
+  | `public` | `scope` (`string`, `max` 8,192), `expires_in` (`integer`), `token_type` (`string`, `max` 32) |
+  | `api` | `[{"host": host, "prefixes": the ones of the opening, "exact": the ones of the opening}]` |
+
+In a definition whose text is in the file, a reader checks these values. Nobody outside the
+operator reads the text of a hidden definition, so the node source fixes them: a token issued
+under a hidden definition goes only to the host that issued it, and a hidden definition that
+sends a token to another host, does without PKCE or hands a value of a token response out of
+the node cannot be written. A provider whose addresses span two hosts or more cannot be written
+as a hidden definition.
+
+A record of a token issued under a hidden definition has the kind `oauth_hidden`. A call under
+a hidden definition opens and makes records of that kind only, and a call under any other
+definition opens none. A node release that does not know hidden definitions opens no record of
+that kind either, so a definition published under the name of a hidden definition does not use
+its tokens.
+
+An authorization under a hidden definition begins and completes by the calls of every
+authorization, with the same statement. What tells a user which server such a connection is of
+is the host in the events of its calls (see "The credential log" above).
 
 ## Vault values (`vault.rs`)
 
