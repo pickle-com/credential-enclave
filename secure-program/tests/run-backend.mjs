@@ -8,6 +8,9 @@
 //   --header 'Name: value' a header of every request: the login of the account. Repeatable
 //   --bridge earlier       the bridge of an app build without protected screens (the default)
 //   --bridge screens       the bridge of an app build with protected screens
+//   --panels               the app build draws panels (bridge screens): a screen opened with a
+//                          place stands there as a panel, the actions given go to it, and it is
+//                          taken away after the last one
 //   --env ENV              the env of the device: local (the default), dev, alpha or prod
 //   --state FILE           the file that keeps what the device holds between runs: the master
 //                          key items, the kept values, the published state. Without it the
@@ -22,7 +25,10 @@
 //   --action NAME[:JSON]   an action to send to the protected screen a procedure opens, in the
 //                          order given (bridge screens). Repeatable. The first goes out 700 ms
 //                          after the screen opened; a screen that is still open after the last
-//                          one is closed with the action close
+//                          one is closed with the action close. The name wait is no action of
+//                          a screen: --action 'wait:{"ms":600}' lets that time pass before the
+//                          next one (a confirmation is refused for a while after the screen
+//                          changed what it shows)
 //   --return ADDRESS       what the authentication window returns (null without it: the user
 //                          closed the window). With the word ask the command prints the address
 //                          the program opens and waits for one line of the standard input: the
@@ -49,7 +55,7 @@ function usage(message) {
 }
 
 function parse(argv) {
-  const options = { backend: null, headers: {}, bridge: "earlier", env: "local", state: null, userId: null, source: null, actions: [], back: null, start: true, verbose: false, calls: [] };
+  const options = { backend: null, headers: {}, bridge: "earlier", env: "local", state: null, userId: null, source: null, actions: [], panels: false, back: null, start: true, verbose: false, calls: [] };
   for (let at = 0; at < argv.length; at += 1) {
     const arg = argv[at];
     if (arg === "--help") usage();
@@ -68,7 +74,8 @@ function parse(argv) {
       const text = argv[++at];
       const colon = text.indexOf(":");
       options.actions.push(colon < 0 ? { name: text, args: {} } : { name: text.slice(0, colon), args: JSON.parse(text.slice(colon + 1)) });
-    } else if (arg === "--return") options.back = argv[++at];
+    } else if (arg === "--panels") options.panels = true;
+    else if (arg === "--return") options.back = argv[++at];
     else if (arg === "--no-start") options.start = false;
     else if (arg === "--verbose") options.verbose = true;
     else if (arg.startsWith("--")) usage("unknown option " + arg);
@@ -159,6 +166,7 @@ async function main() {
     else device.keyStore.set(name, kept.keys[name]);
   }
   device.state = kept.state || {};
+  if (options.panels) device.drawsPanels = true;
   device.webAuth = async (args) => {
     console.error("the program opens the authentication window at " + args.url);
     if (options.back !== "ask") return options.back;
@@ -183,21 +191,31 @@ async function main() {
   const opened = device.screenOpen.bind(device);
   device.screenOpen = async (args) => {
     const shown = await opened(args);
-    console.log(JSON.stringify({ screen: args.screen, values: device.screen.values }));
+    const screen = device.shown(shown.id);
+    // A panel stands at its place; any other screen is the one screen of the display.
+    const anchor = screen.anchor;
+    const standing = () => (anchor === null ? device.screen === screen : device.panels.get(anchor) === screen);
+    console.log(JSON.stringify({ screen: args.screen, values: screen.values }));
     (async () => {
       await new Promise((resolve) => setTimeout(resolve, 700));
-      while (actions.length > 0 && device.screen !== null) {
+      while (actions.length > 0 && standing()) {
         const next = actions.shift();
+        if (next.name === "wait") {
+          await new Promise((resolve) => setTimeout(resolve, Number(next.args.ms)));
+          continue;
+        }
         try {
-          console.log(JSON.stringify({ action: next.name, result: await device.action(next.name, next.args) }));
+          const sent = anchor === null ? device.action(next.name, next.args) : device.panelAction(anchor, next.name, next.args);
+          console.log(JSON.stringify({ action: next.name, result: await sent }));
         } catch (error) {
           console.log(JSON.stringify({ action: next.name, failure: error && error.code ? error.code : String(error) }));
         }
         await world.quiet();
       }
-      if (device.screen !== null) {
-        console.log(JSON.stringify({ screen: device.screen.screen, values: device.screen.values }));
-        await device.action("close", {}).catch(() => null);
+      if (standing()) {
+        console.log(JSON.stringify({ screen: screen.screen, values: screen.values }));
+        if (anchor === null) await device.action("close", {}).catch(() => null);
+        else device.closePanel(anchor, "dismissed");
       }
     })();
     return shown;
