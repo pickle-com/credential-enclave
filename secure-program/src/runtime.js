@@ -185,8 +185,10 @@ function writeStored(key, value) {
 
 // ---- What the program publishes to the ordinary screens ----
 
-/** The values the ordinary screens read: key_state, delegation, key_pending and named_secrets
- *  (whether the vault of named secrets is on for the account, as the backend told the device).
+/** The values the ordinary screens read: key_state, delegation, key_pending, named_secrets
+ *  (whether the vault of named secrets is on for the account, as the backend told the device) and
+ *  secret_site_switch (true: the panel of a value card of this program draws the switch that
+ *  keeps a value to named places, and an ordinary screen draws the look of that panel).
  *  They are values of the operator domain, and the program judges nothing by them. */
 function publicValues() {
   const judged = judgedKey();
@@ -202,6 +204,7 @@ function publicValues() {
   }
   values.key_pending = keyStorePendingNames().length > 0;
   values.named_secrets = judged !== null && judged.namedSecrets === true;
+  values.secret_site_switch = true;
   return values;
 }
 
@@ -264,7 +267,7 @@ function handleEvent(name, payload) {
     forgetTransfer();
     forgetJudgedKey();
     if (has("screenOpen")) {
-      native.publish({ state: { key_state: null, delegation: null, key_pending: null, named_secrets: null } });
+      native.publish({ state: { key_state: null, delegation: null, key_pending: null, named_secrets: null, secret_site_switch: null } });
     }
   } else if (name === "push") {
     onLine("delegation", async function () {

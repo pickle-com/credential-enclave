@@ -504,6 +504,7 @@ test("the confirmation of the key screen makes the key and turns its delegation 
   assert.deepEqual(device.kept("delegation." + made.key_id).setting.state, "on");
   assert.deepEqual(device.state, {
     key_state: "present", delegation: { state: "on", days: 30 }, key_pending: false, named_secrets: false,
+    secret_site_switch: true,
   });
   assert.equal(device.screens[0].closed, "closed");
   // A device that holds the key of the account makes no other.
