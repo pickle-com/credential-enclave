@@ -319,9 +319,13 @@ test("a value panel binds the value to the places it showed, ends its procedure 
   assert.equal(panel.screen, "secret_card_panel");
   assert.deepEqual(panel.values, {
     one_time: false, focus: "value", reveal: false, elevated: true, saved: false,
-    any_site: false, site_items: [{ site: "shop.example", kind: "host", text: "shop.example" }],
+    restrict: true, legacy: true, any_site: false, site_items: [{ site: "shop.example", kind: "host", text: "shop.example" }],
   });
-  assert.deepEqual(Object.keys(panel.actions), ["save"]);
+  // The card draws no switch: its panel takes no change of the places.
+  assert.equal(await failureOf(actOn(device, "secret-7", "set_restrict", { restrict: "false" })), "invalid_state");
+  assert.equal(await failureOf(actOn(device, "secret-7", "add_site", { host: "b.example.com" })), "invalid_state");
+  assert.equal(await failureOf(actOn(device, "secret-7", "remove_site", { host: "shop.example" })), "invalid_state");
+  assert.deepEqual(panel.values.site_items, [{ site: "shop.example", kind: "host", text: "shop.example" }]);
   assert.equal(world.sent("/api/secure/v4/vault/secret/SHOP_PIN", "GET").length, 0);
   // The press that opened the panel began on an ordinary screen: it confirms nothing.
   assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "sk-secret-value" })), "too_early");
@@ -349,6 +353,7 @@ test("a value panel binds the value to the places it showed, ends its procedure 
   assert.deepEqual([plain.value, plain.name, plain.sites, plain.source],
     ["sk-secret-value", "SHOP_PIN", ["other.example.com"], "device"]);
   assert.equal(outside(world, device).indexOf("sk-secret-value"), -1);
+  assert.equal(world.sent("/api/secure/v4/vault/secret/SHOP_PIN/binding", "POST").length, 0);
   assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "again" })), "screen_closed");
   device.closePanel("secret-7", "dismissed");
   // A card that names no places in the form of places opens no panel.
@@ -390,6 +395,115 @@ test("a value panel deposits a one-time value with the nodes, and a card of an i
   assert.equal(await failureOf(stale.ended), "invalid_state");
   assert.equal(device.panels.size, 0);
   assert.equal(world.received("deposit").length, 3);
+});
+
+test("a value panel of a card that draws the switch binds the value to the places the user chose on it", async () => {
+  const world = new World();
+  const { device, keys, account } = await keyed(world);
+  device.drawsPanels = true;
+  account.secrets.set("SHOP_PIN", secret("SHOP_PIN", { sites: "any" }));
+  const item = await open(device, "open_secret", {
+    name: "SHOP_PIN", anchor: "secret-7", focus: "site", sites: "any", once: "false", switch: "true",
+  });
+  const panel = device.panels.get("secret-7");
+  assert.deepEqual(panel.values, {
+    one_time: false, focus: "site", reveal: false, elevated: false, saved: false,
+    restrict: false, legacy: false, any_site: true, site_items: [],
+  });
+  await arm(device);
+  // The switch and the places change what the panel holds and nothing at the backend.
+  await actOn(device, "secret-7", "set_restrict", { restrict: "true" });
+  assert.deepEqual([panel.values.restrict, panel.values.any_site, panel.values.site_items], [true, false, []]);
+  // What a confirmation means changed: it waits anew.
+  assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "v", host: "shop.example" })), "too_early");
+  await arm(device);
+  // The switch is on and no place is named, and a typed text that is no place.
+  assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "v", host: "" })), "invalid_input");
+  assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "v", host: "Shop.example" })), "invalid_input");
+  for (const host of ["Shop.example", "https://shop.example", "shop", ""]) {
+    assert.equal(await failureOf(actOn(device, "secret-7", "add_site", { host: host })), "invalid_input", host);
+  }
+  await actOn(device, "secret-7", "add_site", { host: "shop.example" });
+  await actOn(device, "secret-7", "add_site", { host: "pay.shop.example" });
+  assert.equal(await failureOf(actOn(device, "secret-7", "add_site", { host: "shop.example" })), "invalid_input");
+  await actOn(device, "secret-7", "remove_site", { host: "shop.example" });
+  assert.equal(await failureOf(actOn(device, "secret-7", "remove_site", { host: "shop.example" })), "invalid_input");
+  assert.deepEqual(panel.values.site_items, [{ site: "pay.shop.example", kind: "host", text: "pay.shop.example" }]);
+  assert.equal(world.requests.filter((request) => request.method !== "GET" && request.path.indexOf("/vault/secret") >= 0).length, 0);
+  // A value that is no value changes no place of the item.
+  await arm(device);
+  assert.equal(await failureOf(actOn(device, "secret-7", "save", { value: "", host: "" })), "invalid_input");
+  assert.equal(world.sent("/api/secure/v4/vault/secret/SHOP_PIN/binding", "POST").length, 0);
+  // The place typed into the field and not added is one of the places, once.
+  await actOn(device, "secret-7", "save", { value: "sk-secret-value", host: "other.example" });
+  assert.deepEqual(await item.ended, { name: "SHOP_PIN", state: "ready" });
+  assert.equal(panel.values.saved, true);
+  const chosen = ["pay.shop.example", "other.example"];
+  // The item takes the chosen places before the value, and takes them without a record.
+  assert.deepEqual(world.sent("/api/secure/v4/vault/secret/SHOP_PIN/binding", "POST").map((request) => request.body), [{ sites: chosen }]);
+  const put = world.sent("/api/secure/v4/vault/secret/SHOP_PIN", "PUT").pop().body;
+  assert.deepEqual(put.sites, chosen);
+  const plain = c.openRecord(keys, put.record);
+  assert.deepEqual([plain.value, plain.name, plain.sites, plain.source], ["sk-secret-value", "SHOP_PIN", chosen, "device"]);
+  assert.equal(outside(world, device).indexOf("sk-secret-value"), -1);
+  device.closePanel("secret-7", "dismissed");
+  // A typed place the list names already counts once.
+  account.secrets.set("TWICE", secret("TWICE", { sites: "any" }));
+  const twice = await open(device, "open_secret", { name: "TWICE", anchor: "secret-7", sites: "any", switch: "true", restrict: "on" });
+  assert.deepEqual([device.panels.get("secret-7").values.restrict, device.panels.get("secret-7").values.any_site], [true, false]);
+  await actOn(device, "secret-7", "add_site", { host: "shop.example" });
+  await arm(device);
+  await actOn(device, "secret-7", "save", { value: "1", host: "shop.example" });
+  await twice.ended;
+  assert.deepEqual(c.openRecord(keys, account.secrets.get("TWICE").record).sites, ["shop.example"]);
+});
+
+test("a value panel opens with the switch as its card showed it, and a value left with the places of the card follows the item", async () => {
+  const world = new World();
+  const { device, keys, account } = await keyed(world);
+  device.drawsPanels = true;
+  // The card showed the switch off over an item that names a place: the value is used at every place.
+  account.secrets.set("SHOP_PIN", secret("SHOP_PIN"));
+  let item = await open(device, "open_secret", { name: "SHOP_PIN", anchor: "a", sites: "shop.example", switch: "true", restrict: "off" });
+  let panel = device.panels.get("a");
+  assert.deepEqual([panel.values.restrict, panel.values.any_site, panel.values.site_items.length], [false, true, 1]);
+  await arm(device);
+  await actOn(device, "a", "save", { value: "482913", host: "" });
+  assert.deepEqual(await item.ended, { name: "SHOP_PIN", state: "ready" });
+  assert.deepEqual(world.sent("/api/secure/v4/vault/secret/SHOP_PIN/binding", "POST").map((request) => request.body), [{ sites: "any" }]);
+  assert.equal(c.openRecord(keys, account.secrets.get("SHOP_PIN").record).sites, "any");
+  device.closePanel("a", "dismissed");
+  // The user left the places as the card showed them, and the character agent defined the item
+  // anew meanwhile: the panel shows the item as it is, and no place of the item changes.
+  account.secrets.set("LEFT", secret("LEFT"));
+  item = await open(device, "open_secret", { name: "LEFT", anchor: "a", sites: "shop.example", switch: "true" });
+  panel = device.panels.get("a");
+  assert.deepEqual([panel.values.restrict, panel.values.any_site], [true, false]);
+  account.secrets.get("LEFT").sites = ["other.example.com"];
+  await arm(device);
+  assert.equal(await failureOf(actOn(device, "a", "save", { value: "v", host: "" })), "binding_changed");
+  assert.deepEqual(panel.values.site_items, [{ site: "other.example.com", kind: "host", text: "other.example.com" }]);
+  assert.equal(world.sent("/api/secure/v4/vault/secret/LEFT/binding", "POST").length, 0);
+  assert.equal(account.secrets.get("LEFT").record, null);
+  assert.equal(await failureOf(actOn(device, "a", "save", { value: "v", host: "" })), "too_early");
+  await arm(device);
+  await actOn(device, "a", "save", { value: "v", host: "" });
+  await item.ended;
+  assert.deepEqual(c.openRecord(keys, account.secrets.get("LEFT").record).sites, ["other.example.com"]);
+  device.closePanel("a", "dismissed");
+  // A one-time value goes to the nodes with the places the user chose, after the item took them.
+  account.secrets.set("ONE_TIME", secret("ONE_TIME", { sites: "any", one_time: true }));
+  item = await open(device, "open_secret", { name: "ONE_TIME", anchor: "a", sites: "any", once: "true", switch: "true", restrict: "on" });
+  await arm(device);
+  assert.equal(await failureOf(actOn(device, "a", "save", { value: "x".repeat(1025), host: "bank.example" })), "too_large");
+  assert.equal(world.sent("/api/secure/v4/vault/secret/ONE_TIME/binding", "POST").length, 0);
+  await actOn(device, "a", "save", { value: "123456", host: "bank.example" });
+  assert.deepEqual(await item.ended, { name: "ONE_TIME", state: "ready" });
+  assert.deepEqual(world.sent("/api/secure/v4/vault/secret/ONE_TIME/binding", "POST").map((request) => request.body), [{ sites: ["bank.example"] }]);
+  const deposits = world.received("deposit");
+  assert.deepEqual(deposits[0].command.one_time.sites, ["bank.example"]);
+  assert.deepEqual(world.sent("/api/secure/v4/vault/secret/ONE_TIME", "PUT")[0].body,
+    { one_time_id: deposits[0].command.one_time.id, sites: ["bank.example"] });
 });
 
 // ---- vault_card ----
@@ -451,14 +565,15 @@ test("a value entered for an item is bound to the places its screen showed", asy
   assert.deepEqual(screen.values, {
     name: "SHOP_PIN", label: "Pin", state: "empty", one_time: false,
     sites: ["shop.example"], site_items: [{ site: "shop.example", kind: "host", text: "shop.example" }],
-    any_site: false, source: "", openable: false, revealed: null, character_name: "Pickle", character_name_subject: "",
+    any_site: false, source: "", openable: false, revealed: null, reveal_seconds: 60,
+    character_name: "Pickle", character_name_subject: "",
   });
   await arm(device);
   // An empty value and a value that is too long.
   assert.equal(await failureOf(act(device, "save", { value: "" })), "invalid_input");
   assert.equal(await failureOf(act(device, "save", { value: "x".repeat(12001) })), "too_large");
   assert.equal(await failureOf(act(device, "show")), "record_invalid");
-  assert.equal(await failureOf(act(device, "add_site", { host: "b.example.com" })), "invalid_state");
+  assert.equal(await failureOf(act(device, "use_anywhere")), "invalid_state");
   assert.equal(world.sent("/api/secure/v4/vault/secret/SHOP_PIN", "PUT").length, 0);
   // The character agent defined the item anew for another host while the screen was open.
   account.secrets.get("SHOP_PIN").sites = ["other.example.com"];
@@ -489,6 +604,99 @@ test("a value entered for an item is bound to the places its screen showed", asy
   await act(device, "save", { value: "1" });
   assert.equal((await short.ended).state, "ready");
   assert.equal(Buffer.byteLength(JSON.stringify(c.openRecord(keys, account.secrets.get("SHORT").record))), 256);
+});
+
+test("the places of an item without a value are chosen on its screen and become the places of the item when the value is saved", async () => {
+  const world = new World();
+  const { device, keys, account } = await keyed(world);
+  account.secrets.set("SHOP_PIN", secret("SHOP_PIN"));
+  let item = await open(device, "open_secret", { name: "SHOP_PIN" });
+  let screen = device.screen;
+  // A place is added and removed on the screen without a wait and without a request.
+  await act(device, "add_site", { host: "pay.shop.example" });
+  await act(device, "add_site", { host: "tel:+8215881234" });
+  await act(device, "remove_site", { host: "shop.example" });
+  assert.equal(await failureOf(act(device, "add_site", { host: "Pay.shop.example" })), "invalid_input");
+  assert.equal(await failureOf(act(device, "remove_site", { host: "shop.example" })), "invalid_input");
+  assert.deepEqual([screen.values.any_site, screen.values.sites], [false, ["pay.shop.example", "tel:+8215881234"]]);
+  assert.deepEqual(account.secrets.get("SHOP_PIN").sites, ["shop.example"]);
+  assert.equal(world.requests.filter((request) => request.method !== "GET" && request.path.indexOf("/vault/secret") >= 0).length, 0);
+  // The list changed what a confirmation means.
+  assert.equal(await failureOf(act(device, "save", { value: "v", host: "", restrict: "true" })), "too_early");
+  await arm(device);
+  // A value that is no value changes no place of the item.
+  assert.equal(await failureOf(act(device, "save", { value: "", host: "", restrict: "true" })), "invalid_input");
+  assert.equal(world.sent("/api/secure/v4/vault/secret/SHOP_PIN/binding", "POST").length, 0);
+  await act(device, "save", { value: "sk-secret-value", host: "other.example", restrict: "true" });
+  assert.deepEqual(await item.ended, { name: "SHOP_PIN", state: "ready", deleted: false });
+  const chosen = ["pay.shop.example", "tel:+8215881234", "other.example"];
+  assert.deepEqual(world.sent("/api/secure/v4/vault/secret/SHOP_PIN/binding", "POST").map((request) => request.body), [{ sites: chosen }]);
+  assert.deepEqual(c.openRecord(keys, account.secrets.get("SHOP_PIN").record).sites, chosen);
+  // With the switch off the value is used at every place, whatever the list holds.
+  account.secrets.set("OPEN", secret("OPEN"));
+  item = await open(device, "open_secret", { name: "OPEN" });
+  await arm(device);
+  await act(device, "save", { value: "1", host: "ignored.example", restrict: "false" });
+  await item.ended;
+  assert.equal(c.openRecord(keys, account.secrets.get("OPEN").record).sites, "any");
+  // With the switch on and no place named nothing is saved.
+  account.secrets.set("NONE", secret("NONE", { sites: "any" }));
+  item = await open(device, "open_secret", { name: "NONE" });
+  screen = device.screen;
+  await arm(device);
+  assert.equal(await failureOf(act(device, "save", { value: "1", host: "", restrict: "true" })), "invalid_input");
+  assert.equal(account.secrets.get("NONE").record, null);
+  // A one-time value goes to the nodes with the chosen places.
+  account.secrets.set("ONE_TIME", secret("ONE_TIME", { sites: "any", one_time: true }));
+  await act(device, "close");
+  item = await open(device, "open_secret", { name: "ONE_TIME" });
+  await act(device, "add_site", { host: "bank.example" });
+  await arm(device);
+  await act(device, "save", { value: "123456", host: "", restrict: "true" });
+  await item.ended;
+  assert.deepEqual(world.sent("/api/secure/v4/vault/secret/ONE_TIME/binding", "POST").map((request) => request.body), [{ sites: ["bank.example"] }]);
+  assert.deepEqual(world.received("deposit")[0].command.one_time.sites, ["bank.example"]);
+  // An action that does not say how the switch stands binds the value to the places the screen shows.
+  account.secrets.set("SHOWN", secret("SHOWN", { sites: "any" }));
+  item = await open(device, "open_secret", { name: "SHOWN" });
+  await act(device, "add_site", { host: "only.example" });
+  await arm(device);
+  await act(device, "save", { value: "1" });
+  await item.ended;
+  assert.deepEqual(c.openRecord(keys, account.secrets.get("SHOWN").record).sites, ["only.example"]);
+});
+
+test("the seconds a shown value stays are counted down on its screen", async () => {
+  const world = new World();
+  const { device, keys, account } = await keyed(world);
+  account.secrets.set("SHOWN", secret("SHOWN", {
+    record: c.sealRecord(keys, "user-1", "vault_secret", { value: "482913", name: "SHOWN", sites: "any", source: "device" }),
+  }));
+  await open(device, "open_secret", { name: "SHOWN" });
+  const screen = device.screen;
+  await act(device, "show");
+  assert.deepEqual([screen.values.revealed, screen.values.reveal_seconds], ["482913", 60]);
+  await world.clock.advance(999);
+  assert.equal(screen.values.reveal_seconds, 60);
+  await world.clock.advance(1);
+  assert.equal(screen.values.reveal_seconds, 59);
+  await world.clock.advance(57000);
+  assert.deepEqual([screen.values.revealed, screen.values.reveal_seconds], ["482913", 2]);
+  await world.clock.advance(1000);
+  assert.deepEqual([screen.values.revealed, screen.values.reveal_seconds], ["482913", 1]);
+  await world.clock.advance(999);
+  assert.equal(screen.values.revealed, "482913");
+  await world.clock.advance(1);
+  assert.equal(screen.values.revealed, null);
+  // A value shown again counts from the start, and a hidden value counts no more.
+  await act(device, "show");
+  assert.equal(screen.values.reveal_seconds, 60);
+  await world.clock.advance(3000);
+  await act(device, "hide");
+  const updates = screen.updates.length;
+  await world.clock.advance(60000);
+  assert.equal(screen.updates.length, updates);
+  assert.equal(screen.values.revealed, null);
 });
 
 test("an item whose places are no places of a value opens no screen", async () => {
@@ -737,7 +945,7 @@ test("a named secret is made on its screen for every place, or for the place the
   const { device, keys, account } = await keyed(world);
   const added = await open(device, "open_secret_add", { character_name: "Pickle\n" });
   // The screen names the character, as the ordinary screen that opened it declared it.
-  assert.deepEqual(device.screen.values, { character_name: "Pickle" });
+  assert.deepEqual(device.screen.values, { character_name: "Pickle", site_items: [] });
   await arm(device);
   const entered = { label: " Shop key ", host: "", value: "482913" };
   for (const wrong of [{ host: "not a host" }, { host: "Shop.example" }, { label: "  " }, { label: "x".repeat(81) }, { value: "" }]) {
@@ -770,6 +978,34 @@ test("a named secret is made on its screen for every place, or for the place the
     const name = (await next.ended).name;
     assert.deepEqual(c.openRecord(keys, account.secrets.get(name).record).sites, [host]);
   }
+  // A screen that draws the switch: off, the value is used at every place; on, at the places of
+  // the list the screen holds and at the place typed and not added.
+  let next = await open(device, "open_secret_add", {});
+  await act(device, "add_site", { host: "shop.example" });
+  await act(device, "add_site", { host: "pay.shop.example" });
+  await act(device, "remove_site", { host: "shop.example" });
+  assert.equal(await failureOf(act(device, "add_site", { host: "Shop.example" })), "invalid_input");
+  assert.deepEqual(device.screen.values.site_items, [{ site: "pay.shop.example", kind: "host", text: "pay.shop.example" }]);
+  assert.equal(await failureOf(act(device, "save", { label: "Listed", host: "", restrict: "true", value: "1" })), "too_early");
+  await arm(device);
+  await act(device, "save", { label: "Listed", host: "other.example", restrict: "true", value: "1" });
+  assert.deepEqual(c.openRecord(keys, account.secrets.get((await next.ended).name).record).sites, ["pay.shop.example", "other.example"]);
+  next = await open(device, "open_secret_add", {});
+  await act(device, "add_site", { host: "shop.example" });
+  await arm(device);
+  assert.equal(await failureOf(act(device, "save", { label: "Off", host: "Not a host", restrict: "true", value: "1" })), "invalid_input");
+  await act(device, "save", { label: "Off", host: "", restrict: "false", value: "1" });
+  assert.equal(c.openRecord(keys, account.secrets.get((await next.ended).name).record).sites, "any");
+  next = await open(device, "open_secret_add", {});
+  await arm(device);
+  assert.equal(await failureOf(act(device, "save", { label: "Unnamed", host: "", restrict: "true", value: "1" })), "invalid_input");
+  await act(device, "close");
+  // An action that does not say how the switch stands binds the value to the places the screen shows.
+  next = await open(device, "open_secret_add", {});
+  await act(device, "add_site", { host: "shown.example" });
+  await arm(device);
+  await act(device, "save", { label: "Shown", host: "", value: "1" });
+  assert.deepEqual(c.openRecord(keys, account.secrets.get((await next.ended).name).record).sites, ["shown.example"]);
   // Closing without saving makes nothing.
   const size = account.secrets.size;
   const left = await open(device, "open_secret_add", {});

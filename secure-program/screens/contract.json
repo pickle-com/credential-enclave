@@ -35,13 +35,13 @@
   "vault_secret": {
     "values": [
       "name", "label", "state", "one_time", "sites", "site_items", "any_site", "source", "openable", "revealed",
-      "character_name", "character_name_subject"
+      "character_name", "character_name_subject", "reveal_seconds"
     ],
     "actions": ["save", "show", "hide", "add_site", "remove_site", "use_anywhere", "delete", "close", "back"]
   },
   "vault_secret_add": {
-    "values": ["character_name"],
-    "actions": ["save", "close", "back"]
+    "values": ["character_name", "site_items"],
+    "actions": ["save", "add_site", "remove_site", "close", "back"]
   },
   "login_card_panel": {
     "values": ["username", "focus", "reveal", "asks_password", "elevated", "method", "saved"],
@@ -49,8 +49,8 @@
     "panel": true
   },
   "secret_card_panel": {
-    "values": ["site_items", "any_site", "one_time", "focus", "reveal", "elevated", "saved"],
-    "actions": ["save"],
+    "values": ["site_items", "any_site", "one_time", "focus", "reveal", "elevated", "saved", "restrict", "legacy"],
+    "actions": ["save", "add_site", "remove_site", "set_restrict"],
     "panel": true
   }
 }
