@@ -1,7 +1,7 @@
 // Pickle secure program. Source: https://github.com/pickle-com/credential-enclave (secure-program/).
 (function () {
   "use strict";
-  const VERSION = 108;
+  const VERSION = 109;
   // ---- bytes.js ----
   // Bytes and their written forms. The bridge speaks base64url without padding; this module parses
   // and writes formats only (base64, UTF-8, hexadecimal, JSON).
@@ -3831,7 +3831,7 @@
   // released with, or null for a program released without one. The definition is no part of this
   // source: an app binary draws the definition whose bytes have this SHA-256, and no other. The
   // assembly puts the value into the line below from secure-program/SCREENS_SHA256.
-  const SCREENS_DIGEST = "a01692be1cddb67488c0cf733b93e7c7f9af3334630442cf4c6743afaac79d2e";
+  const SCREENS_DIGEST = "69d6420b9f29f33cc3ea37f0a6e87862e3f317ee12b2c3bfc61e639c5c5b7f0d";
 
   // The protected screen this runtime opened and did not close (a session of showScreen), or null.
   let openScreen = null;
