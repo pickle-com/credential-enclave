@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::response::Response;
+use credential_enclave_protocol::binding::Role;
 use credential_enclave_protocol::command::{open_command, reply, Action, OpenedCommand, Reply};
 use credential_enclave_protocol::encoding::b64u_decode_array;
 use credential_enclave_protocol::keys::name_key;
@@ -38,7 +39,7 @@ use credential_enclave_protocol::{limits, ProtocolError};
 
 use super::responses::Commanded;
 use super::{json_ok, respond, ApiError, JsonBody};
-use crate::limits::KEY_SETTING_RECORDS;
+use crate::limits::{CALL_SETTING_RENEW_DAYS, KEY_SETTING_RECORDS};
 use crate::state::{count, AccountFull, Boot, Incoming, Node, DAY_MS};
 use crate::store::{self, Buckets};
 use crate::vault;
@@ -246,12 +247,22 @@ async fn renew(
         node.delegations.read_hashed_alone(key_id);
     }
     // 4. The records of a setting that is `on` are kept young while the user opens the app:
-    // the node writes the setting again when its latest record is older than seven days. A
-    // setting one of the two buckets of the key holds no record of is written there once
-    // more, so that each bucket states the setting of the key by itself. Both are records of
-    // a renew command: a setting stays `on` only while the user opens the app. The reply does
-    // not wait for the write, and a write that fails changes nothing of it.
-    let to = match current.is_due_for_renewal(now_ms) {
+    // the node writes the setting again when its latest record is older than seven days, or
+    // older than eight days on a node of the call role. The renew commands of one opening of
+    // the app reach the three nodes of an account at the same time, and each node reads the
+    // same records before any of them wrote. One record keeps the setting young: the node of
+    // the reserve role writes it, and a node of the call role writes it only when the latest
+    // record is a day older still, which is the case when no node of the reserve role wrote
+    // one. A setting one of the two buckets of the key holds no record of is written there
+    // once more, so that each bucket states the setting of the key by itself. Both are
+    // records of a renew command: a setting stays `on` only while the user opens the app.
+    // The reply does not wait for the write, and a write that fails changes nothing of it.
+    let due = current.is_due_for_renewal(now_ms)
+        && match boot.values.role {
+            Role::Reserve => true,
+            Role::Call => now_ms.saturating_sub(current.last_ms) > CALL_SETTING_RENEW_DAYS * DAY_MS,
+        };
+    let to = match due {
         true => Buckets::BOTH,
         false => read.lacking(&current.setting),
     };

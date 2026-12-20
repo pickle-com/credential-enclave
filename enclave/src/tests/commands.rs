@@ -4,12 +4,14 @@
 
 use std::time::Duration;
 
-use credential_enclave_protocol::binding::LogStore;
+use credential_enclave_protocol::binding::{LogStore, Role};
 use credential_enclave_protocol::command::{renew_payload, set_payload};
 use credential_enclave_protocol::log::{open_body, setting_name, Setting};
 use serde_json::{json, Value};
 
-use crate::testing::{Device, Harness, Mode, LOG_ACCOUNT, LOG_BUCKETS, LOG_NAME, LOG_REGION};
+use crate::testing::{
+    Device, Harness, Mode, Reply, Setup, LOG_ACCOUNT, LOG_BUCKETS, LOG_NAME, LOG_REGION,
+};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -572,6 +574,65 @@ async fn a_renew_command_writes_a_setting_the_hashed_bucket_does_not_state_there
     assert!(reply.ok, "{}", reply.code);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(harness.log.writes_of(&key_id).len(), 1);
+}
+
+/// The buckets a node of `role` writes to, in the order of its writes, for a renew command
+/// when the latest record of the setting `on` of the key was made `age_ms` ago and stands in
+/// both buckets of the key.
+async fn renewal_writes(role: Role, age_ms: u64) -> Vec<String> {
+    let setup = Setup {
+        role,
+        ..Setup::default()
+    };
+    let harness = Harness::start_with(setup, |_| Reply::with_body(404, &[], b"")).await;
+    let device = Device::new("user-1", 1);
+    let (hashed, numbered) = buckets_of(&device);
+    let key_id = device.key_id();
+    let name = setting_name(
+        &key_id,
+        &device.keys.name_key(),
+        harness.node.now_ms() - age_ms,
+        &Setting::on(7, 30),
+        b"content",
+    )
+    .unwrap();
+    harness.log.plant(&hashed, &name, b"content");
+    harness.log.plant(&numbered, &name, b"content");
+    let reply = device.renew(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(Setting::on(7, 30)));
+    // The reply does not wait for the record of a renewal.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    harness
+        .log
+        .writes_of(&key_id)
+        .into_iter()
+        .map(|write| write.bucket)
+        .collect()
+}
+
+#[tokio::test]
+async fn one_node_of_an_account_writes_the_record_that_keeps_a_setting_on() {
+    const HOUR_MS: u64 = 3_600_000;
+    let (hashed, numbered) = buckets_of(&Device::new("user-1", 1));
+    let both = vec![hashed, numbered];
+    // A latest record that is not older than seven days: no node writes the setting again.
+    assert!(renewal_writes(Role::Reserve, 7 * DAY_MS - HOUR_MS)
+        .await
+        .is_empty());
+    // Older than seven days: the node of the reserve role writes it, to the hashed bucket
+    // and then to the numbered one, and a node of the call role does not. The renew
+    // commands of one opening of the app reach the three nodes of an account together.
+    assert_eq!(
+        renewal_writes(Role::Reserve, 7 * DAY_MS + HOUR_MS).await,
+        both
+    );
+    assert!(renewal_writes(Role::Call, 7 * DAY_MS + HOUR_MS)
+        .await
+        .is_empty());
+    // Older than eight days, as it is when no node of the reserve role handled a renew
+    // command of the key: a node of the call role writes it.
+    assert_eq!(renewal_writes(Role::Call, 8 * DAY_MS + HOUR_MS).await, both);
 }
 
 #[tokio::test]

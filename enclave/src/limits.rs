@@ -42,6 +42,17 @@ pub const KEY_AUTHORIZATIONS: usize = 8;
 /// or a faulty program that repeats the change stops here. The off command is not bound: it
 /// erases the user key first, and records `off` only when the setting is not `off` already.
 pub const KEY_SETTING_RECORDS: usize = 1_000;
+/// The age of the latest record of the setting `on` above which a node of the call role that
+/// handles a renew command writes that setting again, in days: one day more than the age at
+/// which a node of the reserve role writes it
+/// (`credential_enclave_protocol::limits::SETTING_RENEW_DAYS`). The renew commands of one
+/// opening of the app reach the node of each pool of an account at the same time, and each
+/// node reads the same records before any of them wrote: with one age for every role the
+/// three nodes write three records of the same setting, to two buckets each. One record
+/// keeps the setting young. So the node of the reserve role writes it, and a node of the call
+/// role writes it only when the user opened the app after eight days and no node wrote one in
+/// between.
+pub const CALL_SETTING_RENEW_DAYS: u64 = 8;
 /// Bytes of bodies the calls of one `user_id` hold at the same time: 192 MiB.
 pub const ACCOUNT_BODY_BYTES: usize = 192 * 1024 * 1024;
 /// The largest share of the body memory one parsed JSON request may take: 64 MiB. A request

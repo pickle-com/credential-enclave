@@ -142,8 +142,9 @@ pub mod limits {
     /// The age from which a record of the setting `on` no longer counts as `on`, in days: one
     /// day before its retention ends.
     pub const SETTING_ON_DAYS: u64 = 364;
-    /// The age of the latest record of the setting `on` above which a node that handles a
-    /// renew command writes that setting again, in days.
+    /// The age of the latest record of the setting `on` above which a node of the reserve role
+    /// that handles a renew command writes that setting again, in days. A node of the call
+    /// role writes it a day later.
     pub const SETTING_RENEW_DAYS: u64 = 7;
     /// The largest `rtime` of a record name: the time is written as this number minus
     /// `time_ms`, in 13 decimal digits.

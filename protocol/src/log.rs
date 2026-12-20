@@ -179,9 +179,10 @@ pub struct Current {
 }
 
 impl Current {
-    /// True when a node that handles a renew command writes the setting again: the setting is
-    /// on and its latest record is older than 7 days. The records of a setting that is on are
-    /// kept young while the user opens the app, so the setting stays on.
+    /// True when the setting is on and its latest record is older than 7 days: a node of the
+    /// reserve role that handles a renew command writes the setting again then, and a node of
+    /// the call role does so once that record is older than 8 days. The records of a setting
+    /// that is on are kept young while the user opens the app, so the setting stays on.
     pub fn is_due_for_renewal(&self, now_ms: u64) -> bool {
         self.setting.on
             && now_ms.saturating_sub(self.last_ms) > limits::SETTING_RENEW_DAYS * limits::DAY_MS
