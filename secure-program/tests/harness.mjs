@@ -926,7 +926,7 @@ export class World {
         return ok({ name: item.name, state: "ready" });
       }
       if (request.method === "POST" && match[2] === "/binding") {
-        if (body.record !== undefined && item.one_time) return failed(400, "invalid_input");
+        if (item.one_time && (body.record !== undefined || account.oneTimes.has(item.name))) return failed(400, "invalid_input");
         if (body.record === undefined && item.record !== null) return failed(400, "invalid_input");
         if (body.record !== undefined) item.record = body.record;
         item.sites = body.sites;

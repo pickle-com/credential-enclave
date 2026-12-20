@@ -110,7 +110,7 @@ async function openSession(name, anchor, values, actions) {
     const entry = actions[action];
     handlers[action] = function (args) {
       const given = isObject(args) ? args : {};
-      if (entry.confirm === true && (session.armedAt === null || !(native.nowMs() - session.armedAt >= SCREEN_ARM_MS))) {
+      if (entry.confirm === true && !armed(session)) {
         return Promise.reject(fail("too_early", action));
       }
       return onLine("user", function () {
@@ -175,6 +175,13 @@ function updateScreen(session, values) {
 function reshowScreen(session, values) {
   updateScreen(session, values);
   if (session.armedAt !== null) session.armedAt = native.nowMs();
+}
+
+/** Whether a confirmation on the screen of a session is taken now: SCREEN_ARM_MS passed since the
+ *  screen came to the display, the app came back to it, or what a confirmation means changed. An
+ *  action that confirms only in some of its cases asks this itself. */
+function armed(session) {
+  return session.armedAt !== null && native.nowMs() - session.armedAt >= SCREEN_ARM_MS;
 }
 
 /** Closes the screen of a session and ends the procedure that opened it with result. */
@@ -246,14 +253,30 @@ async function ownerAuthentication(turn) {
 }
 
 /** Shows a saved value on the screen of a session as its value revealed, and takes it back after
- *  REVEAL_MS. */
-function revealOn(session, value) {
+ *  REVEAL_MS. counted is whether the screen shows the time that is left: the value reveal_seconds
+ *  is then the whole seconds left, handed anew as each second ends. */
+function revealOn(session, value, counted) {
   const shown = {};
   session.revealed = shown;
-  updateScreen(session, { revealed: value });
-  sleepFor(REVEAL_MS).then(function () {
+  const until = native.nowMs() + REVEAL_MS;
+  updateScreen(session, counted === true ? { revealed: value, reveal_seconds: REVEAL_MS / 1000 } : { revealed: value });
+  const count = async function () {
+    for (;;) {
+      const left = until - native.nowMs();
+      if (session.revealed !== shown) return;
+      if (!(left > 0)) break;
+      if (counted !== true) {
+        await sleepFor(left);
+      } else {
+        // To the end of the second that is running: the screen then shows one second less.
+        const seconds = Math.ceil(left / 1000);
+        await sleepFor(left - (seconds - 1) * 1000);
+        if (session.revealed === shown && seconds > 1) updateScreen(session, { reveal_seconds: seconds - 1 });
+      }
+    }
     if (session.revealed === shown) hideOn(session);
-  }, noop);
+  };
+  count().then(noop, noop);
 }
 
 function hideOn(session) {

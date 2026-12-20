@@ -256,4 +256,15 @@ proof records. [docs/build.md](docs/build.md) describes the build and its inputs
 
 Apache-2.0. See [LICENSE](LICENSE).
 
+The enclave image file of a node release (`enclave.eif`) holds the node program of this
+repository and the files `nitro-cli build-enclave` puts into every enclave image file. Those
+files come unchanged from the AWS packages that `build/inputs.json` names, and `statement.json`
+of the release records the SHA-256 of each. Two of them are under the GNU General Public
+License, version 2: the Linux kernel (`bzImage`) and the kernel driver of the Nitro Secure
+Module (`nsm.ko`). AWS publishes both, with the configuration of the kernel, in
+[aws-nitro-enclaves-cli](https://github.com/aws/aws-nitro-enclaves-cli/tree/main/blobs), and
+builds them from
+[aws-nitro-enclaves-sdk-bootstrap](https://github.com/aws/aws-nitro-enclaves-sdk-bootstrap). To
+get the source code of the two from us, write to `contact@pickle.com`.
+
 To report a security problem, write to `contact@pickle.com`.

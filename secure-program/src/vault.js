@@ -149,6 +149,13 @@ function readOneTime(oneTime) {
   return { id: oneTime.id, name: oneTime.name, sites: sites, value: value };
 }
 
+/** Checks the value of a one-time value before anything is done with it: too_large beyond the
+ *  limit of a one-time value, invalid_input for another text that is no such value. */
+function checkOneTimeValue(value) {
+  if (typeof value === "string" && utf8(value).length > ONE_TIME_VALUE_BYTES) throw fail("too_large", "one-time value");
+  if (typeof value !== "string" || value === "" || hasControl(value)) throw fail("invalid_input", "one-time value");
+}
+
 /** The deposit command of a one-time value for one node. It carries no user key. */
 function depositCommand(key, base, one) {
   const command = commandHead("deposit", base, key);
@@ -503,22 +510,94 @@ function panelSites(sites) {
   return { site_items: shown.site_items, any_site: shown.any_site };
 }
 
+/** The places the user chose on a screen for a value that has none yet. restrict is the switch
+ *  that keeps the value to the places the user names: off, the value is used at every place ("any").
+ *  On, it is used at the places of the list (draft) and at the place typed into the field and not
+ *  added yet (typed; "" for none; a place the list names already counts once). null when the
+ *  switch is on and no place is named, and when the places have not the form of places. */
+function chosenPlaces(restrict, draft, typed) {
+  if (!restrict) return "any";
+  return readSites(typed === "" || draft.indexOf(typed) >= 0 ? draft : draft.concat([typed]));
+}
+
+/** A list of places with one more (add_site of a screen whose places are not saved yet). The
+ *  place is not mended: a text that is no place, a place the list names and a place beyond the
+ *  limit of a value are invalid_input. */
+function withPlace(draft, place) {
+  if (!(isSiteHost(place) || isSitePhone(place)) || draft.indexOf(place) >= 0 || draft.length >= VAULT_SITES_MAX) {
+    throw fail("invalid_input", "host");
+  }
+  return draft.concat([place]);
+}
+
+/** A list of places without one (remove_site of a screen whose places are not saved yet). */
+function withoutPlace(draft, place) {
+  const left = draft.filter(function (one) { return one !== place; });
+  if (left.length === draft.length) throw fail("invalid_input", "host");
+  return left;
+}
+
+/** Makes the places of an item that holds no value the ones the user chose (sites: a list, or
+ *  "any"). The item keeps a copy of its places at the backend, and a value is taken there only
+ *  with the places of that copy. */
+function bindEmptyItem(name, sites, turn) {
+  return api("POST", VAULT_PATH + "/secret/" + name + "/binding", { sites: sites }, null, null, turn);
+}
+
 /** open_secret with a place: the panel of a value card, on which the user enters the value of an
- *  item that holds none where the card stands. The panel shows the places the card showed (the
- *  argument sites) and whether the value is a one-time value (the argument once), and the value
- *  is bound to what the panel showed: the action that saves reads the item, and when its places
- *  or its kind are not the ones shown, the panel shows the item as it is and the action fails with
- *  binding_changed, so that the user enters the value once more for what the panel shows then.
- *  An item that has a value by then, or is gone, ends the procedure with invalid_state. It ends
- *  with {name, state} once it saved, and the panel stays at its place, shown as saved, until the
- *  app takes it away. The key of the account is judged when the panel saves. */
+ *  item that holds none where the card stands, and chooses the places the value is used at. The
+ *  panel opens with the places the card showed (the argument sites), with the switch that keeps
+ *  the value to named places as the card showed it (the argument restrict: on or off; without it
+ *  the switch is on when the item names places), and with whether the value is a one-time value
+ *  (the argument once). The user turns the switch (set_restrict) and adds and removes places
+ *  (add_site, remove_site); these change what the panel holds and nothing at the backend. The
+ *  value is bound to what the panel showed when the user saved: the action that saves reads the
+ *  item, and when the user left the places as the card showed them and the item names other
+ *  places by then, or its kind is another, the panel shows the item as it is and the action fails
+ *  with binding_changed, so that the user enters the value once more for what the panel shows
+ *  then. Places the user chose on the panel are made the places of the item before the value is
+ *  saved. An item that has a value by then, or is gone, ends the procedure with invalid_state. It
+ *  ends with {name, state} once it saved, and the panel stays at its place, shown as saved, until
+ *  the app takes it away. The key of the account is judged when the panel saves.
+ *
+ *  A card of a definition that does not draw the switch gives no argument switch: its panel keeps
+ *  the look that card shows (legacy), takes neither the switch nor a place, and binds the value
+ *  to the places the card showed. */
 async function openSecretPanel(anchor, args, name) {
-  let sites = cardSites(args.sites);
-  if (sites === null) throw fail("invalid_input", "sites");
+  // The places the card showed, which are the places of the item as the ordinary screen read it.
+  let shown = cardSites(args.sites);
+  if (shown === null) throw fail("invalid_input", "sites");
   let oneTime = givenFlag(args.once);
+  const legacy = !givenFlag(args.switch);
+  // What the panel holds: the list of places and the switch.
+  let draft = Array.isArray(shown) ? shown : [];
+  let restrict = legacy || (args.restrict !== "on" && args.restrict !== "off") ? Array.isArray(shown) : args.restrict === "on";
   let session = null;
+  const places = function () {
+    return Object.assign({ restrict: restrict, legacy: legacy }, panelSites(legacy ? shown : draft.length > 0 ? draft : "any"), {
+      any_site: legacy ? shown === "any" : !restrict,
+    });
+  };
+  const edited = function (change) {
+    return { confirm: false, run: async function (given) {
+      // The panel of a card that does not draw the switch takes no change of the places.
+      if (legacy) throw fail("invalid_state", "places");
+      change(given);
+      // What a confirmation means is no more what it was: it waits anew.
+      reshowScreen(session, places());
+      return {};
+    } };
+  };
   const actions = {
+    set_restrict: edited(function (given) { restrict = givenFlag(given.restrict); }),
+    add_site: edited(function (given) {
+      draft = withPlace(draft, textOf(given.host));
+      restrict = true;
+    }),
+    remove_site: edited(function (given) { draft = withoutPlace(draft, textOf(given.host)); }),
     save: { confirm: true, run: async function (given, actionTurn) {
+      const chosen = legacy ? shown : chosenPlaces(restrict, draft, textOf(given.host));
+      if (chosen === null) throw fail("invalid_input", "places");
       let judged = null;
       try {
         judged = await presentKey(actionTurn);
@@ -535,36 +614,49 @@ async function openSecretPanel(anchor, args, name) {
         cancelScreen(session, stale);
         throw stale;
       }
-      if (!sameMembers(read.sites, sites) || read.one_time !== oneTime) {
-        sites = read.sites;
+      const kept = sameMembers(chosen, shown);
+      if (read.one_time !== oneTime || (kept && !sameMembers(read.sites, shown))) {
+        // The item is no more what the card showed and the user chose nothing else: the panel
+        // shows the item as it is.
+        shown = read.sites;
+        draft = Array.isArray(shown) ? shown : [];
+        restrict = Array.isArray(shown);
         oneTime = read.one_time;
-        reshowScreen(session, Object.assign({ one_time: oneTime }, panelSites(sites)));
+        reshowScreen(session, Object.assign({ one_time: oneTime }, places()));
         throw fail("binding_changed", "secret");
       }
+      // The value is checked before the places of the item change.
+      if (oneTime) checkOneTimeValue(given.value);
+      else secretPlaintext(given.value, name, chosen, "device");
+      if (!sameMembers(read.sites, chosen)) await bindEmptyItem(name, chosen, actionTurn);
       // The name and the places bound to the value are the ones this panel showed.
       if (oneTime) {
-        await depositOneTime(judged, { name: name, sites: sites, value: given.value }, actionTurn, false);
+        await depositOneTime(judged, { name: name, sites: chosen, value: given.value }, actionTurn, false);
       } else {
         await api("PUT", VAULT_PATH + "/secret/" + name, {
-          record: sealVaultRecord(judged, "vault_secret", secretPlaintext(given.value, name, sites, "device")), sites: sites,
+          record: sealVaultRecord(judged, "vault_secret", secretPlaintext(given.value, name, chosen, "device")), sites: chosen,
         }, null, null, actionTurn);
       }
       settleScreen(session, { name: name, state: "ready" }, { saved: true });
       return {};
     } },
   };
+  const focus = args.focus === "value" || (!legacy && args.focus === "site") ? args.focus : "none";
   session = await showPanel("secret_card_panel", anchor, Object.assign({
-    one_time: oneTime, focus: args.focus === "value" ? "value" : "none", reveal: givenFlag(args.reveal),
+    one_time: oneTime, focus: focus, reveal: givenFlag(args.reveal),
     elevated: givenFlag(args.elevated), saved: false,
-  }, panelSites(sites)), actions);
+  }, places()), actions);
   return session;
 }
 
-/** open_secret: the screen of one named secret. An item without a value takes one there; an item
- *  with a value shows it and the places it may be used at, and has those places changed: a place
- *  is added (add_site), a place is removed (remove_site), and the value is set to be used at every
- *  place (use_anywhere). The procedure ends when the screen closed, with {name, state, deleted}:
- *  state is the state of the item then. */
+/** open_secret: the screen of one named secret. An item without a value takes one there, with the
+ *  places the user chooses on the screen: add_site and remove_site change the list the screen
+ *  holds and nothing at the backend, and the action that saves makes the chosen places the places
+ *  of the item before it saves the value. An item with a value shows it and the places it may be
+ *  used at, and has those places changed: a place is added (add_site), a place is removed
+ *  (remove_site), and the value is set to be used at every place (use_anywhere). The procedure
+ *  ends when the screen closed, with {name, state, deleted}: state is the state of the item
+ *  then. */
 async function openSecretProcedure(args, turn) {
   const anchor = panelAnchor(args);
   // A panel opens without a request to the backend when the device holds the key it judged last.
@@ -578,11 +670,14 @@ async function openSecretProcedure(args, turn) {
   // delegation is off before entering a value, not after.
   if (read.one_time && read.state === "empty") await ensureOn(judged.key, turn);
   let session = null;
+  // The places the screen of an item without a value holds: the ones of the item until the user
+  // adds or removes one.
+  let draft = Array.isArray(read.sites) ? read.sites : [];
   const shownItem = function () {
     return Object.assign({
       label: read.label === "" ? name : read.label, state: read.state, one_time: read.one_time,
       source: read.plain === null ? "" : read.plain.source, openable: read.plain !== null,
-    }, shownSites(read.sites));
+    }, shownSites(read.state === "empty" ? (draft.length > 0 ? draft : "any") : read.sites));
   };
   const closed = function (deleted) {
     return { name: name, state: deleted ? "absent" : read.state, deleted: deleted };
@@ -602,10 +697,22 @@ async function openSecretProcedure(args, turn) {
   };
   const actions = {
     save: { confirm: true, run: async function (given, actionTurn) {
-      const sites = read.sites;
-      if (read.state !== "empty" || sites === null) throw fail("invalid_state", read.state);
+      if (read.state !== "empty" || read.sites === null) throw fail("invalid_state", read.state);
+      // The screen says how its switch stands (restrict) and what is typed into the field of a
+      // place (host). An action that does not say how the switch stands is one of a screen whose
+      // switch stands as the places it shows: on while it shows a place.
+      const typed = textOf(given.host);
+      const sites = chosenPlaces(given.restrict === undefined ? draft.length > 0 || typed !== "" : givenFlag(given.restrict), draft, typed);
+      if (sites === null) throw fail("invalid_input", "places");
       // The name and the places bound to the value are the ones this screen showed.
       try {
+        if (!sameMembers(read.sites, sites)) {
+          // The value is checked before the places of the item change.
+          if (read.one_time) checkOneTimeValue(given.value);
+          else secretPlaintext(given.value, name, sites, "device");
+          await bindEmptyItem(name, sites, actionTurn);
+          read.sites = sites;
+        }
         if (read.one_time) {
           await depositOneTime(judged, { name: name, sites: sites, value: given.value }, actionTurn, false);
         } else {
@@ -620,6 +727,7 @@ async function openSecretProcedure(args, turn) {
           const anew = await settled(readSecretItem(judged, name, actionTurn));
           if (anew.ok) {
             read = anew.value;
+            draft = Array.isArray(read.sites) ? read.sites : [];
             reshowScreen(session, shownItem());
           }
         }
@@ -632,16 +740,23 @@ async function openSecretProcedure(args, turn) {
     show: { confirm: false, run: async function (given, actionTurn) {
       if (read.plain === null) throw fail("record_invalid", "vault_secret");
       await ownerAuthentication(actionTurn);
-      revealOn(session, read.plain.value);
+      revealOn(session, read.plain.value, true);
       return {};
     } },
     hide: { confirm: false, run: async function () {
       hideOn(session);
       return {};
     } },
-    add_site: { confirm: true, run: async function (given, actionTurn) {
-      if (read.plain === null) throw fail("invalid_state", "no record of this device");
+    add_site: { confirm: false, run: async function (given, actionTurn) {
       const host = textOf(given.host);
+      if (read.state === "empty") {
+        draft = withPlace(draft, host);
+        reshowScreen(session, shownItem());
+        return {};
+      }
+      // The places of a stored value change at once: there the action is a confirmation.
+      if (!armed(session)) throw fail("too_early", "add_site");
+      if (read.plain === null) throw fail("invalid_state", "no record of this device");
       // A place is not mended: an upper case letter of a host is not made a lower case one. A
       // value that was used at every place is used at this place alone from here on.
       const held = Array.isArray(read.plain.sites) ? read.plain.sites : [];
@@ -650,7 +765,13 @@ async function openSecretProcedure(args, turn) {
       }
       return rebind(held.concat([host]), actionTurn);
     } },
-    remove_site: { confirm: true, run: async function (given, actionTurn) {
+    remove_site: { confirm: false, run: async function (given, actionTurn) {
+      if (read.state === "empty") {
+        draft = withoutPlace(draft, textOf(given.host));
+        reshowScreen(session, shownItem());
+        return {};
+      }
+      if (!armed(session)) throw fail("too_early", "remove_site");
       if (read.plain === null || !Array.isArray(read.plain.sites)) throw fail("invalid_state", "no place to remove");
       // The last place stays: a value is used at the places it names, or at every place.
       const left = read.plain.sites.filter(function (host) { return host !== given.host; });
@@ -670,7 +791,7 @@ async function openSecretProcedure(args, turn) {
     } },
   };
   session = await showScreen("vault_secret", Object.assign({
-    name: name, revealed: null,
+    name: name, revealed: null, reveal_seconds: REVEAL_MS / 1000,
     character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
   }, shownItem()), Object.assign(actions, closingActions(function () { endScreen(session, closed(false)); })));
   // The screen shows and changes a value: however it closed, the procedure ends with its result.
@@ -678,17 +799,34 @@ async function openSecretProcedure(args, turn) {
 }
 
 /** open_secret_add: the screen on which the user makes a named secret: its label and its value,
- *  and a site when the user wants the value used at that site alone. It ends with {name, state}
- *  once it saved. Without a site the value is used at every place, and with one at that site.
- *  The screen names the character with the text the ordinary screen declared (character_name). */
+ *  and the places the value is used at when the user turns the switch that keeps it to named
+ *  places on. add_site and remove_site change the list of places the screen holds. The action
+ *  that saves takes the label, the value, how the switch stands (restrict) and what is typed into
+ *  the field of a place and not added (host): with the switch off the value is used at every
+ *  place, and with it on at the places of the list and at the typed place. It ends with {name,
+ *  state} once it saved. A screen of an earlier definition gives no restrict: its value is used
+ *  at the typed place, or at every place when none is typed. The screen names the character with
+ *  the text the ordinary screen declared (character_name). */
 async function openSecretAddProcedure(args, turn) {
   const judged = await presentKey(turn);
   let session = null;
+  let draft = [];
+  const edited = function (change) {
+    return { confirm: false, run: async function (given) {
+      draft = change(textOf(given.host));
+      reshowScreen(session, { site_items: shownSites(draft).site_items });
+      return {};
+    } };
+  };
   const actions = {
+    add_site: edited(function (host) { return withPlace(draft, host); }),
+    remove_site: edited(function (host) { return withoutPlace(draft, host); }),
     save: { confirm: true, run: async function (given, actionTurn) {
       const label = textOf(given.label).trim();
       const host = textOf(given.host);
-      const sites = host === "" ? "any" : readSites([host]);
+      // An action that does not say how the switch stands (restrict) is one of a screen whose
+      // switch stands as the places it shows: on while it shows a place or one is typed.
+      const sites = chosenPlaces(given.restrict === undefined ? draft.length > 0 || host !== "" : givenFlag(given.restrict), draft, host);
       if (label === "" || Array.from(label).length > 80 || hasControl(label) || sites === null) {
         throw fail("invalid_input", "secret");
       }
@@ -711,7 +849,7 @@ async function openSecretAddProcedure(args, turn) {
       return {};
     } },
   };
-  session = await showScreen("vault_secret_add", { character_name: declaredName(args.character_name) },
+  session = await showScreen("vault_secret_add", { character_name: declaredName(args.character_name), site_items: [] },
     Object.assign(actions, closingActions(function () { cancelScreen(session); })));
   return session;
 }
