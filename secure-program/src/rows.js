@@ -333,7 +333,10 @@ function eventRows(record, events) {
 /** The items of the setting records of a key, latest first: the records that state the same gen,
  *  state and days are one item at the earliest of their times. Several nodes store the record of
  *  one operation each, and a node that handles a renewal stores the same on anew every seven days;
- *  so one setting is one row for as long as it lasts. */
+ *  so one setting is one row for as long as it lasts. An off that follows an off, in the order of
+ *  the generations of the records given, is no item of its own: a node records an off of a new
+ *  generation for every off command it takes, also where off came first already, so one turning
+ *  off can leave several generations of off. The delegation went off at the earliest of them. */
 function settingRows(records) {
   const groups = new Map();
   for (const record of records) {
@@ -341,12 +344,22 @@ function settingRows(records) {
     const first = groups.get(name);
     if (first === undefined || record.time_ms < first.time_ms) groups.set(name, record);
   }
+  // In the order of the generations; within one generation off comes last, as it leads there.
+  const ordered = Array.from(groups.values()).sort(function (a, b) {
+    return a.gen !== b.gen ? a.gen - b.gen : a.state === b.state ? 0 : a.state === "off" ? 1 : -1;
+  });
   const items = [];
-  groups.forEach(function (record) {
+  let off = null;
+  for (const record of ordered) {
+    if (record.state === "off" && off !== null) {
+      if (record.time_ms < off.time_ms) off.time_ms = record.time_ms;
+      continue;
+    }
     const item = newItem(record.tail, record.time_ms, record.state === "on" ? "access_on" : "access_off");
     item.detail = record.state === "on" ? String(record.days) : "";
     items.push(item);
-  });
+    off = record.state === "off" ? item : null;
+  }
   items.sort(function (a, b) { return b.time_ms - a.time_ms; });
   return items;
 }

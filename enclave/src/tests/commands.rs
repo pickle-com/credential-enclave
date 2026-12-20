@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use credential_enclave_protocol::binding::{LogStore, Role};
 use credential_enclave_protocol::command::{renew_payload, set_payload};
-use credential_enclave_protocol::log::{open_body, setting_name, Setting};
+use credential_enclave_protocol::log::{
+    marker_name, notice_name, open_body, setting_name, Setting,
+};
 use serde_json::{json, Value};
 
 use crate::testing::{
@@ -14,6 +16,10 @@ use crate::testing::{
 };
 
 const DAY_MS: u64 = 86_400_000;
+
+/// The least generation of the upper half: a node gives the first `off` of a key this
+/// generation and half the `first_gen` of the off command.
+const UPPER: u64 = 1 << 52;
 
 /// Whether the node of `harness` holds the delegation of the key of `device`, and its
 /// deadline.
@@ -177,7 +183,8 @@ async fn an_off_command_erases_the_user_key_without_waiting_for_the_log_store() 
     let reply = reply.unwrap();
     assert!(reply.ok, "{}", reply.code);
     assert!(started.elapsed() >= Duration::from_millis(1000));
-    assert_eq!(reply.setting, Some(Setting::off(8)));
+    // The first `off` of the key: a generation of the upper half, by the `first_gen` 9.
+    assert_eq!(reply.setting, Some(Setting::off(UPPER + 4)));
     assert_eq!(reply.deadline_ms, 0);
     harness.log.answer_reads(Mode::Confirm);
     let settings = device.settings(&harness);
@@ -193,10 +200,19 @@ async fn an_off_command_erases_the_user_key_without_waiting_for_the_log_store() 
     let reply = device.set(&harness, Some(Setting::on(7, 30)), 30).await;
     assert_eq!((reply.ok, reply.code.as_str()), (false, "setting_changed"));
     assert!(!present(&harness, &device).await.0);
-    // A second off records nothing: the first setting among the records is off.
+    // A second off records `off` of the next generation. A set command that was made on the
+    // screen of the first `off`, before the second, and is delivered after it is refused: the
+    // user turned the delegation off since.
     let reply = device.off(&harness).await;
     assert!(reply.ok);
-    assert_eq!(harness.log.written_of(&device.key_id()).len(), 2);
+    assert_eq!(reply.setting, Some(Setting::off(UPPER + 5)));
+    assert_eq!(harness.log.written_of(&device.key_id()).len(), 3);
+    let reply = device
+        .set(&harness, Some(Setting::off(UPPER + 4)), 30)
+        .await;
+    assert_eq!((reply.ok, reply.code.as_str()), (false, "setting_changed"));
+    assert_eq!(reply.setting, Some(Setting::off(UPPER + 5)));
+    assert!(!present(&harness, &device).await.0);
 }
 
 #[tokio::test]
@@ -211,15 +227,34 @@ async fn an_off_command_erases_the_user_key_when_the_log_store_fails() {
         (false, "log_store_unavailable")
     );
     assert!(!present(&harness, &device).await.0);
-    // The off of a key without any record is recorded too: a set command made before it is
-    // then refused.
+    // The off of a key without any record is recorded too, with a generation of the upper
+    // half (2^52 and half the `first_gen` of the command, which is 7): a set command made
+    // before it is then refused, and the record of a first `on`, whose generation is below
+    // 2^52, does not come first when it reaches the log store after this `off`. The `off` of
+    // a key whose settings have generations below 2^52 gets such a generation as well, so
+    // the same holds where an earlier first `on` was recorded and turned off.
     harness.log.answer_writes(Mode::Confirm);
     let fresh = Device::new("user-2", 2);
     let reply = fresh.off(&harness).await;
     assert!(reply.ok, "{}", reply.code);
-    assert_eq!(reply.setting, Some(Setting::off(7)));
+    let first_off = Setting::off(UPPER + 3);
+    assert_eq!(reply.setting, Some(first_off));
     let reply = fresh.set(&harness, None, 30).await;
     assert_eq!((reply.ok, reply.code.as_str()), (false, "setting_changed"));
+    let (hashed, _) = buckets_of(&fresh);
+    let late = setting_name(
+        &fresh.key_id(),
+        &fresh.keys.name_key(),
+        harness.node.now_ms(),
+        &Setting::on(UPPER - 1, 30),
+        b"content",
+    )
+    .unwrap();
+    harness.log.plant(&hashed, &late, b"content");
+    let reply = fresh.renew(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(first_off));
+    assert!(!present(&harness, &fresh).await.0);
 }
 
 #[tokio::test]
@@ -333,10 +368,65 @@ async fn a_key_with_a_thousand_setting_records_gets_no_further_one_that_turns_it
     assert!(present(&harness, &device).await.0);
     let reply = device.renew(&harness).await;
     assert!(reply.ok, "{}", reply.code);
-    // The off command is not bound: it erases the user key and records `off`.
+    // An off command that turns a delegation off is not bound: it erases the user key and
+    // records `off`.
     let reply = device.off(&harness).await;
     assert!(reply.ok, "{}", reply.code);
     assert!(!present(&harness, &device).await.0);
+    assert_eq!(harness.log.written_of(&key_id).len(), 3);
+}
+
+#[tokio::test]
+async fn a_key_that_is_off_with_three_thousand_setting_records_gets_no_further_off() {
+    let harness = Harness::start().await;
+    let device = Device::new("user-1", 1);
+    let key_id = device.key_id();
+    let (hashed, numbered) = buckets_of(&device);
+    let plant = |bucket: &str, time_ms: u64, setting: Setting| {
+        let name = setting_name(
+            &key_id,
+            &device.keys.name_key(),
+            time_ms,
+            &setting,
+            b"content",
+        )
+        .unwrap();
+        harness.log.plant(bucket, &name, b"content");
+    };
+    // The first `off` of the key, and 2,998 earlier setting records of a lower generation:
+    // the key has 2,999.
+    let reply = device.off(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    let first = reply.setting.unwrap();
+    for time_ms in 1..=2_998u64 {
+        plant(&numbered, time_ms, Setting::on(1, 30));
+    }
+    // The key is off and has 2,999 records: an off command records `off` of the next
+    // generation.
+    let reply = device.off(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    let second = Setting::off(first.gen + 1);
+    assert_eq!(reply.setting, Some(second));
+    assert_eq!(harness.log.written_of(&key_id).len(), 2);
+    // The key is off and has 3,000 records: a further off command records nothing. The node
+    // writes a new version of the change marker and answers `account_limit` with the setting
+    // it read, which no device takes as the confirmation of a turning off.
+    let marks = harness.log.marks_of(&key_id).len();
+    let reply = device.off(&harness).await;
+    assert_eq!((reply.ok, reply.code.as_str()), (false, "account_limit"));
+    assert_eq!(reply.setting, Some(second));
+    assert_eq!(harness.log.written_of(&key_id).len(), 2);
+    assert_eq!(harness.log.marks_of(&key_id).len(), marks + 1);
+    // A key that is on is turned off whatever it holds: a node recorded a setting of `on`
+    // above that `off`, and the off command records `off` above it.
+    let on = Setting::on(second.gen + 1, 30);
+    let now_ms = harness.node.now_ms();
+    for bucket in [&hashed, &numbered] {
+        plant(bucket, now_ms, on);
+    }
+    let reply = device.off(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(Setting::off(on.gen + 1)));
     assert_eq!(harness.log.written_of(&key_id).len(), 3);
 }
 
@@ -505,25 +595,116 @@ async fn a_setting_one_bucket_did_not_confirm_is_written_there_when_the_command_
     );
     assert_eq!(
         settings_in(&harness, &device, &hashed),
-        vec![Setting::on(7, 30), Setting::off(8)]
+        vec![Setting::on(7, 30), Setting::off(UPPER + 3)]
     );
     assert_eq!(
         settings_in(&harness, &device, &numbered),
         vec![Setting::on(7, 30)]
     );
-    // The device sends the off command again: the setting that comes first is `off` already,
-    // and the bucket that holds no record of it gets one.
+    // The device sends the off command again: the node records `off` of the next generation
+    // in both buckets, so the numbered bucket holds an `off` that comes first there too.
     harness.log.answer_writes_of(&numbered, Mode::Confirm);
     let reply = device.off(&harness).await;
     assert!(reply.ok, "{}", reply.code);
-    assert_eq!(reply.setting, Some(Setting::off(8)));
+    assert_eq!(reply.setting, Some(Setting::off(UPPER + 4)));
+    assert_eq!(
+        settings_in(&harness, &device, &hashed),
+        vec![
+            Setting::on(7, 30),
+            Setting::off(UPPER + 3),
+            Setting::off(UPPER + 4)
+        ]
+    );
     assert_eq!(
         settings_in(&harness, &device, &numbered),
-        vec![Setting::on(7, 30), Setting::off(8)]
+        vec![Setting::on(7, 30), Setting::off(UPPER + 4)]
     );
+    // Every off command records an `off`: one record more in each bucket.
     let writes = harness.log.writes_of(&device.key_id()).len();
     assert!(device.off(&harness).await.ok);
-    assert_eq!(harness.log.writes_of(&device.key_id()).len(), writes);
+    assert_eq!(harness.log.writes_of(&device.key_id()).len(), writes + 2);
+}
+
+#[tokio::test]
+async fn a_setting_record_follows_its_notice_and_a_new_version_of_the_change_marker() {
+    let harness = Harness::start().await;
+    let device = Device::new("user-1", 1);
+    let (hashed, numbered) = buckets_of(&device);
+    let key_id = device.key_id();
+    let marker = marker_name(&key_id);
+
+    // A set command: the notice of the record, a version of the change marker and the
+    // record go to the hashed bucket in this order, and the record goes to the numbered
+    // bucket last. The notice and the change marker have no content and are kept like a
+    // record.
+    assert!(device.set(&harness, None, 30).await.ok);
+    let record = harness.log.written_of(&key_id)[0].name.clone();
+    let notice = notice_name(&key_id, &record).unwrap();
+    assert_eq!(
+        harness.log.order_of(&key_id),
+        vec![
+            (hashed.clone(), notice.clone()),
+            (hashed.clone(), marker.clone()),
+            (hashed.clone(), record.clone()),
+            (numbered.clone(), record),
+        ]
+    );
+    for mark in harness.log.marks_of(&key_id) {
+        assert!(mark.body.is_empty());
+        assert_eq!(
+            mark.request.header("x-amz-object-lock-mode"),
+            Some("COMPLIANCE")
+        );
+    }
+
+    // An off command: the same order.
+    assert!(device.off(&harness).await.ok);
+    let order = harness.log.order_of(&key_id);
+    let off = harness.log.written_of(&key_id)[1].name.clone();
+    assert_eq!(
+        order[4..],
+        [
+            (hashed.clone(), notice_name(&key_id, &off).unwrap()),
+            (hashed.clone(), marker.clone()),
+            (hashed.clone(), off.clone()),
+            (numbered.clone(), off),
+        ]
+    );
+
+    // An off command that finds `off` recorded records `off` of the next generation, in the
+    // same order.
+    assert!(device.off(&harness).await.ok);
+    let order = harness.log.order_of(&key_id);
+    let again = harness.log.written_of(&key_id)[2].name.clone();
+    assert_eq!(
+        order[8..],
+        [
+            (hashed.clone(), notice_name(&key_id, &again).unwrap()),
+            (hashed.clone(), marker.clone()),
+            (hashed.clone(), again.clone()),
+            (numbered.clone(), again),
+        ]
+    );
+    // A store that confirms no write: the command fails.
+    harness.log.answer_writes(Mode::Status(500));
+    let reply = device.off(&harness).await;
+    assert_eq!(
+        (reply.ok, reply.code.as_str()),
+        (false, "log_store_unavailable")
+    );
+    harness.log.answer_writes(Mode::Confirm);
+
+    // A set command of an act another node recorded: a version of the change marker and no
+    // record.
+    let other = Device::new("user-2", 2);
+    let (other_hashed, _) = buckets_of(&other);
+    assert!(other.set(&harness, None, 30).await.ok);
+    let before = harness.log.order_of(&other.key_id()).len();
+    assert!(other.set(&harness, None, 30).await.ok);
+    assert_eq!(
+        harness.log.order_of(&other.key_id())[before..],
+        [(other_hashed, marker_name(&other.key_id()))]
+    );
 }
 
 #[tokio::test]
@@ -633,6 +814,71 @@ async fn one_node_of_an_account_writes_the_record_that_keeps_a_setting_on() {
     // Older than eight days, as it is when no node of the reserve role handled a renew
     // command of the key: a node of the call role writes it.
     assert_eq!(renewal_writes(Role::Call, 8 * DAY_MS + HOUR_MS).await, both);
+}
+
+#[tokio::test]
+async fn a_record_that_keeps_a_setting_on_follows_a_listing_of_both_buckets() {
+    const HOUR_MS: u64 = 3_600_000;
+    let setup = Setup {
+        role: Role::Reserve,
+        ..Setup::default()
+    };
+    let harness = Harness::start_with(setup, |_| Reply::with_body(404, &[], b"")).await;
+    // Puts a setting record made `age_ms` ago into both buckets of the key of `device`, as a
+    // node of a release without the marking rule writes it: no notice, and no new version of
+    // the change marker.
+    let plant = |device: &Device, setting: Setting, age_ms: u64| {
+        let (hashed, numbered) = buckets_of(device);
+        let name = setting_name(
+            &device.key_id(),
+            &device.keys.name_key(),
+            harness.node.now_ms() - age_ms,
+            &setting,
+            b"content",
+        )
+        .unwrap();
+        harness.log.plant(&hashed, &name, b"content");
+        harness.log.plant(&numbered, &name, b"content");
+    };
+    // The latest record of the setting of two keys is an hour short of seven days old, and
+    // each key has a change marker. The node lists the names behind it and keeps its version.
+    let device = Device::new("user-1", 1);
+    let other = Device::new("user-2", 2);
+    for one in [&device, &other] {
+        plant(one, Setting::on(7, 30), 7 * DAY_MS - HOUR_MS);
+        let (hashed, _) = buckets_of(one);
+        harness.log.plant(&hashed, &marker_name(&one.key_id()), b"");
+        let reply = one.renew_marked(&harness).await;
+        assert!(reply.ok, "{}", reply.code);
+        assert_eq!(reply.setting, Some(Setting::on(7, 30)));
+    }
+    // A node of a release without the marking rule records an off of the first key.
+    plant(&device, Setting::off(8), 0);
+    // Two hours later the kept record of each key is older than seven days: the node would
+    // write the setting again. It does not do so on the word of the kept version. It lists
+    // both buckets first, reads the off of the first key, erases that delegation and writes
+    // nothing for it.
+    harness.advance_with_credentials(2 * HOUR_MS).await;
+    let reply = device.renew_marked(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(Setting::off(8)));
+    assert!(!present(&harness, &device).await.0);
+    // The second key is `on` in that listing as well: the node writes its setting again, to
+    // the hashed bucket and then to the numbered one.
+    let reply = other.renew_marked(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(Setting::on(7, 30)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(harness.log.writes_of(&device.key_id()).is_empty());
+    assert!(harness.log.marks_of(&device.key_id()).is_empty());
+    let (hashed, numbered) = buckets_of(&other);
+    let written: Vec<String> = harness
+        .log
+        .writes_of(&other.key_id())
+        .into_iter()
+        .map(|write| write.bucket)
+        .collect();
+    assert_eq!(written, vec![hashed, numbered]);
 }
 
 #[tokio::test]

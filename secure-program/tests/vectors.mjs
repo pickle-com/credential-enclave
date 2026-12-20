@@ -119,8 +119,10 @@ export function compareVectors(file) {
   // The binding of a node.
   const binding = vectors.binding;
   const read = probe.readBinding(text(binding.binding_text), false);
-  expect("binding", same([c.b64u(read.sign), c.b64u(read.seal), read.env, read.role, read.log, read.format],
-    [binding.sign, binding.seal, binding.env, binding.role, binding.log, binding.format]));
+  expect("binding", same([c.b64u(read.sign), c.b64u(read.seal), read.env, read.role, read.log, read.format, read.mark],
+    [binding.sign, binding.seal, binding.env, binding.role, binding.log, binding.format, binding.mark]));
+  // The binding of a node of a release without a marking rule has no member mark: the rule 0.
+  expect("binding without a marking rule", probe.readBinding(text(binding.unmarked_binding_text), false).mark === 0);
   for (const item of binding.refused) {
     expect("binding refused: " + item.name, throws(() => probe.readBinding(text(item.binding_text), false)));
   }

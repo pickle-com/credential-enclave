@@ -67,7 +67,9 @@ test("a setting of off before the rebuild is recorded as the first setting of th
   assert.equal(world.commands.length, 3);
   assert.ok(offs.every((entry) => entry.command.user_key === undefined));
   assert.equal(new Set(offs.map((entry) => entry.command.first_gen)).size, 1);
-  const off = { gen: offs[0].command.first_gen, state: "off", days: 0 };
+  // The first off of a key gets a generation of the upper half, 2^52 and half the first_gen, and
+  // the two nodes that took the command after the first recorded an off of the next generation.
+  const off = { gen: 2 ** 52 + Math.floor(offs[0].command.first_gen / 2) + 2, state: "off", days: 0 };
   assert.deepEqual(keptSetting(device, keys), { v: 1, setting: off, off_pending: false, period_days: 7 });
   assert.equal(device.state.grant.state, "off");
   assert.equal(device.state.grant_days, 7);

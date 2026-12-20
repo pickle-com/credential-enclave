@@ -35,6 +35,18 @@
 //! A record has no signature of the node that wrote it, no number of that node and no value
 //! that points at an earlier record. So a device reads a record after the node that wrote it
 //! is gone.
+//!
+//! Beside its records the hashed bucket of a key holds two kinds of objects without content,
+//! which a node of the marking rule 1 ([`crate::MARK`]) writes before a setting record:
+//!
+//! ```text
+//! notice        = P + "/a/" + the name of the setting record behind P + "/s/"
+//! change marker = P + "/m"
+//! ```
+//!
+//! The notice says that the setting record of that name is about to be written, and every
+//! write of the change marker adds a version of that one object. Neither is a record: no
+//! device lists them, and a node of a release without the marking rule reads neither.
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -204,6 +216,34 @@ pub fn prefix(key_id: &str) -> String {
 /// objects of the log store that begin with it.
 pub fn family_prefix(key_id: &str, family: Family) -> String {
     format!("{}/{}/", prefix(key_id), family.as_str())
+}
+
+/// The name of the change marker of a key: `P + "/m"`. A node of the marking rule 1 adds a
+/// version of this object to the hashed bucket of the key before it writes a setting record
+/// there, and before it answers a set command or an off command with `ok`.
+pub fn marker_name(key_id: &str) -> String {
+    format!("{}/m", prefix(key_id))
+}
+
+/// The front of the names of the notices of a key: `P + "/a/"`.
+pub fn notice_prefix(key_id: &str) -> String {
+    format!("{}/a/", prefix(key_id))
+}
+
+/// The name of the notice of the setting record `name` of a key: the front of the notices and
+/// the part of `name` behind the front of the setting records. `None` for a name that does not
+/// begin with the front of the setting records of that key.
+pub fn notice_name(key_id: &str, name: &str) -> Option<String> {
+    name_tail(key_id, Family::Settings, name).map(|tail| format!("{}{tail}", notice_prefix(key_id)))
+}
+
+/// Reads the tail of the name of a notice of a key (the part behind the front of the notices):
+/// the node time at which the setting record it announces was named, when the tail is the tail
+/// of the name of a setting record of the key whose tag matches. Every other tail is `None`:
+/// it is the notice of no record, whoever wrote the object.
+pub fn read_notice_tail(key_id: &str, name_key: &Secret<[u8; 32]>, tail: &str) -> Option<u64> {
+    let name = format!("{}{tail}", family_prefix(key_id, Family::Settings));
+    read_setting_name(key_id, name_key, &name).map(|record| record.time_ms)
 }
 
 /// `rtime` of a time: `9999999999999 - time_ms` in 13 decimal digits. `None` for a time above

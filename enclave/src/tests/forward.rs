@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use base64::Engine;
 use credential_enclave_protocol::binding::{LogStore, Role};
-use credential_enclave_protocol::log::{family_prefix, setting_name, Family, Setting};
+use credential_enclave_protocol::log::{
+    family_prefix, marker_name, notice_name, setting_name, Family, Setting,
+};
 use credential_enclave_protocol::record::Kind;
 use serde_json::{json, Value};
 
@@ -367,6 +369,281 @@ async fn a_call_goes_on_reading_both_buckets_while_the_numbered_one_states_the_s
     plant_setting(&harness, &device, &numbered, Setting::off(9));
     assert_eq!(call(&harness, &request).await.status, 200);
     assert_eq!(readings(&harness, &numbered), read + 1);
+}
+
+/// The readings of the latest version of an object the log store took so far.
+fn marker_readings(harness: &Harness) -> usize {
+    harness
+        .stand_in
+        .seen()
+        .iter()
+        .filter(|seen| seen.server_name == LOG_HOST && seen.method == "HEAD")
+        .count()
+}
+
+/// The two buckets of the key of `device`: the hashed one and the numbered one.
+fn buckets_of(device: &Device) -> (String, String) {
+    let log = LogStore::new(LOG_NAME, LOG_REGION, LOG_ACCOUNT, LOG_BUCKETS).unwrap();
+    (
+        log.hashed_bucket_of(&device.key_id()),
+        log.numbered_bucket_of(&device.key_id()),
+    )
+}
+
+#[tokio::test]
+async fn a_call_reads_the_change_marker_once_the_device_stated_that_every_node_marks() {
+    let (harness, device, definitions, record) = google(profile).await;
+    let request = meta(&device, &definitions, &record, "GET", PROFILE);
+    let key_id = device.key_id();
+    let (hashed, numbered) = buckets_of(&device);
+    let read = |harness: &Harness| {
+        (
+            marker_readings(harness),
+            readings(harness, &hashed),
+            readings(harness, &numbered),
+        )
+    };
+
+    // A delegation whose device stated nothing of the other nodes: the node lists the names
+    // before every use and reads no change marker.
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(marker_readings(&harness), 0);
+
+    // The device states that every node of its account marks a change of a setting. The
+    // renew command reads the change marker, lists the names behind it (the setting records
+    // of both buckets and the notices of the hashed bucket) and keeps the version. The
+    // calls behind it read the change marker alone.
+    let before = read(&harness);
+    let reply = device.renew_marked(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(Setting::on(7, 30)));
+    assert_eq!(read(&harness), (before.0 + 1, before.1 + 2, before.2 + 1));
+    let before = read(&harness);
+    for _ in 0..3 {
+        assert_eq!(call(&harness, &request).await.status, 200);
+    }
+    assert_eq!(read(&harness), (before.0 + 3, before.1, before.2));
+    // A renew command of that device is answered from the kept version as well.
+    let reply = device.renew_marked(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(Setting::on(7, 30)));
+    assert_eq!(read(&harness), (before.0 + 4, before.1, before.2));
+    let counts = harness.health().await["counts"].clone();
+    assert_eq!(
+        (&counts["marker_reads"], &counts["marker_hits"]),
+        (&json!(5), &json!(4))
+    );
+
+    // Whoever can write to the bucket adds a version of the change marker and deletes it
+    // again: the node lists the names once for each version it did not keep, and reads the
+    // same setting.
+    harness.log.plant(&hashed, &marker_name(&key_id), b"");
+    let before = read(&harness);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 1, before.1 + 2, before.2 + 1));
+    harness.log.unplant(&hashed, &marker_name(&key_id));
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 2, before.1 + 4, before.2 + 2));
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 3, before.1 + 4, before.2 + 2));
+
+    // Another node of the account takes the off command of the user. It keeps the marking
+    // rule: the notice, a version of the change marker, then the record. The next call
+    // reads a version it did not keep, lists the names and reads the `off`.
+    let off = setting_name(
+        &key_id,
+        &device.keys.name_key(),
+        harness.node.now_ms(),
+        &Setting::off(8),
+        b"content",
+    )
+    .unwrap();
+    harness
+        .log
+        .plant(&hashed, &notice_name(&key_id, &off).unwrap(), b"");
+    harness.log.plant(&hashed, &marker_name(&key_id), b"");
+    harness.log.plant(&hashed, &off, b"content");
+    harness.log.plant(&numbered, &off, b"content");
+    let answer = call(&harness, &request).await;
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (409, "delegation_absent")
+    );
+    assert_eq!(harness.health().await["delegations"], 0);
+}
+
+#[tokio::test]
+async fn a_node_keeps_no_version_of_the_change_marker_while_a_notice_waits_for_its_record() {
+    let (harness, device, definitions, record) = google(profile).await;
+    let request = meta(&device, &definitions, &record, "GET", PROFILE);
+    let key_id = device.key_id();
+    let (hashed, numbered) = buckets_of(&device);
+    let read = |harness: &Harness| (marker_readings(harness), readings(harness, &hashed));
+
+    // Another node announced a setting record and wrote the change marker. Its record is on
+    // its way to the store.
+    let off = setting_name(
+        &key_id,
+        &device.keys.name_key(),
+        harness.node.now_ms(),
+        &Setting::off(8),
+        b"content",
+    )
+    .unwrap();
+    harness
+        .log
+        .plant(&hashed, &notice_name(&key_id, &off).unwrap(), b"");
+    harness.log.plant(&hashed, &marker_name(&key_id), b"");
+    let reply = device.renew_marked(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    // The node keeps no version: it lists the names before every use and does not read the
+    // change marker for five minutes.
+    let before = read(&harness);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0, before.1 + 2));
+    // The record arrives: the next call reads it in the list.
+    harness.log.plant(&hashed, &off, b"content");
+    harness.log.plant(&numbered, &off, b"content");
+    let answer = call(&harness, &request).await;
+    assert_eq!(
+        (answer.status, answer.code().as_str()),
+        (409, "delegation_absent")
+    );
+
+    // An object under the front of the notices whose name carries no tag of the key is the
+    // notice of no record: it keeps the node from nothing.
+    let other = Device::new("user-2", 2);
+    other.set_marked(&harness, None, 30).await;
+    let (other_hashed, _) = buckets_of(&other);
+    let forged = setting_name(
+        &other.key_id(),
+        &device.keys.name_key(),
+        harness.node.now_ms(),
+        &Setting::off(8),
+        b"content",
+    )
+    .unwrap();
+    harness.log.plant(
+        &other_hashed,
+        &notice_name(&other.key_id(), &forged).unwrap(),
+        b"",
+    );
+    let before = harness.health().await["counts"]["marker_hits"]
+        .as_u64()
+        .unwrap();
+    assert!(other.renew_marked(&harness).await.ok);
+    assert!(other.renew_marked(&harness).await.ok);
+    assert_eq!(
+        harness.health().await["counts"]["marker_hits"],
+        json!(before + 1)
+    );
+
+    // A notice named longer ago than a record a node took as written needs to be in a list
+    // waits for no such record: the node keeps the version.
+    let third = Device::new("user-3", 3);
+    assert!(third.set_marked(&harness, None, 30).await.ok);
+    let (third_hashed, _) = buckets_of(&third);
+    let late = setting_name(
+        &third.key_id(),
+        &third.keys.name_key(),
+        harness.node.now_ms() - crate::limits::NOTICE_PENDING_MS - 1_000,
+        &Setting::off(9),
+        b"content",
+    )
+    .unwrap();
+    harness.log.plant(
+        &third_hashed,
+        &notice_name(&third.key_id(), &late).unwrap(),
+        b"",
+    );
+    harness
+        .log
+        .plant(&third_hashed, &marker_name(&third.key_id()), b"");
+    let before = harness.health().await["counts"]["marker_hits"]
+        .as_u64()
+        .unwrap();
+    assert!(third.renew_marked(&harness).await.ok);
+    assert!(third.renew_marked(&harness).await.ok);
+    assert_eq!(
+        harness.health().await["counts"]["marker_hits"],
+        json!(before + 1)
+    );
+}
+
+#[tokio::test]
+async fn a_kept_version_of_the_change_marker_is_used_until_the_deadline_of_its_reading() {
+    const DAY_MS: u64 = 86_400_000;
+    let setup = Setup {
+        hosts: vec!["gmail.googleapis.com", "oauth2.googleapis.com"],
+        ..Setup::default()
+    };
+    let harness = Harness::start_with(setup, profile).await;
+    let device = Device::new("user-1", 1);
+    let reply = device.set_marked(&harness, None, 2).await;
+    assert!(reply.ok, "{}", reply.code);
+    let definitions = harness.define().await;
+    let record = device.record(
+        1,
+        Kind::Oauth,
+        "google_workspace",
+        &json!({"token": {"access_token": TOKEN, "refresh_token": "1//refresh-0123456789"},
+                "obtained_ms": 1}),
+    );
+    let request = meta(&device, &definitions, &record, "GET", PROFILE);
+    let (hashed, _) = buckets_of(&device);
+    let read = |harness: &Harness| (marker_readings(harness), readings(harness, &hashed));
+
+    // The first call lists the names behind the change marker and keeps its version, until
+    // the deadline the delegation has now: two days from the set command.
+    assert_eq!(call(&harness, &request).await.status, 200);
+    let before = read(&harness);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 1, before.1));
+    // A day later a renew command moves the deadline of the delegation. The node answers it
+    // from the kept version, and the time until which it keeps that version does not move.
+    harness.advance_with_credentials(DAY_MS).await;
+    assert!(device.renew_marked(&harness).await.ok);
+    assert_eq!(read(&harness), (before.0 + 2, before.1));
+    // Behind the first deadline the delegation is in place and the kept version is not
+    // used: the node lists the names again, whatever the change marker says.
+    harness.advance_with_credentials(DAY_MS + 1_000).await;
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 3, before.1 + 2));
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 4, before.1 + 2));
+}
+
+#[tokio::test]
+async fn a_node_that_cannot_read_the_change_marker_lists_the_names() {
+    let (harness, device, definitions, record) = google(profile).await;
+    let request = meta(&device, &definitions, &record, "GET", PROFILE);
+    let key_id = device.key_id();
+    let (hashed, _) = buckets_of(&device);
+    let read = |harness: &Harness| (marker_readings(harness), readings(harness, &hashed));
+    assert!(device.renew_marked(&harness).await.ok);
+
+    // A delete marker covers the change marker: the store names no version. The node lists
+    // the names before every use and does not read the change marker again for five
+    // minutes.
+    harness.log.cover(&hashed, &marker_name(&key_id));
+    let before = read(&harness);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 1, before.1 + 2));
+    harness.advance_with_credentials(300_001).await;
+    assert_eq!(call(&harness, &request).await.status, 200);
+    assert_eq!(read(&harness), (before.0 + 2, before.1 + 3));
+
+    // The credentials of the node may not read the object: the same.
+    let other = Device::new("user-2", 2);
+    harness.log.answer_heads(Mode::Status(403));
+    assert!(other.set_marked(&harness, None, 30).await.ok);
+    let reply = other.renew_marked(&harness).await;
+    assert!(reply.ok, "{}", reply.code);
+    assert_eq!(reply.setting, Some(Setting::on(7, 30)));
+    assert_eq!(harness.health().await["counts"]["marker_hits"], json!(0));
 }
 
 /// Puts a setting record of the key of `device` into the log store, as another node of the

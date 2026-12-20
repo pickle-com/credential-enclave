@@ -64,6 +64,19 @@ pub const VERSION: u64 = 4;
 /// the rule that encrypts its content. A node states it in its binding (`format`).
 pub const FORMAT: u64 = 4;
 
+/// The number of the rule by which a node of this source marks a change of the setting of a
+/// key in the log store. A node states it in its binding (`mark`), and a binding without that
+/// key is the binding of a node that keeps no such rule.
+///
+/// Rule 1: a node writes a setting record to the hashed bucket of its key only after it wrote
+/// the notice of that record and then a new version of the change marker of the key to that
+/// bucket ([`log::notice_name`], [`log::marker_name`]), and it answers a set command and an off
+/// command with `ok` only after it wrote a new version of the change marker behind its reading
+/// of the setting. So a reader that kept the version of the change marker it read before the
+/// names of the setting records learns from a later reading of that version alone whether a
+/// node of this rule recorded a setting since.
+pub const MARK: u64 = 1;
+
 /// The purpose strings: the HKDF infos, the HPKE infos, the heads of the signed bytes and the
 /// heads of the hashed bytes. No other string is used for those four.
 ///

@@ -59,6 +59,8 @@ pub async fn health(State(node): State<Arc<Node>>) -> Response {
             store_write_failures: read(&node.store.write_failures),
             store_reads: read(&node.store.reads),
             store_read_failures: read(&node.store.read_failures),
+            marker_reads: read(&node.store.marker_reads),
+            marker_hits: read(&node.store.marker_hits),
             provider_requests: read(&node.egress.provider_requests),
             provider_failures: read(&node.egress.provider_failures),
             lingering_cut,

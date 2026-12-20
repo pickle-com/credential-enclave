@@ -286,8 +286,11 @@ are:
 - **The delegation.** The node opens and makes a credential record only while it holds the
   delegation of the key the record names: a user key a device handed it, whose deadline has
   not passed, and whose setting in the credential log is on. It reads the setting of the
-  delegation from the log store before it uses the key. A call for a key without a delegation
-  at this node is answered with `delegation_absent`.
+  delegation from the log store before every use of the key: the names of the setting records
+  of the key, or, for a delegation whose device stated that every node of its account marks a
+  change of a setting, the id of the latest version of the change marker of the key, by which
+  the node learns whether to list those names again ([protocol.md](protocol.md)). A call for a
+  key without a delegation at this node is answered with `delegation_absent`.
 - **The record first.** Before the node sends a request with a token, refreshes or revokes a
   token, connects to a mail service, hands out a vault value or a TOTP code, makes a credential
   record or takes a one-time value, it writes the record of that event to the log store and
@@ -315,6 +318,21 @@ are:
 - **Removal does not wait.** When the user turns a delegation off, the node drops the user key
   before the record of that event is confirmed. A value is never kept longer in order to
   record that it was dropped.
+- **A turning off reaches every node.** A node whose binding states a marking rule answers an
+  off command with `ok` only after the `off` stands in both buckets of the key and the node
+  wrote a new version of the change marker of the key behind its reading. So a node the command
+  did not reach reads that `off` before its next use of the key, whichever of the two it reads:
+  the names of the setting records or the change marker. A device takes a turning off as
+  confirmed by the reply of such a node alone ([protocol.md](protocol.md)).
+- **A turning off is not undone by an earlier command.** Such a node answers an off command
+  with `ok` only for an `off` it recorded for that command, with a generation above the setting
+  that comes first among the records it read, whether that setting is `on` or `off`, and of the
+  upper half of the generations, above every first `on` of a key. A set command turns a
+  delegation on only from the setting its screen showed. So a set command that was made before
+  the off command, and its record, do not turn the delegation on after that reply, however
+  long the operator domain held them back. A key whose setting is `off` already and that holds
+  3,000 setting records gets no further `off`: the node answers such an off command with
+  `account_limit`, which confirms nothing ([protocol.md](protocol.md)).
 
 ## What the source is written to show
 

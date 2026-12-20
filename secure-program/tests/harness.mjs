@@ -221,6 +221,10 @@ class NodeModel {
       this.binding.log = given.log || LOG_STORES[this.env];
       this.binding.format = given.format === undefined ? 4 : given.format;
     }
+    // The number of the marking rule of the node release: 1 unless the test asks for another,
+    // and no member for 0, as a node of a release without the rule writes its binding.
+    const mark = given.mark === undefined ? 1 : given.mark;
+    if (mark !== 0) this.binding.mark = mark;
     const bindingBytes = c.utf8(JSON.stringify(this.binding));
     if (this.env === "local") {
       this.document = c.utf8(JSON.stringify({ v: 4, platform: "local", binding: c.b64u(bindingBytes) }));
@@ -331,12 +335,20 @@ class NodeModel {
     if (command.type === "off") {
       this.delegations.delete(keyId);
       const top = this.world.topSetting(keys, this);
-      if (top === null || top.state === "on") {
+      // A node of a release with the marking rule records an off of a generation above the
+      // setting that comes first, whether that is on or off, and of the upper half: the first
+      // such off of a key gets 2^52 and half the first_gen. A node of a release without the rule
+      // records no off where off comes first already, gives an off the generation after the
+      // setting that comes first, and the first off of a key the first_gen of the command.
+      const marks = this.binding.mark !== undefined;
+      if (marks || top === null || top.state === "on") {
         // The user key stays erased whatever the log store answers.
         if (this.writeDown) {
           return refused("log_store_unavailable", { setting_read: true, setting: plainSetting(this.world.currentSetting(keys, this.now(), this)) });
         }
-        this.world.putSetting(keys, { gen: top === null ? command.first_gen : top.gen + 1, state: "off", days: 0 }, this.now(), "off");
+        const upper = 2 ** 52 + Math.floor(command.first_gen / 2);
+        const gen = marks ? (top !== null && top.gen >= 2 ** 52 ? top.gen + 1 : upper) : top !== null ? top.gen + 1 : command.first_gen;
+        this.world.putSetting(keys, { gen: gen, state: "off", days: 0 }, this.now(), "off");
       }
       return answer({ setting_read: true, setting: plainSetting(this.world.currentSetting(keys, this.now(), this)) });
     }

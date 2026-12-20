@@ -99,6 +99,8 @@ pub struct HealthCounts {
     pub store_write_failures: u64,
     pub store_reads: u64,
     pub store_read_failures: u64,
+    pub marker_reads: u64,
+    pub marker_hits: u64,
     pub provider_requests: u64,
     pub provider_failures: u64,
     pub lingering_cut: u64,

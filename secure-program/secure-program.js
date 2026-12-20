@@ -1,7 +1,7 @@
 // Pickle secure program. Source: https://github.com/pickle-com/credential-enclave (secure-program/).
 (function () {
   "use strict";
-  const VERSION = 110;
+  const VERSION = 111;
   // ---- bytes.js ----
   // Bytes and their written forms. The bridge speaks base64url without padding; this module parses
   // and writes formats only (base64, UTF-8, hexadecimal, JSON).
@@ -768,8 +768,9 @@
    *  true when the account has a registered key that this device does not hold. The registration
    *  comes before the item: the store has no operation that removes an item, and a key whose
    *  registration failed would stay on the device and in the platform account store with no account
-   *  that uses it. Returns {key_state, key_id, delegation}: delegation is on when the nodes
-   *  answered that the setting is recorded, and unconfirmed when no answer said so. */
+   *  that uses it. Returns {key_state, key_id, delegation}: delegation is on when a node that
+   *  marks a change of a setting answered that the setting is recorded, and unconfirmed when no
+   *  such answer came. */
   async function makeKey(judged, replace, turn) {
     const masterKey = native.randomBytes(32);
     const key = deriveKeys(masterKey);
@@ -1259,11 +1260,13 @@
   }
 
   /** Reads the binding a node put into its document: UTF-8 JSON of at most 512 bytes with v 4, the
-   *  signing and the sealing public key (32 bytes each), env, role, log and format. local is whether
-   *  the document is one of a development node: an attested document states prod, dev or alpha with
-   *  a log store and a format, and whether the env of a development node is the one of the verifier
-   *  is judged with the placement. Members the program does not know are passed over. Throws
-   *  unverified for any other bytes. */
+   *  signing and the sealing public key (32 bytes each), env, role, log, format and mark. local is
+   *  whether the document is one of a development node: an attested document states prod, dev or
+   *  alpha with a log store and a format, and whether the env of a development node is the one of
+   *  the verifier is judged with the placement. mark is the number of the rule by which the node
+   *  marks a change of a setting in the log store, and 0 for a binding without that member: the
+   *  binding of a node of a release that keeps no such rule. Members the program does not know are
+   *  passed over. Throws unverified for any other bytes. */
   function readBinding(bytes, local) {
     const binding = bytes.length <= 512 ? jsonOfBytes(bytes) : undefined;
     const sign = b64uOfLength(member(binding, "sign"), 32);
@@ -1272,7 +1275,11 @@
     const envs = local ? ["prod", "dev", "alpha", "local"] : ["prod", "dev", "alpha"];
     if (envs.indexOf(binding.env) < 0 || ["call", "reserve"].indexOf(binding.role) < 0) throw unverified("binding");
     if (!local && (!isLogStore(binding.log) || !Number.isSafeInteger(binding.format))) throw unverified("binding");
-    return { sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format };
+    const mark = binding.mark === undefined ? 0 : binding.mark;
+    if (!Number.isSafeInteger(mark) || mark < 0) throw unverified("binding");
+    return {
+      sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format, mark: mark,
+    };
   }
 
   /** Verifies the attestation document of a node of platform nitro (COSE_Sign1 over a CBOR payload)
@@ -1604,8 +1611,13 @@
   const verifiedDocuments = new Map();
 
   /** Verifies a node from its verification material {document, proof, operator_signature} for a
-   *  verifier {env, log, format} and returns {node, sign_pk, seal_pk, role} read from the
-   *  binding of its document. The conditions, in this order: attestation (the attestation document
+   *  verifier {env, log, format} and returns {node, sign_pk, seal_pk, role, marks} read from the
+   *  binding of its document. marks is whether the binding states a marking rule: such a node
+   *  answers an off command and a set command with ok only after it wrote a new version of the
+   *  change marker of the key, so every node that reads the change marker reads the setting anew
+   *  before its next use of the key. It is no condition of the verification: a node of a release
+   *  without the rule verifies, and its answer confirms no turning off (carryCommands).
+   *  The conditions, in this order: attestation (the attestation document
    *  verifies), proof (the proof is the record of a node release in the public ledger whose
    *  measurement is the one of the document), operator_signature (the operator signature approves
    *  that release for the env of the verifier), placement (the env, the log store and the log
@@ -1653,7 +1665,10 @@
         binding.format !== verifier.format)) {
       throw failed("placement");
     }
-    return { node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role };
+    return {
+      node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role,
+      marks: binding.mark >= 1,
+    };
   }
 
   /** Verifies a node for this device: the env is the env of the device, the log store the value of
@@ -1843,11 +1858,17 @@
    *  off of the same gen when its time passes, and the setting is gone when the records are removed.
    *  A device that never kept a setting of the key does not keep "no record" here: keepNoRecord is
    *  the one place that does. A turning off that waits for its confirmation is confirmed by a
-   *  setting of off only. "No record" does not confirm it: the delegation is off then, but the off
-   *  the user pressed is not recorded, and a set command that shows "no setting" (one made before
-   *  the press and carried after it, or the move of what a user set before the rebuild on another
-   *  device) would turn the delegation on. Such a device goes on sending the off command. */
-  function follow(keyId, known) {
+   *  setting of off, and only when marked is true: a node whose binding states a marking rule
+   *  answered an off command with ok and that setting (carryCommands). A setting of off the device
+   *  learned in another way (a list of the setting records, the answer to a renew command, the
+   *  answer of a node of a release without the marking rule) changes the kept setting and confirms
+   *  nothing: a node that reads the change marker of the key in the place of the setting records
+   *  may not have read that off yet. "No record" does not confirm it either: the delegation is off
+   *  then, but the off the user pressed is not recorded, and a set command that shows "no setting"
+   *  (one made before the press and carried after it, or the move of what a user set before the
+   *  rebuild on another device) would turn the delegation on. Such a device goes on sending the off
+   *  command. */
+  function follow(keyId, known, marked) {
     const kept = keptDelegation(keyId);
     if (kept === null && known === null) return;
     const next = {
@@ -1856,7 +1877,7 @@
       period_days: kept === null ? FIRST_PERIOD_DAYS : kept.period_days,
     };
     if (known !== null && known.state === "on") next.period_days = known.days;
-    if (known !== null && known.state === "off") next.off_pending = false;
+    if (known !== null && known.state === "off" && marked === true) next.off_pending = false;
     writeStored("delegation." + keyId, next);
     publishState();
     // The device learns that the delegation is off, and its user did not turn it off here.
@@ -1924,7 +1945,8 @@
     return value === 0 ? 1 : value;
   }
 
-  /** The members every command begins with. base is {user_id, node, challenge, nonce}. */
+  /** The members every command begins with. base is {user_id, node, challenge, nonce} and, for a
+   *  renew and a set command, peers_mark. */
   function commandHead(type, base, key) {
     return {
       v: 4, type: type, user_id: base.user_id, node: base.node, challenge: base.challenge, nonce: base.nonce,
@@ -1932,8 +1954,16 @@
     };
   }
 
+  /** The last member of a renew and of a set command whose device states that every node the
+   *  backend named for it marks a change of a setting, and no member otherwise. A node reads the
+   *  change marker of the key in the place of its setting records only for a delegation whose last
+   *  such command states this. */
+  function peersMark(base) {
+    return base.peers_mark === true ? { peers_mark: true } : {};
+  }
+
   function renewCommand(key, base) {
-    return Object.assign(commandHead("renew", base, key), { log_pk: key.logPk, user_key: key.userKey });
+    return Object.assign(commandHead("renew", base, key), { log_pk: key.logPk, user_key: key.userKey }, peersMark(base));
   }
 
   function setCommand(key, base, seen, days, firstGen) {
@@ -1941,7 +1971,7 @@
       log_pk: key.logPk, user_key: key.userKey,
       seen: seen === null ? null : { gen: seen.gen, state: seen.state, days: seen.days },
       days: days, first_gen: firstGen,
-    });
+    }, peersMark(base));
   }
 
   function offCommand(key, base, firstGen) {
@@ -1978,6 +2008,17 @@
     return reply;
   }
 
+  /** Whether one of the answers is the answer of a node that marks a change of a setting to a
+   *  command of the type that says ok and states the setting wanted, or, for wanted null, a setting
+   *  of off. Such a node wrote a new version of the change marker of the key before it answered,
+   *  so every node that reads the change marker reads the setting anew before its next use. */
+  function markedBy(replies, type, wanted) {
+    return replies.some(function (reply) {
+      return reply.node_marks === true && reply.command === type && reply.ok === true && reply.setting_read === true &&
+        reply.setting !== null && (wanted === null ? reply.setting.state === "off" : sameSetting(reply.setting, wanted));
+    });
+  }
+
   /** The work of sendCommands inside the gate of the key. */
   async function carryCommands(key, make, turn, guard) {
     const ended = function (failure) { return { replies: [], stated: "unknown", failure: failure }; };
@@ -1993,9 +2034,10 @@
     }
     const userId = listed.user_id;
     if (typeof userId !== "string" || userId === "") return ended("unavailable");
-    const sent = [];
+    const named = Array.isArray(listed.nodes) ? listed.nodes : [];
+    const verified = [];
     const taken = new Set();
-    for (const item of Array.isArray(listed.nodes) ? listed.nodes : []) {
+    for (const item of named) {
       if (!isObject(item) || typeof item.route !== "string" || typeof item.challenge !== "string") continue;
       let node = null;
       try {
@@ -2005,11 +2047,19 @@
       }
       if (node === null || taken.has(node.node)) continue;
       taken.add(node.node);
-      const nonce = native.randomBytes(16);
-      const command = make({ user_id: userId, node: node.node, challenge: item.challenge, nonce: nonce });
-      sent.push({ route: item.route, node: node, nonce: nonce, type: command.type, envelope: sealCommand(key, node, command) });
+      verified.push({ route: item.route, challenge: item.challenge, node: node });
     }
-    if (sent.length === 0) return ended("node_unverified");
+    if (verified.length === 0) return ended("node_unverified");
+    // Every node the backend named verified, each once, and the binding of each states a marking
+    // rule: no node of the assignment records a setting without a new version of the change marker.
+    const peers = verified.length === named.length && verified.every(function (one) { return one.node.marks === true; });
+    const sent = verified.map(function (one) {
+      const nonce = native.randomBytes(16);
+      const command = make({
+        user_id: userId, node: one.node.node, challenge: one.challenge, nonce: nonce, peers_mark: peers,
+      });
+      return { route: one.route, node: one.node, nonce: nonce, type: command.type, envelope: sealCommand(key, one.node, command) };
+    });
     // The backend carries at most eight commands in one request.
     const groups = [];
     for (let at = 0; at < sent.length; at += 8) groups.push(sent.slice(at, at + 8));
@@ -2024,7 +2074,10 @@
       const carried = outcome.ok && Array.isArray(outcome.value.replies) ? outcome.value.replies : [];
       group.forEach(function (one, at) {
         const reply = readReply(carried[at], one, key.keyId);
-        if (reply !== null) replies.push(reply);
+        if (reply === null) return;
+        // Whether the node that answered marks a change: read from its binding, not from its answer.
+        reply.node_marks = one.node.marks === true;
+        replies.push(reply);
       });
     });
     let stated = "unknown";
@@ -2035,7 +2088,7 @@
       if (stated === "unknown" || leads(reply.setting, stated)) stated = reply.setting;
     }
     if (replies.length > 0) commandState(key.keyId).deadlineMs = deadline;
-    if (stated !== "unknown") follow(key.keyId, stated);
+    if (stated !== "unknown") follow(key.keyId, stated, markedBy(replies, "off", null));
     return { replies: replies, stated: stated, failure: null };
   }
 
@@ -2046,7 +2099,8 @@
    *  answers that passed the checks, stated the setting that leads among the answers that read the
    *  setting (a setting, null for no record of a setting, or "unknown"), failure the name of what
    *  ended the work before a command was sent, or null. The kept setting follows stated. This
-   *  function throws no failure. Which node answered is not kept. */
+   *  function throws no failure. Of the node that answered, an answer keeps whether its binding
+   *  states a marking rule (node_marks) and nothing else. */
   async function sendCommands(key, make, turn, guard) {
     const state = commandState(key.keyId);
     state.started += 1;
@@ -2145,8 +2199,11 @@
   /** Turns the delegation of a key on for days (1 to 30), by an operation of the user. seen is the
    *  setting the screen the user operated was showing (null: no record of a setting). Returns
    *  {setting, changed: true} when the setting that leads among the answers is the one this command
-   *  sets; change_unconfirmed when no answer stated a setting (the program does not send the command
-   *  again by itself); setting_changed when another setting leads, which the kept setting follows. */
+   *  sets and a node that marks a change of a setting answered the command with ok and that
+   *  setting; change_unconfirmed when no answer stated a setting (the program does not send the
+   *  command again by itself), and when the setting that leads is the one this command sets and no
+   *  node that marks a change answered so (the kept setting follows it all the same);
+   *  setting_changed when another setting leads, which the kept setting follows. */
   async function changeSetting(key, days, seen, turn) {
     const own = innerTurn(CHANGE_DEADLINE_MS, turn);
     const kept = keptDelegation(key.keyId);
@@ -2157,7 +2214,16 @@
     const sent = await sendCommands(key, function (base) { return setCommand(key, base, seen, days, firstGen); }, own);
     const target = { gen: seen === null ? firstGen : seen.gen + 1, state: "on", days: days };
     if (sent.stated === "unknown") throw fail("change_unconfirmed", sent.failure === null ? "" : sent.failure);
-    if (sameSetting(sent.stated, target)) return { setting: target, changed: true };
+    if (sameSetting(sent.stated, target)) {
+      // A change is confirmed like a turning off: by a node that marks a change. Such a node wrote
+      // a new version of the change marker before it answered, so every node reads the setting
+      // anew before its next use. That counts for a shorter period, which takes the user key from
+      // the nodes earlier, and a device cannot tell which change shortens what the nodes go by:
+      // the setting its screen showed may be one a node without the marking rule recorded and a
+      // node that reads the change marker never read. So every change is confirmed this way.
+      if (!markedBy(sent.replies, "set", target)) throw fail("change_unconfirmed", "not marked");
+      return { setting: target, changed: true };
+    }
     // The answers state the setting the screen showed: no one changed it, and no node recorded the
     // change (a node that read that setting records the change unless it cannot).
     if (sameSetting(sent.stated, seen)) throw fail("change_unconfirmed", "not recorded");
@@ -2166,9 +2232,13 @@
 
   /** Turns the delegation of a key off. The device keeps that the user pressed it before a command
    *  leaves, and from then on makes no command that carries the user key of that key. Returns
-   *  {confirmed}: whether the setting the answers state is a setting of off. An answer that states
-   *  "no record" does not confirm it: its node could not record the off. The delegations the nodes
-   *  of the structure before the rebuild hold are revoked as well (compatRevokeEarlier). */
+   *  {confirmed}: whether the setting the answers state is a setting of off and a node that marks a
+   *  change of a setting answered the off command with ok and a setting of off. The answer of a
+   *  node of a release without the marking rule confirms nothing, whatever it states: the off it
+   *  recorded adds no version to the change marker, and a node that reads the change marker in the
+   *  place of the setting records would go on using the key. An answer that states "no record"
+   *  does not confirm it either: its node could not record the off. The delegations the nodes of
+   *  the structure before the rebuild hold are revoked as well (compatRevokeEarlier). */
   async function turnOff(key, turn) {
     const own = innerTurn(CHANGE_DEADLINE_MS, turn);
     const kept = keptDelegation(key.keyId);
@@ -2179,7 +2249,10 @@
     publishState();
     compatRevokeEarlier(key).then(noop, noop);
     const sent = await sendOff(key, own);
-    return { confirmed: sent.stated !== "unknown" && sent.stated !== null && sent.stated.state === "off" };
+    return {
+      confirmed: sent.stated !== "unknown" && sent.stated !== null && sent.stated.state === "off" &&
+        markedBy(sent.replies, "off", null),
+    };
   }
 
   // ---- The requests that need a delegation at a node ----
@@ -3020,7 +3093,10 @@
   /** The items of the setting records of a key, latest first: the records that state the same gen,
    *  state and days are one item at the earliest of their times. Several nodes store the record of
    *  one operation each, and a node that handles a renewal stores the same on anew every seven days;
-   *  so one setting is one row for as long as it lasts. */
+   *  so one setting is one row for as long as it lasts. An off that follows an off, in the order of
+   *  the generations of the records given, is no item of its own: a node records an off of a new
+   *  generation for every off command it takes, also where off came first already, so one turning
+   *  off can leave several generations of off. The delegation went off at the earliest of them. */
   function settingRows(records) {
     const groups = new Map();
     for (const record of records) {
@@ -3028,12 +3104,22 @@
       const first = groups.get(name);
       if (first === undefined || record.time_ms < first.time_ms) groups.set(name, record);
     }
+    // In the order of the generations; within one generation off comes last, as it leads there.
+    const ordered = Array.from(groups.values()).sort(function (a, b) {
+      return a.gen !== b.gen ? a.gen - b.gen : a.state === b.state ? 0 : a.state === "off" ? 1 : -1;
+    });
     const items = [];
-    groups.forEach(function (record) {
+    let off = null;
+    for (const record of ordered) {
+      if (record.state === "off" && off !== null) {
+        if (record.time_ms < off.time_ms) off.time_ms = record.time_ms;
+        continue;
+      }
       const item = newItem(record.tail, record.time_ms, record.state === "on" ? "access_on" : "access_off");
       item.detail = record.state === "on" ? String(record.days) : "";
       items.push(item);
-    });
+      off = record.state === "off" ? item : null;
+    }
     items.sort(function (a, b) { return b.time_ms - a.time_ms; });
     return items;
   }

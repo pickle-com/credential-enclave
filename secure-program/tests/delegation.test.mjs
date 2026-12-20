@@ -395,6 +395,99 @@ test("a record of on counts by the time of the node, whatever the clock of the d
   }
 });
 
+test("a turning off is confirmed by the answer of a node that marks a change and by no other", async () => {
+  const world = new World({ nodes: 0 });
+  // The assignment holds nodes of a release without the marking rule only. They verify, take
+  // the commands and record what the user sets.
+  world.addNode({ role: "call", mark: 0 });
+  world.addNode({ role: "reserve", mark: 0 });
+  const { keys } = keyed(world);
+  const device = earlierKeyed(world, keys);
+  await device.event("session_ready");
+  // Turning on: the nodes record it and hold the delegation, the kept setting follows it, and the
+  // change is not confirmed.
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: true })), "change_unconfirmed");
+  assert.equal(world.received("set").length, 2);
+  assert.equal(device.kept("delegation." + keys.keyId).setting.state, "on");
+  // Their answers to the off command state off and confirm nothing: the device keeps off, sends
+  // no user key, and its turning off goes on waiting.
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: false })), "revoke_incomplete");
+  assert.equal(device.kept("delegation." + keys.keyId).setting.state, "off");
+  assert.equal(device.kept("delegation." + keys.keyId).off_pending, true);
+  assert.equal(device.state.grant.state, "off");
+  // Neither does a list of the setting records that states the off.
+  await world.clock.advance(60000);
+  await device.event("foreground");
+  assert.equal(world.received("off").length, 4);
+  assert.equal(world.received("renew").length, 0);
+  assert.equal(device.kept("delegation." + keys.keyId).off_pending, true);
+  // A node that marks a change joins the assignment: its answer to the next off command
+  // confirms the turning off, and the device sends off no more.
+  world.addNode({ role: "call" });
+  await world.clock.advance(60000);
+  await device.event("foreground");
+  assert.equal(world.received("off").length, 7);
+  assert.equal(device.kept("delegation." + keys.keyId).off_pending, false);
+  await world.clock.advance(60000);
+  await device.event("foreground");
+  assert.equal(world.received("off").length, 7);
+});
+
+test("a change of the setting is confirmed by the answer of a node that marks a change and by no other", async () => {
+  const world = new World({ nodes: 0 });
+  world.addNode({ role: "call", mark: 0 });
+  world.addNode({ role: "reserve", mark: 0 });
+  const { keys } = keyed(world);
+  const device = earlierKeyed(world, keys);
+  await device.event("session_ready");
+  // Turning on: the nodes record it, the kept setting follows it, and the change is not
+  // confirmed.
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: true })), "change_unconfirmed");
+  const first = device.kept("delegation." + keys.keyId).setting;
+  assert.equal(first.state, "on");
+  // A shorter period, and the same period once more: recorded, followed and not confirmed.
+  assert.equal(await failureOf(device.run("set_grant_days", { days: 7 })), "change_unconfirmed");
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(first.gen + 1, "on", 7));
+  // A longer period is not confirmed either: the period the nodes that read the change marker go
+  // by may be the longer one the device showed before.
+  assert.equal(await failureOf(device.run("set_grant_days", { days: 14 })), "change_unconfirmed");
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(first.gen + 2, "on", 14));
+  // With a node that marks a change in the assignment the change is confirmed.
+  world.addNode({ role: "call" });
+  const shorter = await device.run("set_grant_days", { days: 3 });
+  assert.equal(shorter.days, 3);
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(first.gen + 3, "on", 3));
+});
+
+test("a command states that the other nodes mark a change only when every node the backend named does", async () => {
+  const world = new World();
+  const { device, keys } = keyed(world);
+  world.putSetting(nodeKeys(keys), setting(41, "on", 7), world.clock.now - DAY_MS);
+  await device.event("start");
+  const first = world.received("renew");
+  assert.equal(first.length, 3);
+  assert.ok(first.every((entry) => entry.command.peers_mark === true));
+  assert.ok(first.every((entry) => Object.keys(entry.command).pop() === "peers_mark"));
+  // A node of a release without the marking rule joins the assignment: no command states it.
+  world.addNode({ role: "call", mark: 0 });
+  await world.clock.advance(11 * 60000);
+  await device.event("foreground");
+  const second = world.received("renew").slice(3);
+  assert.equal(second.length, 4);
+  assert.ok(second.every((entry) => !("peers_mark" in entry.command)));
+  // Neither does a command when the backend named a node that does not verify.
+  const other = new World();
+  other.addNode({ role: "other" });
+  const { device: alone, keys: held } = keyed(other);
+  other.putSetting(nodeKeys(held), setting(41, "on", 7), other.clock.now - DAY_MS);
+  await alone.event("start");
+  assert.equal(other.received("renew").length, 3);
+  assert.ok(other.received("renew").every((entry) => !("peers_mark" in entry.command)));
+  // The off command carries no such statement.
+  await device.event("foreground");
+  assert.ok(world.received("off").every((entry) => !("peers_mark" in entry.command)));
+});
+
 test("a node that does not verify receives no command", async () => {
   const world = new World({ nodes: 0 });
   // The document of the node states a role that is none; the backend offers it all the same.

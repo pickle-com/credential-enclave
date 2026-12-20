@@ -104,7 +104,11 @@ operator domain                               node (AWS Nitro Enclave, state in 
   define (a protected screen: see [What is in effect today](#what-is-in-effect-today)).
 - **The user decides how long the user key stays at a node.** A delegation is turned on only by
   the user on a protected screen (see [What is in effect today](#what-is-in-effect-today)), is
-  extended only when the user opens the app, and ends when the user turns it off.
+  extended only when the user opens the app, and ends when the user turns it off. The setting
+  of a delegation is a record of the credential log, and a node reads the log store before
+  every use of a user key. The device takes a turning off as recorded only by the signed reply
+  of a node that wrote it where every node, of whichever release, reads it before its next use
+  of that key ([docs/protocol.md](docs/protocol.md)).
 
 ## What the source guarantees
 
@@ -158,6 +162,31 @@ A guarantee can be checked only when its end is stated. This is where this one e
   calls to a node while a delegation is valid: a node cannot tell such a call from one the user
   asked for. Every such use is in the user's credential log, and the user decides how long a
   delegation lasts and can turn it off.
+- **A turning off that was not confirmed.** A device reaches a node only through the operator
+  domain, and the operator chooses which node a command reaches and which node release an
+  environment runs. So the operator can keep an off command from the nodes that record it where
+  every node reads it. The device then does not show the turning off as confirmed: the
+  protected screen shows that the delegation is off on this device and that the recording of
+  that off is not confirmed, the device hands no user key to a node, and it sends the off
+  command again while the app is in front. Until a node confirms it, a node that holds the
+  delegation can go on using the key for as long as it holds it: to the deadline of the
+  delegation, which is at most 30 days after the last command that carried the user key to
+  that node. Every such use is in the credential log. The same holds for a shorter period the
+  user set: the device reports a change no such node confirmed as not confirmed, and until one
+  confirms it a node can go on by the period it read before. A device does not send that
+  command again by itself. A node also confirms no off command for a key whose setting is
+  `off` already and that holds 3,000 setting records: it records no further `off` for that
+  key, and the device goes on showing that turning off as not confirmed
+  ([docs/protocol.md](docs/protocol.md)).
+- **A device that runs a secure program before version 111.** Such a program takes the reply
+  of any node it verified as the confirmation of a turning off and of a shorter period. The
+  backend serves the secure program, and a device keeps the highest version it received, so
+  the operator can leave a device at an earlier version by not serving it a later one. For that
+  device the operator can have a node of a release up to `v3.3.0` answer the off command: the
+  device shows the turning off as confirmed, and a node that did not read that record can go on
+  using the key until it lists the setting records of both buckets again. That is, at the
+  latest, the deadline its delegation had when it last listed them: 30 days at the most. Every
+  such use is in the credential log.
 - **Being visible is not being seen.** What the operator does shows in the tags of this
   repository and the public ledger, in the user's credential log, or, when the operator starts
   an authorization of its own at a provider, in the user's browser: the structure guarantees

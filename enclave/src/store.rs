@@ -18,6 +18,11 @@
 //! version and every delete marker, so a record that was overwritten or covered by a delete
 //! marker stays in the list.
 //!
+//! The node reads one more thing of a key: the id of the latest version of its change marker,
+//! with HeadObject ([`Store::marker`]). It does not learn a setting from that object. It
+//! learns whether the id is the one it read before it last listed the names of the setting
+//! records of the key ([`read_behind_marker`]).
+//!
 //! The requests are signed with AWS Signature Version 4 by temporary credentials the host
 //! program gives ([`Credentials`]). They are values of the operator domain. Which bucket the
 //! node writes to follows from its binding and from the `key_id`, not from the credentials.
@@ -37,7 +42,8 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use credential_enclave_protocol::log::{
-    current_setting, event_name, family_prefix, seal_body, setting_name, setting_records,
+    current_setting, event_name, family_prefix, is_past_until, marker_name, name_tail, notice_name,
+    notice_prefix, read_notice_tail, seal_body, setting_name, setting_records, tail_time_ms,
     top_setting, Current, Family, Setting, SettingRecord,
 };
 use credential_enclave_protocol::secret::Secret;
@@ -52,8 +58,9 @@ use zeroize::Zeroizing;
 
 use crate::clock::Clock;
 use crate::egress::{Egress, OnceBody, PROVIDER_PORT};
+use crate::limits::{MARKER_RETRY_MS, NOTICE_PENDING_MS, NOTICE_WRITE_MS};
 use crate::platform::DynPlatform;
-use crate::state::{lock, Boot, Node, NodeLock};
+use crate::state::{lock, Boot, ChangeMarker, Node, NodeLock};
 
 /// How long the log store keeps a record from the moment a node writes it: 365 days. Until
 /// then nobody can delete the object version or shorten its retention.
@@ -76,6 +83,10 @@ const PAGE_BYTES: usize = 8 * 1024 * 1024;
 /// The longest body of the response to a write the node reads: 64 KiB. The store answers a
 /// write it took with no body.
 const WRITE_RESPONSE_BYTES: usize = 64 * 1024;
+/// The name of the header of a response that carries the id of an object version.
+const VERSION_ID: &str = "x-amz-version-id";
+/// The longest id of an object version: 1,024 bytes, the longest Amazon S3 gives.
+const VERSION_ID_BYTES: usize = 1_024;
 /// One day in milliseconds.
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -390,6 +401,11 @@ pub struct Store {
     pub reads: AtomicU64,
     /// Those of them that failed.
     pub read_failures: AtomicU64,
+    /// Readings of the latest version of a change marker since the node started.
+    pub marker_reads: AtomicU64,
+    /// Readings of a setting the node answered from the names it listed before, because the
+    /// latest version of the change marker was the one it read then.
+    pub marker_hits: AtomicU64,
 }
 
 /// How the names of the records of one key are read: where the reading ends before the end of
@@ -435,6 +451,26 @@ enum Marker {
     Start,
     /// Behind every version of this name.
     Behind(String),
+}
+
+/// What the store answered with the status 200: the body, and the id of an object version
+/// when the response names one.
+struct Answered {
+    body: Vec<u8>,
+    version: Option<String>,
+}
+
+/// What a node read of the change marker of a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerRead {
+    /// The store answered 200 and named the latest version of the object: the SHA-256 of the
+    /// id of that version.
+    Version([u8; 32]),
+    /// The store answered with another status, or named no version: the object does not
+    /// exist, a delete marker covers it, or the credentials of the node may not read it.
+    Absent,
+    /// No answer of the store within the time limit of a request and its repetition.
+    Unread,
 }
 
 /// How one request to the store ended without what it was sent for.
@@ -531,7 +567,7 @@ impl Store {
         first: bool,
         build: &(dyn Fn(u64) -> Option<Request<OnceBody>> + Sync),
         body_limit: usize,
-    ) -> Result<Vec<u8>, Failed> {
+    ) -> Result<Answered, Failed> {
         let attempt = async {
             let idle = match first {
                 true => self.take_idle(link.clock.now_ms()).await,
@@ -573,6 +609,12 @@ impl Store {
                 .await
                 .map_err(|_| Failed::Repeat)?;
             let status = response.status();
+            let version = response
+                .headers()
+                .get(VERSION_ID)
+                .and_then(|id| id.to_str().ok())
+                .filter(|id| !id.is_empty() && id.len() <= VERSION_ID_BYTES)
+                .map(str::to_string);
             let mut body = response.into_body();
             let mut collected = Vec::new();
             loop {
@@ -595,7 +637,10 @@ impl Store {
             }
             self.keep_idle(sender, link.clock.now_ms());
             match status.as_u16() {
-                200 => Ok(collected),
+                200 => Ok(Answered {
+                    body: collected,
+                    version,
+                }),
                 429 | 500..=599 => Err(Failed::Repeat),
                 _ => Err(Failed::End),
             }
@@ -609,6 +654,33 @@ impl Store {
     /// One request with the request that repeats it: a request whose connection failed, whose
     /// response did not come within five seconds, or that the store answered with 5xx or 429
     /// is sent once more over a new connection. Both end within ten seconds.
+    async fn answered(
+        &self,
+        link: &Link<'_>,
+        target: &Target,
+        build: &(dyn Fn(u64) -> Option<Request<OnceBody>> + Sync),
+        body_limit: usize,
+    ) -> Result<Answered, Failed> {
+        let attempts = async {
+            match self
+                .send_to_log_store(link, target, true, build, body_limit)
+                .await
+            {
+                Err(Failed::Repeat) => {
+                    self.send_to_log_store(link, target, false, build, body_limit)
+                        .await
+                }
+                ended => ended,
+            }
+        };
+        match tokio::time::timeout(TOTAL_LIMIT, attempts).await {
+            Ok(ended) => ended,
+            Err(_) => Err(Failed::Repeat),
+        }
+    }
+
+    /// The body of the response to one request with the request that repeats it, when the
+    /// store answered 200.
     async fn confirmed(
         &self,
         link: &Link<'_>,
@@ -616,42 +688,47 @@ impl Store {
         build: &(dyn Fn(u64) -> Option<Request<OnceBody>> + Sync),
         body_limit: usize,
     ) -> Option<Vec<u8>> {
-        let attempts = async {
-            match self
-                .send_to_log_store(link, target, true, build, body_limit)
-                .await
-            {
-                Ok(body) => Some(body),
-                Err(Failed::End) => None,
-                Err(Failed::Repeat) => self
-                    .send_to_log_store(link, target, false, build, body_limit)
-                    .await
-                    .ok(),
-            }
-        };
-        tokio::time::timeout(TOTAL_LIMIT, attempts)
+        self.answered(link, target, build, body_limit)
             .await
             .ok()
-            .flatten()
+            .map(|answered| answered.body)
     }
 
-    /// Writes one record to the store and returns whether the store confirmed the write: the
-    /// one function of the node that writes to the log store.
+    /// Writes one record to the store and returns whether the store confirmed the write.
+    /// Every write of the node to the log store is this function or [`Store::put_dated`],
+    /// which it calls.
     ///
     /// What leaves is the content of a record, sealed to the log public key of its key, under
-    /// its name in `bucket`. The request names the retention of the record in compliance
-    /// mode, its encryption and the account that has to own the bucket. It carries no
-    /// condition on an object that exists: a second write of the same record adds a version
-    /// of the same object with the same content.
+    /// its name in `bucket`, or no content under the name of a notice or of a change marker.
+    /// The request names the retention of the object in compliance mode, its encryption and
+    /// the account that has to own the bucket. It carries no condition on an object that
+    /// exists: a second write of the same record adds a version of the same object with the
+    /// same content.
     ///
     /// A node without credentials within their time writes nothing. A record whose write was
     /// not confirmed is not kept to be written afterwards.
     pub async fn put(&self, link: &Link<'_>, bucket: &str, name: &str, body: Bytes) -> bool {
+        self.put_dated(link, bucket, name, body, u64::MAX).await
+    }
+
+    /// Writes one record as [`Store::put`] does, and builds no request of that write at a
+    /// node time after `latest_ms`: the date of every request that carries the record is
+    /// `latest_ms` at the latest. A write the node could not send by then is not confirmed.
+    pub async fn put_dated(
+        &self,
+        link: &Link<'_>,
+        bucket: &str,
+        name: &str,
+        body: Bytes,
+        latest_ms: u64,
+    ) -> bool {
         self.writes.fetch_add(1, Ordering::Relaxed);
         let confirmed = match (self.target.get(), self.credentials(link.clock.now_ms())) {
             (Some(target), Some(credentials)) => {
-                let build =
-                    |now_ms: u64| put_request(target, &credentials, bucket, name, &body, now_ms);
+                let build = |now_ms: u64| match now_ms > latest_ms {
+                    true => None,
+                    false => put_request(target, &credentials, bucket, name, &body, now_ms),
+                };
                 self.confirmed(link, target, &build, WRITE_RESPONSE_BYTES)
                     .await
                     .is_some()
@@ -662,6 +739,35 @@ impl Store {
             self.write_failures.fetch_add(1, Ordering::Relaxed);
         }
         confirmed
+    }
+
+    /// Reads which version of the object `name` in `bucket` is the latest one, with
+    /// HeadObject: the one request of the node that reads an object and not a list of names.
+    /// The node reads no content with it.
+    ///
+    /// The answer says which version the store held as the latest one when it answered, and
+    /// nothing else: whoever can write to the bucket can add a version and can cover the
+    /// object with a delete marker. A node therefore learns no setting from it. It compares
+    /// the id with the one it read before ([`read_behind_marker`]).
+    pub async fn marker(&self, link: &Link<'_>, bucket: &str, name: &str) -> MarkerRead {
+        self.marker_reads.fetch_add(1, Ordering::Relaxed);
+        let (Some(target), Some(credentials)) =
+            (self.target.get(), self.credentials(link.clock.now_ms()))
+        else {
+            return MarkerRead::Unread;
+        };
+        let build = |now_ms: u64| head_request(target, &credentials, bucket, name, now_ms);
+        match self
+            .answered(link, target, &build, WRITE_RESPONSE_BYTES)
+            .await
+        {
+            Ok(Answered {
+                version: Some(version),
+                ..
+            }) => MarkerRead::Version(Sha256::digest(version.as_bytes()).into()),
+            Ok(_) | Err(Failed::End) => MarkerRead::Absent,
+            Err(Failed::Repeat) => MarkerRead::Unread,
+        }
     }
 
     /// Reads the names in `bucket` that begin with `front`, from behind the name `front` and
@@ -803,6 +909,36 @@ fn put_request(
         .uri(path)
         .header(CONTENT_LENGTH, body.len());
     signed_request(builder, credentials, &headers, &authorization, body.clone())
+}
+
+/// The request that reads which version of the object `name` in `bucket` is the latest one.
+fn head_request(
+    target: &Target,
+    credentials: &Credentials,
+    bucket: &str,
+    name: &str,
+    now_ms: u64,
+) -> Option<Request<OnceBody>> {
+    let path = format!("/{bucket}/{}", uri_encoded(name, true));
+    let payload_sha256 = hex(&Sha256::digest(b""));
+    let amz_date = amz_date(now_ms);
+    let headers = [
+        ("host", target.host()),
+        ("x-amz-content-sha256", payload_sha256.clone()),
+        ("x-amz-date", amz_date.clone()),
+        ("x-amz-expected-bucket-owner", target.account.clone()),
+    ];
+    let authorization = credentials.authorization(
+        &target.region,
+        "HEAD",
+        &path,
+        "",
+        &headers,
+        &payload_sha256,
+        &amz_date,
+    );
+    let builder = Request::builder().method(Method::HEAD).uri(path);
+    signed_request(builder, credentials, &headers, &authorization, Bytes::new())
 }
 
 /// The request that reads one page of the names in `bucket` that begin with `front`.
@@ -1021,6 +1157,12 @@ impl Buckets {
         numbered: false,
     };
 
+    /// Neither bucket of a key.
+    pub const NEITHER: Buckets = Buckets {
+        hashed: false,
+        numbered: false,
+    };
+
     /// True for neither of the two.
     pub fn is_empty(&self) -> bool {
         !self.hashed && !self.numbered
@@ -1141,6 +1283,20 @@ pub async fn read_setting(
     name_key: &Secret<[u8; 32]>,
     from: Buckets,
 ) -> Option<SettingRead> {
+    list_settings(node, boot, key_id, name_key, from)
+        .await
+        .map(|(read, _)| read)
+}
+
+/// The reading of [`read_setting`], and beside it the names the hashed bucket of the key
+/// holds under the front of its setting records, as the store listed them.
+async fn list_settings(
+    node: &Node,
+    boot: &Boot,
+    key_id: &str,
+    name_key: &Secret<[u8; 32]>,
+    from: Buckets,
+) -> Option<(SettingRead, Vec<String>)> {
     let hashed_bucket = boot.binding.log.hashed_bucket_of(key_id);
     let numbered_bucket = boot.binding.log.numbered_bucket_of(key_id);
     let front = family_prefix(key_id, Family::Settings);
@@ -1183,13 +1339,310 @@ pub async fn read_setting(
     let hashed = whole(&hashed);
     let numbered = whole(&numbered);
     let both = hashed.iter().chain(numbered.iter()).map(String::as_str);
-    Some(SettingRead {
+    let read = SettingRead {
         records: setting_records(key_id, name_key, both),
         hashed: setting_records(key_id, name_key, hashed.iter().map(String::as_str)),
         numbered: setting_records(key_id, name_key, numbered.iter().map(String::as_str)),
         both: from.numbered,
         now_ms: node.now_ms(),
-    })
+    };
+    Some((read, hashed))
+}
+
+/// What a node read of the setting of a key before a use of its delegation or for a renew
+/// command: the setting, and what the delegation keeps of the change marker from then on.
+pub struct Observed {
+    /// The setting of the delegation of the key at the time of the reading, `None` for a key
+    /// without a setting record.
+    pub current: Option<Current>,
+    /// Whether the hashed bucket of the key states that setting by itself
+    /// ([`SettingRead::hashed_suffices`]).
+    pub hashed_suffices: bool,
+    /// The buckets of the key that hold no record of the setting that comes first
+    /// ([`SettingRead::lacking`]), when the node read both: neither for a key without a
+    /// setting record, and neither for a reading that did not list both buckets.
+    pub lacking: Buckets,
+    /// What the delegation of the key keeps of the change marker.
+    pub marker: Noted,
+    /// Whether the node listed the names of the setting records of the key for this reading.
+    /// False for a reading it answered from the record it kept with a version of the change
+    /// marker: that record says nothing of a setting a node without the marking rule recorded
+    /// since.
+    pub listed: bool,
+}
+
+impl Observed {
+    /// The delegation period of a setting read as `on`, `None` for every other reading.
+    pub fn on_days(&self) -> Option<u64> {
+        self.current
+            .filter(|current| current.setting.on)
+            .map(|current| u64::from(current.setting.days))
+    }
+
+    /// The reading of the names `read`, which keeps what the delegation holds of the change
+    /// marker as `marker` says.
+    fn of(read: &SettingRead, marker: Noted) -> Observed {
+        let current = read.current();
+        Observed {
+            current,
+            hashed_suffices: read.hashed_suffices(),
+            lacking: match top_setting(&read.records) {
+                Some(top) if read.both => read.lacking(&top),
+                _ => Buckets::NEITHER,
+            },
+            marker,
+            listed: true,
+        }
+    }
+}
+
+/// What a reading changes of the change marker a delegation keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Noted {
+    /// Nothing: the delegation keeps what it kept.
+    Same,
+    /// The node does not read the change marker of the key before this node time: the object
+    /// does not exist or cannot be read, or the names the node listed behind its latest
+    /// version do not let the node keep that version.
+    Absent { until_ms: u64 },
+    /// The node listed the names of the setting records of the key behind this version of the
+    /// change marker and keeps it: `top` is the record that states the setting that comes
+    /// first, with the latest time of the records of that setting, and `None` for a key
+    /// without a setting record.
+    Version {
+        version: [u8; 32],
+        top: Option<SettingRecord>,
+    },
+}
+
+/// Reads the setting of the delegation of `key_id` for a delegation whose device stated that
+/// every node of its account marks a change of a setting ([`crate::state::Delegation`]): the
+/// node reads the latest version of the change marker of the key and, when it is the version
+/// the delegation keeps, answers from the names it listed behind that version. `None` when the
+/// node had to list the names and could not read them to their end.
+///
+/// `kept` is what the delegation keeps of the change marker, and `from` the buckets a reading
+/// that does not go by the change marker lists ([`read_setting`]).
+///
+/// The reading by the change marker:
+///
+/// 1. `HEAD` of the change marker in the hashed bucket. The node reads it before every use of
+///    the delegation, as it lists the names before every use of a delegation without this
+///    statement: it keeps no answer of the store between two uses.
+/// 2. The store names a version, the delegation keeps that version, and the node time is
+///    before the time the delegation keeps it until: the setting is the one of the kept
+///    record, judged at the node time of this reading, so a setting `on` whose record passed
+///    364 days is `off` here as well.
+/// 3. The store names another version, or the delegation keeps none: once the store answered,
+///    the node lists the names of the setting records in both buckets and the names of the
+///    notices in the hashed bucket. It keeps the version of step 1 when it read all three to
+///    their end, the hashed bucket states the setting by itself, each bucket holds a record of
+///    the setting that comes first, and no notice waits for its record ([`notices_wait`]).
+///    Otherwise it keeps none and does not read the change marker again for
+///    [`MARKER_RETRY_MS`].
+/// 4. The store names no version (the object does not exist, a delete marker covers it, or
+///    the node may not read it): the node lists the names as a delegation without the
+///    statement does, and does not read the change marker again for [`MARKER_RETRY_MS`].
+///
+/// Why step 2 misses no setting a node of the marking rule 1 answered `ok` for. Such a node
+/// writes, in this order and each only after the store confirmed the one before, the notice of
+/// the record, a version of the change marker, and the record. A version of the change marker
+/// is kept in compliance mode for 365 days like a record, and the bucket cannot stop keeping
+/// versions, so once that version is stored every later `HEAD` names it or a version stored
+/// after it: whoever can write to the bucket can add versions and delete those it added, and
+/// cannot make a version stored before it the latest again. A delete marker on the object
+/// leaves no version for `HEAD` to name. So a `HEAD` that begins after the record was stored
+/// names either a version the delegation does not keep, or a version it kept in step 3 behind
+/// the version of that record. In the second case the lists of step 3 began after the notice
+/// was stored and held it: the node kept the version only because the list of the hashed
+/// bucket held the record as well, or because the notice was older than
+/// [`NOTICE_PENDING_MS`], and a record its node took as written is in a list sent that long
+/// after the time in its name ([`notices_wait`]). A set command or an off command that finds
+/// its setting recorded writes a version of the change marker behind its reading and no
+/// record: a version kept behind that one was kept by lists that began after that reading,
+/// and they hold the records that reading found.
+///
+/// A kept version is used until the deadline the delegation had when the node kept it, which
+/// is 30 days later at the most. Until then the node does not read a record a node of a
+/// release without the marking rule wrote: such a node adds no version to the change marker.
+/// That is as long as a node that lists the hashed bucket alone goes without reading a
+/// record such a release wrote to the numbered bucket alone when no renew command reaches
+/// it, and a device that confirms a change by the answer of a node of the marking rule
+/// alone does not depend on it.
+pub async fn read_behind_marker(
+    node: &Node,
+    boot: &Boot,
+    key_id: &str,
+    name_key: &Secret<[u8; 32]>,
+    kept: &ChangeMarker,
+    from: Buckets,
+) -> Option<Observed> {
+    let now_ms = node.now_ms();
+    if let ChangeMarker::Absent { until_ms } = kept {
+        if now_ms < *until_ms {
+            return read_listed(node, boot, key_id, name_key, from, Noted::Same).await;
+        }
+    }
+    let later = Noted::Absent {
+        until_ms: now_ms.saturating_add(MARKER_RETRY_MS),
+    };
+    let link = link(node);
+    let hashed_bucket = boot.binding.log.hashed_bucket_of(key_id);
+    // 1
+    let version = match node
+        .store
+        .marker(&link, &hashed_bucket, &marker_name(key_id))
+        .await
+    {
+        MarkerRead::Version(version) => version,
+        // 4
+        MarkerRead::Absent => {
+            return read_listed(node, boot, key_id, name_key, from, later).await;
+        }
+        MarkerRead::Unread => {
+            return read_listed(node, boot, key_id, name_key, from, Noted::Same).await;
+        }
+    };
+    // 2
+    if let ChangeMarker::Version {
+        version: held,
+        top,
+        until_ms,
+    } = *kept
+    {
+        let now_ms = node.now_ms();
+        if held == version && now_ms < until_ms {
+            node.store.marker_hits.fetch_add(1, Ordering::Relaxed);
+            return Some(Observed {
+                current: top.and_then(|top| current_setting(&[top], now_ms)),
+                hashed_suffices: true,
+                lacking: Buckets::NEITHER,
+                marker: Noted::Same,
+                listed: false,
+            });
+        }
+    }
+    // 3: both lists begin after the store named the version.
+    let began_ms = node.now_ms();
+    let (settings, waiting) = tokio::join!(
+        list_settings(node, boot, key_id, name_key, Buckets::BOTH),
+        notices_wait(node, boot, key_id, name_key, began_ms),
+    );
+    let (read, hashed_names) = settings?;
+    let top = top_setting(&read.records);
+    let stated = match top {
+        Some(top) => read.hashed_suffices() && read.lacking(&top).is_empty(),
+        None => true,
+    };
+    let announced = waiting.is_some_and(|notices| {
+        notices
+            .iter()
+            .all(|notice| hashed_names.iter().any(|name| name == notice))
+    });
+    let marker = match stated && announced {
+        true => Noted::Version {
+            version,
+            top: top.and_then(|top| {
+                read.records
+                    .iter()
+                    .filter(|record| record.setting == top)
+                    .max_by_key(|record| record.time_ms)
+                    .copied()
+            }),
+        },
+        false => later,
+    };
+    Some(Observed::of(&read, marker))
+}
+
+/// The reading of [`read_setting`] as what a use of a delegation reads, with what the
+/// delegation keeps of the change marker from then on.
+async fn read_listed(
+    node: &Node,
+    boot: &Boot,
+    key_id: &str,
+    name_key: &Secret<[u8; 32]>,
+    from: Buckets,
+    marker: Noted,
+) -> Option<Observed> {
+    read_setting(node, boot, key_id, name_key, from)
+        .await
+        .map(|read| Observed::of(&read, marker))
+}
+
+/// The reading of a delegation whose device made no statement about the other nodes of its
+/// account: the names of the setting records in the buckets `from`, as [`read_setting`] reads
+/// them. The delegation keeps nothing of the change marker.
+pub async fn read_names_alone(
+    node: &Node,
+    boot: &Boot,
+    key_id: &str,
+    name_key: &Secret<[u8; 32]>,
+    from: Buckets,
+) -> Option<Observed> {
+    read_listed(node, boot, key_id, name_key, from, Noted::Same).await
+}
+
+/// The names of the setting records of the key whose notices the hashed bucket holds and that
+/// may still be on their way to the store: every notice whose name carries the tag of the key
+/// and whose record was named less than [`NOTICE_PENDING_MS`] before `began_ms`, the node time
+/// before this reading was sent. `None` when the names of the notices could not be read to
+/// the end of that range.
+///
+/// Why an older notice waits for no record a node took as written. The node that wrote the
+/// notice dates no request that carries its record to the hashed bucket more than
+/// [`NOTICE_WRITE_MS`] after the time in the name of the record, and it takes the record as
+/// written only when the store answered within the ten seconds of that write. Amazon S3 takes
+/// a request only while its own clock is within 15 minutes of the date of the request. So a
+/// record its node took as written was stored no later than 16 minutes and 10 seconds after
+/// the time in its name, by the clock of the store. The same rule holds for the requests of
+/// the lists of this reading, which this node dates `began_ms` or later: the store answered
+/// them no earlier than 15 minutes before `began_ms`, by its clock. A record whose name is
+/// older than [`NOTICE_PENDING_MS`] by the clock of this node, and that its node took as
+/// written, was therefore stored before the store answered the list of the setting records,
+/// and that list holds it. Neither clock of a node has to be right for this: both are held
+/// against the clock of the store.
+///
+/// A record its node did not take as written may be stored later than that, when whoever
+/// carries the bytes of the node holds them back. No command answered `ok` for such a record:
+/// the node that sent it failed the command, and a device does not take the setting as
+/// confirmed ([`write_setting`]).
+///
+/// The tag in the name of a notice is the tag of the setting record it announces: an object
+/// whose name carries no tag of the key is the notice of no record, whoever wrote it.
+async fn notices_wait(
+    node: &Node,
+    boot: &Boot,
+    key_id: &str,
+    name_key: &Secret<[u8; 32]>,
+    began_ms: u64,
+) -> Option<Vec<String>> {
+    let since_ms = began_ms.saturating_sub(NOTICE_PENDING_MS);
+    let bounds = Bounds {
+        pages: SETTING_PAGES,
+        names: usize::MAX,
+        bytes: usize::MAX,
+        // The names begin with the notice that was named last: the range ends at the first
+        // name older than `since_ms`.
+        outside: &|tail| is_past_until(tail, since_ms),
+        keep: &|_| true,
+    };
+    let bucket = boot.binding.log.hashed_bucket_of(key_id);
+    let read = node
+        .store
+        .names(&link(node), &bucket, &notice_prefix(key_id), "", &bounds)
+        .await?;
+    if !read.complete {
+        return None;
+    }
+    let front = family_prefix(key_id, Family::Settings);
+    Some(
+        read.names
+            .iter()
+            .filter(|tail| read_notice_tail(key_id, name_key, tail).is_some())
+            .map(|tail| format!("{front}{tail}"))
+            .collect(),
+    )
 }
 
 /// Reads the names of one family of the key `key_id` for a device, from behind the name with
@@ -1269,9 +1722,19 @@ fn setting_record(
     Some((name, Bytes::from(body)))
 }
 
+/// Writes a new version of the change marker of the key to its hashed bucket and returns
+/// whether the store confirmed it. The object has no content: what a reader takes of it is
+/// the id of its latest version ([`read_behind_marker`]).
+pub async fn mark(node: &Node, boot: &Boot, key_id: &str) -> bool {
+    let bucket = boot.binding.log.hashed_bucket_of(key_id);
+    node.store
+        .put(&link(node), &bucket, &marker_name(key_id), Bytes::new())
+        .await
+}
+
 /// Writes the record that states `setting` for the key to the buckets `to`, as one object of
-/// one name and one content, and returns whether the store confirmed every write. `cause` is
-/// `set`, `off` or `renew`.
+/// one name and one content, behind a new version of the change marker of the key, and returns
+/// whether the store confirmed every write. `cause` is `set`, `off` or `renew`.
 ///
 /// A record a command makes is written to both buckets of the key: a node of a release that
 /// reads the numbered bucket alone reads it there, and a reader of the hashed bucket alone
@@ -1281,6 +1744,17 @@ fn setting_record(
 /// one of the two buckets did not confirm is no record the command wrote: the command fails,
 /// and the device sends it again. A command that finds the setting of a key stated in one
 /// bucket only writes one more record of it to the other ([`SettingRead::lacking`]).
+///
+/// The marking rule 1 (`credential_enclave_protocol::MARK`). Before the record goes to the
+/// hashed bucket, the node writes the notice of the record and then a new version of the
+/// change marker to that bucket, each only after the store confirmed the one before, and no
+/// request that carries the record to the hashed bucket is dated more than
+/// [`NOTICE_WRITE_MS`] after the time in the name of the record ([`Store::put_dated`]). A
+/// node that reads the change marker instead of the names ([`read_behind_marker`]) relies on
+/// this order and on this limit. A call with `to` that names no hashed bucket (the numbered
+/// bucket alone, or neither) writes the new version of the change marker and no notice: the
+/// command that calls it answers `ok` for a setting another node recorded, and a node that
+/// reads the change marker lists the names again behind this version.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_setting(
     node: &Node,
@@ -1292,13 +1766,34 @@ pub async fn write_setting(
     cause: &str,
     to: Buckets,
 ) -> bool {
+    if !to.hashed {
+        if !mark(node, boot, key_id).await {
+            return false;
+        }
+        if !to.numbered {
+            return true;
+        }
+    }
     let Some((name, body)) = setting_record(node, key_id, name_key, log_pk, setting, cause) else {
         return false;
     };
     let link = link(node);
     if to.hashed {
         let bucket = boot.binding.log.hashed_bucket_of(key_id);
-        if !node.store.put(&link, &bucket, &name, body.clone()).await {
+        let (Some(notice), Some(named_ms)) = (
+            notice_name(key_id, &name),
+            name_tail(key_id, Family::Settings, &name).and_then(tail_time_ms),
+        ) else {
+            return false;
+        };
+        let latest_ms = named_ms.saturating_add(NOTICE_WRITE_MS);
+        if !node.store.put(&link, &bucket, &notice, Bytes::new()).await
+            || !mark(node, boot, key_id).await
+            || !node
+                .store
+                .put_dated(&link, &bucket, &name, body.clone(), latest_ms)
+                .await
+        {
             return false;
         }
     }

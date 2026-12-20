@@ -4,7 +4,7 @@
 //! | Kept | Until |
 //! | --- | --- |
 //! | The keys of the node, its binding and its attestation document | the node ends |
-//! | Delegations, one per `key_id`, with the one-time values left with them | the deadline passed, an off command, a setting read as not `on` |
+//! | Delegations, one per `key_id`, with the one-time values left with them and with what the node keeps of the change marker of the key | the deadline passed, an off command, a setting read as not `on` |
 //! | Challenges the node issued | used by a command, or 300 seconds after they were issued |
 //! | Authorizations in progress | used by the call that completes them, 600 seconds after they began, or the delegation of their `key_id` is gone |
 //! | Refresh responses, signed-in IMAP connections | the times of `crate::api::refresh` and `crate::mail_sessions` |
@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use credential_enclave_protocol::assignment::assign;
 use credential_enclave_protocol::binding::{Binding, Env, LogStore, Role};
 use credential_enclave_protocol::definitions::{hidden_name, Definitions};
+use credential_enclave_protocol::log::SettingRecord;
 use credential_enclave_protocol::release::Trust;
 use credential_enclave_protocol::secret::{NodeKeys, Secret};
 use credential_enclave_protocol::vault::HeldOneTime;
@@ -36,7 +37,7 @@ use crate::limits::{Limits, Memory, ACCOUNT_DELEGATIONS, KEY_AUTHORIZATIONS};
 use crate::mail_sessions::MailSessions;
 use crate::oauth::{PkceVerifier, ProviderError};
 use crate::platform::{PlatformError, SharedPlatform};
-use crate::store::Store;
+use crate::store::{Noted, Store};
 use crate::vault::one_time::{Held, TRANSFER_WEIGHT};
 
 /// How long a node remembers a challenge it issued: 300 seconds. The operator domain cannot
@@ -70,6 +71,27 @@ pub fn lock<T>(lock: &NodeLock<T>) -> MutexGuard<'_, T> {
     lock.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What a delegation keeps of the change marker of its key (`crate::store::read_behind_marker`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChangeMarker {
+    /// Nothing: the node did not read the change marker for this delegation, or what it kept
+    /// was dropped.
+    #[default]
+    Unread,
+    /// The node does not read the change marker of the key before this node time.
+    Absent { until_ms: u64 },
+    /// The version of the change marker behind which the node listed the names of the setting
+    /// records of the key: the SHA-256 of its id, the record that states the setting that
+    /// comes first with the latest time of the records of that setting (`None` for a key
+    /// without a setting record), and the node time until which the node answers from it:
+    /// the deadline the delegation had when the node kept the version.
+    Version {
+        version: [u8; 32],
+        top: Option<SettingRecord>,
+        until_ms: u64,
+    },
+}
+
 /// One delegation: the user key a device handed to this node for a time.
 pub struct Delegation {
     pub user_id: String,
@@ -89,6 +111,17 @@ pub struct Delegation {
     /// bucket. A call reads the hashed bucket alone from then on: every node writes a setting
     /// record to the hashed bucket, so no later record is in the numbered bucket alone.
     pub hashed_alone: bool,
+    /// What the last renew command or set command of the device stated of the other nodes of
+    /// the account: every node the backend named for that command passed the verification of
+    /// the device with a binding that states a marking rule. Only then does the node read the
+    /// change marker of the key in the place of the names of its setting records: a node
+    /// without the marking rule that records a setting adds no version to the change marker.
+    /// False for a delegation a transfer brought, and from the moment this node hands the
+    /// delegation to a node whose binding states no marking rule.
+    pub peers_mark: bool,
+    /// What the node keeps of the change marker of the key. `Unread` while `peers_mark` is
+    /// false.
+    pub marker: ChangeMarker,
     /// The one-time values left with the delegation.
     pub one_time: Vec<Held>,
 }
@@ -105,6 +138,10 @@ pub struct View {
     /// Whether a call reads the setting of the key from its hashed bucket alone
     /// ([`Delegation::hashed_alone`]).
     pub hashed_alone: bool,
+    /// [`Delegation::peers_mark`].
+    pub peers_mark: bool,
+    /// [`Delegation::marker`].
+    pub marker: ChangeMarker,
 }
 
 /// The values of a delegation a command or a transfer brings.
@@ -116,6 +153,8 @@ pub struct Incoming {
     pub name_key: Secret<[u8; 32]>,
     pub deadline_ms: u64,
     pub period_days: u64,
+    /// [`Delegation::peers_mark`]: what the command stated, and false for a transfer.
+    pub peers_mark: bool,
 }
 
 /// A delegation as it leaves in a transfer.
@@ -243,6 +282,8 @@ impl DelegationTable {
                 period_days: incoming.period_days,
                 instance: self.instances,
                 hashed_alone: false,
+                peers_mark: incoming.peers_mark,
+                marker: ChangeMarker::Unread,
                 one_time: Vec::new(),
             },
         );
@@ -274,7 +315,59 @@ impl Delegations {
             name_key: delegation.name_key.clone(),
             instance: delegation.instance,
             hashed_alone: delegation.hashed_alone,
+            peers_mark: delegation.peers_mark,
+            marker: delegation.marker,
         })
+    }
+
+    /// What the delegation of the key `sign_pk` keeps of the change marker of `key_id`, for a
+    /// renew command of that key: `Unread` when the node holds no such delegation or the
+    /// delegation it holds is one without the statement of the device.
+    pub fn marker_of(&self, key_id: &str, sign_pk: &[u8; 32], now_ms: u64) -> ChangeMarker {
+        let mut table = lock(&self.0);
+        table.expire(key_id, now_ms);
+        table
+            .by_key
+            .get(key_id)
+            .filter(|delegation| delegation.sign_pk == *sign_pk && delegation.peers_mark)
+            .map_or(ChangeMarker::Unread, |delegation| delegation.marker)
+    }
+
+    /// Takes what a reading changed of the change marker into the delegation of the key
+    /// `sign_pk`. A version is kept until the deadline the delegation has now, and only by a
+    /// delegation whose device stated that the other nodes of its account mark a change: a
+    /// command without that statement, or a transfer to a node without the marking rule, may
+    /// have come between the reading and this call.
+    pub fn note_marker(&self, key_id: &str, sign_pk: &[u8; 32], noted: Noted) {
+        let mut table = lock(&self.0);
+        let Some(delegation) = table
+            .by_key
+            .get_mut(key_id)
+            .filter(|delegation| delegation.sign_pk == *sign_pk && delegation.peers_mark)
+        else {
+            return;
+        };
+        match noted {
+            Noted::Same => {}
+            Noted::Absent { until_ms } => delegation.marker = ChangeMarker::Absent { until_ms },
+            Noted::Version { version, top } => {
+                delegation.marker = ChangeMarker::Version {
+                    version,
+                    top,
+                    until_ms: delegation.deadline_ms,
+                }
+            }
+        }
+    }
+
+    /// Notes that a node whose binding states no marking rule takes the delegation of
+    /// `key_id` from this node: this node lists the names of the setting records of the key
+    /// before every use again, until a command of the device states otherwise.
+    pub fn unmark(&self, key_id: &str) {
+        if let Some(delegation) = lock(&self.0).by_key.get_mut(key_id) {
+            delegation.peers_mark = false;
+            delegation.marker = ChangeMarker::Unread;
+        }
     }
 
     /// Notes that the hashed bucket of `key_id` states the setting of the key by itself: this
@@ -318,6 +411,10 @@ impl Delegations {
                     delegation.name_key = incoming.name_key;
                     delegation.deadline_ms = incoming.deadline_ms;
                     delegation.period_days = incoming.period_days;
+                    delegation.peers_mark = incoming.peers_mark;
+                    if !incoming.peers_mark {
+                        delegation.marker = ChangeMarker::Unread;
+                    }
                 }
                 Ok(false)
             }
@@ -541,6 +638,10 @@ impl Delegations {
                     delegation.user_id = incoming.user_id;
                     delegation.deadline_ms = incoming.deadline_ms;
                     delegation.period_days = incoming.period_days;
+                    // The transfer brought the values of a command this node did not
+                    // receive: what that command stated of the other nodes is not known here.
+                    delegation.peers_mark = false;
+                    delegation.marker = ChangeMarker::Unread;
                 }
                 Taken::Changed
             }

@@ -332,12 +332,16 @@ test("the setting is changed on the access log screen, and the screen follows wh
   assert.equal(world.received("off").length, 3);
   assert.equal(device.kept("delegation." + keys.keyId).setting.state, "off");
   assert.equal(await failureOf(act(device, "set_days", { days: 5 })), "invalid_state");
-  // Turning on again with the period the screen shows.
+  // Turning on again with the period the screen shows. The three nodes took the off command one
+  // after another: the first recorded the first off of the key, with a generation of the upper
+  // half (2^52 and half the first_gen), and the two after it an off of the next generation each.
+  const firstOff = 2 ** 52 + Math.floor(world.received("off")[0].command.first_gen / 2);
   await act(device, "set_delegation", { enabled: true });
   assert.deepEqual(screen.values.setting, { state: "on", days: 3 });
-  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(44, "on", 3));
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstOff + 3, "on", 3));
   await world.clock.advance(0);
-  // The rows of the setting records are read anew after an operation.
+  // The rows of the setting records are read anew after an operation. The three generations of
+  // off of the one turning off are one row.
   assert.deepEqual(rowsOf(screen).map((row) => row.kind), ["access_on", "access_off", "access_on", "access_on"]);
   assert.equal(screen.values.setting_read, true);
   // On such a build no procedure changes the setting: an ordinary screen cannot turn the delegation on.
