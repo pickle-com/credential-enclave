@@ -187,6 +187,25 @@ A guarantee can be checked only when its end is stated. This is where this one e
   using the key until it lists the setting records of both buckets again. That is, at the
   latest, the deadline its delegation had when it last listed them: 30 days at the most. Every
   such use is in the credential log.
+- **A shorter period, after a turning on that was made twice.** A turning on from a screen that
+  showed no setting gets a generation its device made at random. The connection of a node to the
+  log store passes through the operator domain, so the operator can hold the write of a record
+  back and let it reach the log store later. When two such commands of one key carry different
+  numbers and the record of one arrives after the `on` of the other was recorded, the record
+  that arrived becomes the setting if its number is above the generation of the setting at that
+  time. A shorter period the user set in between, or a shorter period the other command had set,
+  then gives way to the period of that record, without an act of the user at that time. A device
+  that runs the secure program of version 111 or later keeps the number it made for a key and
+  carries it in every command of that kind it makes for the key while its clock is within 30
+  days of the time it made the number. So this does not happen between those commands, however
+  long a write is held: their records are of one generation, and of them the one with the
+  shorter period comes first. It can happen between the commands of two devices of an account,
+  with a command of a program before version 111, on a device on which the program no longer
+  finds the number it kept or whose clock moved 30 days or more away from the time it made the
+  number, and between a command a device made before the 30 days of a number ended and one it
+  made after. The record that arrived is a row of the access log, the protected screen shows the
+  setting, and the user can shorten the period again. A turning off that a node of the marking
+  rule confirmed is not undone this way ([docs/protocol.md](docs/protocol.md)).
 - **Being visible is not being seen.** What the operator does shows in the tags of this
   repository and the public ledger, in the user's credential log, or, when the operator starts
   an authorization of its own at a provider, in the user's browser: the structure guarantees

@@ -352,6 +352,30 @@ generation after the setting it names, or a `first_gen` below 2^52, and within o
 `off` comes first already, gives an `off` the generation after the setting that comes first,
 and the first `off` of a key the `first_gen` of its command.
 
+The `first_gen` of a command is a number its device made at random. A device repeats a `set`
+command that names no setting: its user presses turning on once more after a change no node
+confirmed. The connection of a node to the log store passes through the operator domain, which
+can hold the write of a record back and let it reach the log store later (a node takes a command
+within 300 seconds of its challenge and dates no request that carries a record more than 60
+seconds after it named the record, and Amazon S3 takes a request while its clock is within 15
+minutes of that date). So a device that runs the secure program of version 111 or later keeps
+the `first_gen` it made for a key, and carries it in every `set` command of that key that names
+no setting while its clock is within 30 days of the time it made the number. After that it makes
+another. The records of the commands that carry one number are of one generation, and the one
+that arrives late lengthens no period the user set in between, however long its write was held:
+a period set on a screen that showed the `on` of either record is of the generation after it,
+and of two records of `on` of one generation the shorter period comes first. A number is not
+carried for longer, so that a first `on` does not get a generation the key had before its
+records were deleted at the end of their retention. Two such commands of one key carry different
+numbers when two devices made them, when a program before version 111 made one of them, when the
+program no longer finds the number it kept on the device, when the clock of the device moved 30
+days or more away from the time it made the number, and when the 30 days of a number ended
+between them. Then the record of the one that was held back, when its number is above the
+generation of the setting at the time it arrives, comes before that setting: before a shorter
+period the user set on the screen of the other command, and before a shorter period the other
+command had set. The period is then the one the command of that record set
+([README](../README.md#what-it-does-not-guarantee)).
+
 A `renew` and a `set` command can carry one more key, as their last: `"peers_mark":true`. With
 it the device states that every node the backend named for that command passed its
 verification, and that the binding of each states a marking rule. A node reads the setting of a
