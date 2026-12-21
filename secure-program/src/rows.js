@@ -336,7 +336,11 @@ function eventRows(record, events) {
  *  so one setting is one row for as long as it lasts. An off that follows an off, in the order of
  *  the generations of the records given, is no item of its own: a node records an off of a new
  *  generation for every off command it takes, also where off came first already, so one turning
- *  off can leave several generations of off. The delegation went off at the earliest of them. */
+ *  off can leave several generations of off. The delegation went off at the earliest of them.
+ *  An on of the generation after an on of the same period is no item of its own either: the
+ *  first turning on of a key leaves the same on in two generations (firstOn in delegation.js),
+ *  and so does a change that sets the period the key has. The delegation is on for that period
+ *  since the earlier of the two. */
 function settingRows(records) {
   const groups = new Map();
   for (const record of records) {
@@ -349,15 +353,27 @@ function settingRows(records) {
     return a.gen !== b.gen ? a.gen - b.gen : a.state === b.state ? 0 : a.state === "off" ? 1 : -1;
   });
   const items = [];
+  // The item of each on, by its generation and its period.
+  const ons = new Map();
   let off = null;
   for (const record of ordered) {
     if (record.state === "off" && off !== null) {
       if (record.time_ms < off.time_ms) off.time_ms = record.time_ms;
       continue;
     }
+    if (record.state === "on") {
+      off = null;
+      const before = ons.get(String(record.gen - 1) + "." + String(record.days));
+      if (before !== undefined) {
+        if (record.time_ms < before.time_ms) before.time_ms = record.time_ms;
+        ons.set(String(record.gen) + "." + String(record.days), before);
+        continue;
+      }
+    }
     const item = newItem(record.tail, record.time_ms, record.state === "on" ? "access_on" : "access_off");
     item.detail = record.state === "on" ? String(record.days) : "";
     items.push(item);
+    if (record.state === "on") ons.set(String(record.gen) + "." + String(record.days), item);
     off = record.state === "off" ? item : null;
   }
   items.sort(function (a, b) { return b.time_ms - a.time_ms; });

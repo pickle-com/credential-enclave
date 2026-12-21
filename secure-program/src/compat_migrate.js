@@ -168,17 +168,26 @@ async function compatMigrate(key, timeMs) {
   return null;
 }
 
-/** A device that never kept a setting of the key the account uses read setting records of it:
- *  another device of the account moved what the user set before the rebuild. A turning off, or a
- *  shorter period, that this device knows from its own ledger may not have reached the shared
- *  ledger when that device moved, and the move then left the user key at the nodes for longer
- *  than the user set. This device moves the setting that way, once: an off command when the
- *  ledgers say off, and a set command that shows the setting read and sets the shorter period
- *  when the user had set one. It never turns a delegation on and never sets a longer period.
+/** A device that never kept a setting of the key the account uses read setting records of it.
+ *  Where every one of them is the on of one gen, the program takes that on for the move of what
+ *  the user set before the rebuild, made by another device of the account: the move turns a
+ *  delegation on with one set command that shows no setting, which leaves the on of one gen, and
+ *  a first turning on the user presses with this program leaves the on of two (firstOn in
+ *  delegation.js). A turning off, or a shorter period, that this device knows from its own ledger
+ *  may not have reached the shared ledger when that device moved, and the move then left the user
+ *  key at the nodes for longer than the user set. This device moves the setting that way, once:
+ *  an off command when the ledgers say off, and a set command that shows the setting read and
+ *  sets the shorter period when the user had set one. It never turns a delegation on and never
+ *  sets a longer period.
  *
- *  It does so only while every setting record of the key is the on of one gen (no one changed
- *  the setting since the move) and the time of the node (timeMs) is not after MIGRATE_UNTIL_MS:
- *  an old ledger must not undo what the user set in the rebuilt structure.
+ *  It does so only while every setting record of the key is the on of one gen and the time of
+ *  the node (timeMs) is not after MIGRATE_UNTIL_MS. The ledger a device keeps is compared with
+ *  no key, and the on of one gen is not only what the move leaves. A key the user turned on with
+ *  a program before version 111 holds it until its setting changes again, and so does a key
+ *  whose first turning on got no second record: no answer confirmed the first command, or no
+ *  node recorded the second. On such a key this device moves the off or the shorter period of
+ *  its ledger as well, and so does a device that reads the records between the two records of a
+ *  first turning on.
  *
  *  Returns "none" when there is nothing to move (the caller follows the setting read), "followed"
  *  when a command was answered and the answer was followed, and "pending" when the shared ledger

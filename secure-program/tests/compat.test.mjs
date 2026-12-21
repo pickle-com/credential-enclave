@@ -71,9 +71,12 @@ test("create_key registers the key, makes its item under the name of its key_id 
   assert.deepEqual(made, { key_state: "present", key_id: keys.keyId, delegation: "on" });
   assert.equal(world.account("user-1").keyId, keys.keyId);
   assert.deepEqual(Object.keys(device.keyItems()), ["k." + keys.keyId]);
+  // The first set command shows no setting; the second shows the on the first one set.
   const sets = world.received("set");
-  assert.equal(sets.length, 3);
-  assert.ok(sets.every((entry) => entry.command.seen === null && entry.command.days === 30));
+  assert.equal(sets.length, 6);
+  assert.ok(sets.every((entry) => entry.command.days === 30));
+  assert.ok(sets.slice(0, 3).every((entry) => entry.command.seen === null));
+  for (const entry of sets.slice(3)) assert.deepEqual(entry.command.seen, { gen: sets[0].command.first_gen, state: "on", days: 30 });
   assert.equal(device.state.key_state, "present");
   assert.equal(device.state.grant.state, "active");
   assert.ok(device.state.grant.not_after_ms > world.clock.now);

@@ -406,58 +406,51 @@ function nodeKeys(keys) {
   return { keyId: keys.keyId, nameKey: keys.nameKey, logPk: keys.logPk };
 }
 
-test("the off of a ledger in the store of a device is moved onto a key whose only setting record is the on of the key screen", async () => {
-  const world = new World();
-  const first = await keyScreenUser(world);
+/** The key screen turned the delegation of a key on (keyScreenUser), and the app of another device
+ *  of the account, whose store holds a ledger of before the rebuild, came to the screen. The on
+ *  of the key screen is the on of two generations, so that device takes it for no move of
+ *  another device: it sends neither an off command nor a set command, the setting stays the one
+ *  the user set, the three nodes hold the delegation, and the turning on is one row of the access
+ *  log. */
+async function keyScreenOnStays(world, first, other) {
   const on = keptSetting(first.device, first.keys).setting;
   assert.deepEqual({ state: on.state, days: on.days }, { state: "on", days: 30 });
-  assert.equal(world.received("set").length, 3);
-  assert.ok(world.settingRecords(nodeKeys(first.keys)).every((record) => record.gen === on.gen && record.state === "on"));
-  assert.ok(world.nodes.every((node) => node.delegations.has(first.keys.keyId)));
-  // The backend holds no shared ledger. The ledger in the store of the other device says off, and
-  // the program does not ask which key that ledger is of.
+  const generations = new Set(world.settingRecords(nodeKeys(first.keys)).map((record) => record.gen));
+  assert.deepEqual(Array.from(generations).sort((a, b) => a - b), [on.gen - 1, on.gen]);
+  assert.equal(world.received("set").length, 6);
+  // The backend holds no shared ledger, and the program does not ask which key the ledger in the
+  // store of the other device is of. No screen is opened on that device and no action is sent.
   assert.equal(world.earlier.ledgers.size, 0);
-  const other = ledgerHolder(world, first.keys, earlierLedger({ revoked_ms: 900 }));
-  // The app of that device comes to the screen; no screen is opened and no action is sent on it.
-  await other.event("start");
-  await world.clock.flush();
-  assert.equal(other.screens.length, 0);
-  assert.equal(world.received("off").length, 3);
-  assert.equal(world.received("set").length, 3);
-  assert.equal(world.currentSetting(nodeKeys(first.keys), world.clock.now).state, "off");
-  assert.ok(world.nodes.every((node) => !node.delegations.has(first.keys.keyId)));
-  assert.deepEqual(other.state.delegation, { state: "off", days: 30 });
-  // The device of the key screen follows that off at its next opening.
-  await world.clock.advance(11 * 60000);
-  await first.device.event("foreground");
-  assert.equal(keptSetting(first.device, first.keys).setting.state, "off");
-  assert.deepEqual(first.device.state.delegation, { state: "off", days: 30 });
-});
-
-test("the shorter period of a ledger in the store of a device is set on a key whose only setting record is the on of the key screen", async () => {
-  const world = new World();
-  const first = await keyScreenUser(world);
-  const on = keptSetting(first.device, first.keys).setting;
-  assert.deepEqual({ state: on.state, days: on.days }, { state: "on", days: 30 });
-  assert.equal(world.earlier.ledgers.size, 0);
-  const other = ledgerHolder(world, first.keys, earlierLedger({ ttl_days: 7, ttl_set_ms: 50 }));
   await other.event("start");
   await world.clock.flush();
   assert.equal(other.screens.length, 0);
   assert.equal(world.received("off").length, 0);
-  const sets = world.received("set").slice(3);
-  assert.equal(sets.length, 3);
-  for (const entry of sets) {
-    assert.deepEqual(entry.command.seen, on);
-    assert.equal(entry.command.days, 7);
-  }
+  assert.equal(world.received("set").length, 6);
   const now = world.currentSetting(nodeKeys(first.keys), world.clock.now);
-  assert.deepEqual({ gen: now.gen, state: now.state, days: now.days }, { gen: on.gen + 1, state: "on", days: 7 });
-  for (const node of world.nodes) assert.equal(node.delegations.get(first.keys.keyId).days, 7);
-  // The device of the key screen follows the 7 days at its next opening.
+  assert.deepEqual({ gen: now.gen, state: now.state, days: now.days }, on);
+  for (const node of world.nodes) assert.equal(node.delegations.get(first.keys.keyId).days, 30);
+  // The other device follows the records.
+  assert.deepEqual(keptSetting(other, first.keys).setting, on);
+  assert.deepEqual(other.state.delegation, { state: "on", days: 30 });
   await world.clock.advance(11 * 60000);
   await first.device.event("foreground");
-  assert.deepEqual(first.device.state.delegation, { state: "on", days: 7 });
+  assert.deepEqual(first.device.state.delegation, { state: "on", days: 30 });
+  await open(first.device, "open_access_log", {});
+  await world.clock.advance(0);
+  const rows = first.device.screen.values.days.reduce((all, day) => all.concat(day.rows), []);
+  assert.deepEqual(rows.map((row) => [row.kind, row.detail]), [["access_on", "30"]]);
+}
+
+test("the off of a ledger in the store of a device is not moved onto a key the key screen turned on", async () => {
+  const world = new World();
+  const first = await keyScreenUser(world);
+  await keyScreenOnStays(world, first, ledgerHolder(world, first.keys, earlierLedger({ revoked_ms: 900 })));
+});
+
+test("the shorter period of a ledger in the store of a device is not set on a key the key screen turned on", async () => {
+  const world = new World();
+  const first = await keyScreenUser(world);
+  await keyScreenOnStays(world, first, ledgerHolder(world, first.keys, earlierLedger({ ttl_days: 7, ttl_set_ms: 50 })));
 });
 
 test("a device that knows that the delegation is off revokes the delegations of the earlier pool at each opening", async () => {

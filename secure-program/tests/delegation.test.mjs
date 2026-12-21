@@ -116,7 +116,8 @@ test("turning off keeps the press before a command leaves and resends off until 
   const device = earlierKeyed(world, keys);
   await device.event("session_ready");
   await device.run("set_delegation", { enabled: true });
-  assert.equal(world.received("set").length, 3);
+  // The two set commands of a first turning on, to three nodes each.
+  assert.equal(world.received("set").length, 6);
   world.loseReplies = true;
   // The kept value says off_pending before a request for the command leaves the device.
   const keptAtRequest = [];
@@ -219,20 +220,183 @@ test("a first on a device repeats carries the first_gen of the one before, and i
   const firstGen = held[0].command.first_gen;
   const days = held[0].command.days;
   assert.deepEqual(device.kept("first_gen." + keys.keyId).gen, firstGen);
-  // The user presses on once more a minute later, and the nodes record it.
+  // The user presses on once more a minute later, and the nodes record it. The command that shows
+  // no setting carries the first_gen of the one before; the second command of the turning on
+  // shows the on it set.
   for (const node of world.nodes) node.writeDown = false;
   await world.clock.advance(60000);
   await device.run("set_delegation", { enabled: true });
-  assert.equal(world.received("set").length, 6);
-  assert.ok(world.received("set").every((entry) => entry.command.seen === null && entry.command.first_gen === firstGen));
-  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstGen, "on", days));
+  const sets = world.received("set");
+  assert.equal(sets.length, 9);
+  assert.ok(sets.slice(0, 6).every((entry) => entry.command.seen === null && entry.command.first_gen === firstGen));
+  for (const entry of sets.slice(6)) assert.deepEqual(entry.command.seen, setting(firstGen, "on", days));
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstGen + 1, "on", days));
   // A shorter period, set on the setting the device knows.
   await device.run("set_grant_days", { days: 7 });
-  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstGen + 1, "on", 7));
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstGen + 2, "on", 7));
   // The record of the first command reaches the log store now: its write was held back.
   world.putSetting(nodeKeys(keys), setting(firstGen, "on", days), held[0].at, "set");
   const current = world.currentSetting(nodeKeys(keys), world.clock.now);
-  assert.deepEqual(setting(current.gen, current.state, current.days), setting(firstGen + 1, "on", 7));
+  assert.deepEqual(setting(current.gen, current.state, current.days), setting(firstGen + 2, "on", 7));
+});
+
+/** The setting records of a key in the log store of the model, as [gen, state, days] in the order
+ *  of their generations. */
+function recorded(world, keys) {
+  return world.settingRecords(nodeKeys(keys)).map((record) => [record.gen, record.state, record.days])
+    .sort((a, b) => a[0] - b[0]);
+}
+
+/** Lets the commands requests of a world pass until the one of a number (1 for the first), and
+ *  runs act when that one arrives, before the nodes handle it. */
+function atCommandsRequest(world, number, act) {
+  let arrived = 0;
+  world.fault((request) => {
+    if (request.path !== "/api/secure/v4/commands") return false;
+    arrived += 1;
+    if (arrived === number) act();
+    return false;
+  }, {});
+}
+
+test("the first turning on of a key leaves the on of two generations", async () => {
+  const world = new World();
+  const { keys } = keyed(world);
+  const device = earlierKeyed(world, keys);
+  await device.event("session_ready");
+  const turned = await device.run("set_delegation", { enabled: true });
+  assert.equal(turned.grant.state, "active");
+  const sets = world.received("set");
+  assert.equal(sets.length, 6);
+  const firstGen = sets[0].command.first_gen;
+  const days = sets[0].command.days;
+  // The first command shows no setting. The second shows the on the first one set and sets the
+  // same period.
+  assert.ok(sets.slice(0, 3).every((entry) => entry.command.seen === null && entry.command.first_gen === firstGen));
+  for (const entry of sets.slice(3)) {
+    assert.deepEqual(entry.command.seen, setting(firstGen, "on", days));
+    assert.equal(entry.command.days, days);
+  }
+  assert.deepEqual(recorded(world, keys), [[firstGen, "on", days], [firstGen + 1, "on", days]]);
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstGen + 1, "on", days));
+  for (const node of world.nodes) assert.ok(node.delegations.has(keys.keyId));
+  // The list of the nodes of the second command was asked for before the first command left.
+  const paths = world.requests.map((request) => request.path).filter((path) => path === "/api/secure/v4/nodes" || path === "/api/secure/v4/commands");
+  assert.deepEqual(paths, ["/api/secure/v4/nodes", "/api/secure/v4/nodes", "/api/secure/v4/commands", "/api/secure/v4/commands"]);
+  // A turning on from a setting of off is one command: its screen showed a setting.
+  await device.run("set_delegation", { enabled: false });
+  const before = world.received("set").length;
+  await device.run("set_delegation", { enabled: true });
+  assert.equal(world.received("set").length, before + 3);
+});
+
+test("what the second command of a first turning on comes to changes nothing of the turning on", async () => {
+  // No node receives the second command: the turning on is confirmed, the key holds the on of one
+  // generation, and the program sends the command no more by itself.
+  {
+    const world = new World();
+    const { keys } = keyed(world);
+    const device = earlierKeyed(world, keys);
+    await device.event("session_ready");
+    atCommandsRequest(world, 2, () => { for (const node of world.nodes) node.down = true; });
+    const turned = await device.run("set_delegation", { enabled: true });
+    assert.equal(turned.grant.state, "active");
+    for (const node of world.nodes) node.down = false;
+    const sets = world.received("set");
+    assert.equal(sets.length, 3);
+    const first = setting(sets[0].command.first_gen, "on", sets[0].command.days);
+    assert.deepEqual(recorded(world, keys), [[first.gen, "on", first.days]]);
+    assert.deepEqual(device.kept("delegation." + keys.keyId).setting, first);
+    for (let round = 0; round < 2; round += 1) {
+      await world.clock.advance(11 * 60000);
+      await device.event("foreground");
+    }
+    assert.equal(world.received("set").length, 3);
+    assert.equal(world.received("renew").length, 6);
+    // The next change of the user leaves the second generation.
+    await device.run("set_grant_days", { days: 7 });
+    assert.deepEqual(recorded(world, keys), [[first.gen, "on", first.days], [first.gen + 1, "on", 7]]);
+  }
+  // The nodes record the second command and no answer reaches the device: the turning on is
+  // confirmed, and the device keeps the first on until a node states the second.
+  {
+    const world = new World();
+    const { keys } = keyed(world);
+    const device = earlierKeyed(world, keys);
+    await device.event("session_ready");
+    atCommandsRequest(world, 2, () => { world.loseReplies = true; });
+    const turned = await device.run("set_delegation", { enabled: true });
+    world.loseReplies = false;
+    assert.equal(turned.grant.state, "active");
+    const sets = world.received("set");
+    assert.equal(sets.length, 6);
+    const first = setting(sets[0].command.first_gen, "on", sets[0].command.days);
+    assert.deepEqual(recorded(world, keys), [[first.gen, "on", first.days], [first.gen + 1, "on", first.days]]);
+    assert.deepEqual(device.kept("delegation." + keys.keyId).setting, first);
+    // A change made from the on the device keeps: the nodes state that on, one generation on, and
+    // the command is made once more with it. The user is told of no change of another device.
+    const shorter = await device.run("set_grant_days", { days: 7 });
+    assert.equal(shorter.days, 7);
+    assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(first.gen + 2, "on", 7));
+    const later = world.received("set").slice(6);
+    assert.equal(later.length, 6);
+    for (const entry of later.slice(0, 3)) assert.deepEqual(entry.command.seen, first);
+    for (const entry of later.slice(3)) assert.deepEqual(entry.command.seen, setting(first.gen + 1, "on", first.days));
+  }
+  // Another device turned the delegation off between the two commands: the turning on does not
+  // end as a failure, and the device keeps and shows the off.
+  {
+    const world = new World();
+    const { keys } = keyed(world);
+    const device = earlierKeyed(world, keys);
+    await device.event("session_ready");
+    const off = setting(2 ** 52 + 9, "off", 0);
+    atCommandsRequest(world, 2, () => { world.putSetting(nodeKeys(keys), off, world.clock.now, "off"); });
+    const turned = await device.run("set_delegation", { enabled: true });
+    assert.equal(turned.grant.state, "off");
+    assert.deepEqual(device.kept("delegation." + keys.keyId).setting, off);
+    assert.equal(recorded(world, keys).length, 2);
+    for (const node of world.nodes) assert.equal(node.delegations.has(keys.keyId), false);
+  }
+});
+
+test("a change made on a screen that showed the on of a first turning on before its second record is not told as a change of another device", async () => {
+  const world = new World();
+  const { keys } = keyed(world);
+  const first = earlierKeyed(world, keys);
+  const second = earlierKeyed(world, keys);
+  await first.event("session_ready");
+  // The nodes handle the second command of the first device only when its request is let go.
+  const held = gate();
+  let arrived = 0;
+  world.fault((request) => {
+    if (request.path !== "/api/secure/v4/commands") return false;
+    arrived += 1;
+    if (arrived !== 2) return false;
+    world.lateNodes = world.nodes.map((node) => node.route);
+    return true;
+  }, { gate: held }, 1);
+  const turning = first.call("set_delegation", { enabled: true });
+  await world.clock.flush();
+  world.lateNodes = [];
+  // The other device opens the app between the two records: it reads the on of one generation.
+  await second.event("session_ready");
+  const one = second.kept("delegation." + keys.keyId).setting;
+  assert.deepEqual(recorded(world, keys), [[one.gen, "on", one.days]]);
+  held.open();
+  await world.clock.until(turning);
+  assert.deepEqual(first.kept("delegation." + keys.keyId).setting, setting(one.gen + 1, "on", one.days));
+  // A shorter period set on the second device from the on it keeps is recorded, one generation
+  // further on.
+  const before = world.received("set").length;
+  const shorter = await second.run("set_grant_days", { days: 7 });
+  assert.equal(shorter.days, 7);
+  assert.deepEqual(second.kept("delegation." + keys.keyId).setting, setting(one.gen + 2, "on", 7));
+  assert.equal(world.received("set").length, before + 6);
+  // A setting that differs in more than its generation still ends the change: the first device
+  // keeps the on of 30 days, and the key is on for 7.
+  assert.equal(await failureOf(first.run("set_grant_days", { days: 14 })), "setting_changed");
+  assert.deepEqual(first.kept("delegation." + keys.keyId).setting, setting(one.gen + 2, "on", 7));
 });
 
 test("the kept first_gen is carried while the clock of the device is within thirty days of its making", async () => {

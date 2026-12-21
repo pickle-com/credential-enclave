@@ -132,7 +132,8 @@ test("a confirmation within 500 of the moment a screen came to the display does 
   await world.clock.advance(500);
   await act(device, "confirm");
   assert.equal((await procedure.ended).key_state, "present");
-  assert.equal(world.received("set").length, 3);
+  // The two set commands of the first turning on of the key, to three nodes each.
+  assert.equal(world.received("set").length, 6);
 });
 
 test("closing is no confirmation, and a screen the app took away ends its procedure as cancelled", async () => {
@@ -352,6 +353,36 @@ test("the setting is changed on the access log screen, and the screen follows wh
   assert.equal(world.commands.length, sent);
 });
 
+test("a first turning on on the access log screen is one row, and its period is changed from the second generation", async () => {
+  const world = new World();
+  const { device, keys } = keyed(world);
+  await device.event("start");
+  await open(device, "open_access_log", {});
+  const screen = device.screen;
+  await arm(device);
+  // The key has no setting record: the screen shows off and the period a turning on offers.
+  assert.deepEqual(screen.values.setting, { state: "off", days: 30 });
+  await act(device, "set_delegation", { enabled: true });
+  const sets = world.received("set");
+  assert.equal(sets.length, 6);
+  const firstGen = sets[0].command.first_gen;
+  assert.ok(sets.slice(0, 3).every((entry) => entry.command.seen === null));
+  for (const entry of sets.slice(3)) assert.deepEqual(entry.command.seen, setting(firstGen, "on", 30));
+  assert.deepEqual(screen.values.setting, { state: "on", days: 30 });
+  assert.equal(screen.values.setting_read, true);
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstGen + 1, "on", 30));
+  await world.clock.advance(0);
+  // The on of the two generations of the one turning on is one row.
+  assert.deepEqual(rowsOf(screen).map((row) => [row.kind, row.detail]), [["access_on", "30"]]);
+  // A shorter period is the generation after the second, and a row of its own.
+  await world.clock.advance(60000);
+  await act(device, "set_days", { days: "7" });
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstGen + 2, "on", 7));
+  assert.equal(world.received("set").length, 9);
+  await world.clock.advance(0);
+  assert.deepEqual(rowsOf(screen).map((row) => [row.kind, row.detail]), [["access_on", "7"], ["access_on", "30"]]);
+});
+
 test("an operation another device overtook ends as setting_changed and shows the setting of the answer", async () => {
   const world = new World();
   const { device, keys } = await delegated(world, 7);
@@ -503,9 +534,15 @@ test("the confirmation of the key screen makes the key and turns its delegation 
   assert.equal(made.delegation, "on");
   assert.deepEqual(Array.from(device.keyStore.keys()), ["k." + made.key_id]);
   assert.equal(world.account("user-1").keyId, made.key_id);
-  assert.equal(world.received("set").length, 3);
-  assert.ok(world.received("set").every((entry) => entry.command.seen === null && entry.command.days === 30));
-  assert.deepEqual(device.kept("delegation." + made.key_id).setting.state, "on");
+  // The first set command shows no setting; the second shows the on the first one set, and the
+  // device keeps the on of the second generation.
+  const sets = world.received("set");
+  assert.equal(sets.length, 6);
+  assert.ok(sets.every((entry) => entry.command.days === 30));
+  assert.ok(sets.slice(0, 3).every((entry) => entry.command.seen === null));
+  const firstGen = sets[0].command.first_gen;
+  for (const entry of sets.slice(3)) assert.deepEqual(entry.command.seen, setting(firstGen, "on", 30));
+  assert.deepEqual(device.kept("delegation." + made.key_id).setting, setting(firstGen + 1, "on", 30));
   assert.deepEqual(device.state, {
     key_state: "present", delegation: { state: "on", days: 30 }, key_pending: false, named_secrets: false,
     secret_site_switch: true,
