@@ -404,15 +404,23 @@ set on a screen that showed the first `on` is of that generation, and within one
 `off` comes before `on` and the shorter period before the longer. It comes before a longer
 period set on such a screen in between, and the period is then again the one of the turning on.
 The outcome of the turning on is that of the first command: the act of the user ends once that
-command is confirmed and does not wait for the reply to the second. A device does not send the
-second command again by itself: where no node recorded it (it did not reach a node, or the
-program stopped running before it left the device), the key holds the `on` of one generation
-until its user changes the setting again. A turning off the user presses while the second
-command is on its way does not wait for that command either: the device drops the reply to the
-second command, and a second command that had not left the device does not leave. The two
-records tell a turning on of the user from an `on` a device moved from the structure before the
-rebuild, which is one `set` command that names no setting and leaves the `on` of one generation
-(below).
+command is confirmed and does not wait for the reply to the second. One device waits for the
+second command all the same. A running program receives a program of a higher version the
+backend serves, verifies it and hands it to the app, and the app replaces the running program
+with it once no procedure is in progress and no protected screen is open. A request the
+replaced program had sent can end there before it reached the backend, and a command it had not
+sent yet does not leave. On a device whose running program has handed such a program over, the
+act ends once the second command is over, at the time limit of the change at the latest. A
+device does not send the second command again by itself: where no node recorded it (it
+did not reach a node, or it did not leave the device: the app ended or its user signed out
+first, or the program handed a program of a higher version over after the act had ended and
+was replaced while the second command was on its way), the key holds the `on` of one
+generation until its user changes the setting again. A turning off the user presses while the
+second command is on its way does not wait for that command either: the device drops the reply
+to the second command, and a second command that had not left the device does not leave. The
+two records tell a turning on of the user from an `on` a device moved from the structure before
+the rebuild, which is one `set` command that names no setting and leaves the `on` of one
+generation (below).
 
 Once the second record is stored, a record of the number G that was held back and arrives later
 is of a generation below the setting: the first `off` a node without the marking rule recorded
