@@ -281,6 +281,79 @@ test("the kept first_gen is carried while the clock of the device is within thir
   assert.notEqual(await press(), 88);
 });
 
+test("an off command carries the first_gen the device keeps for the key, and a first on that arrives late lengthens no period set on top of that off", async () => {
+  const world = new World({ nodes: 0 });
+  // Two nodes of the assignment mark a change; one is of a release without the marking rule.
+  const marking = [world.addNode({ role: "call" }), world.addNode({ role: "reserve" })];
+  world.addNode({ role: "call", mark: 0 });
+  const { keys } = keyed(world);
+  const device = earlierKeyed(world, keys);
+  await device.event("session_ready");
+  // A first on: every node reads no setting, and the log store confirms no record of it.
+  for (const node of world.nodes) node.writeDown = true;
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: true })), "change_unconfirmed");
+  const held = world.received("set")[0];
+  const firstGen = held.command.first_gen;
+  assert.equal(device.kept("first_gen." + keys.keyId).gen, firstGen);
+  // The off command reaches the node without the marking rule alone. The key has no setting
+  // record, so that node gives the off the first_gen of the command as its generation.
+  for (const node of world.nodes) node.writeDown = false;
+  for (const node of marking) node.down = true;
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: false })), "revoke_incomplete");
+  const offs = world.received("off");
+  assert.equal(offs.length, 1);
+  assert.equal(offs[0].command.first_gen, firstGen);
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstGen, "off", 0));
+  // The user turns the delegation on from that off and sets a shorter period. The nodes that
+  // mark a change confirm both.
+  for (const node of marking) node.down = false;
+  await device.run("set_delegation", { enabled: true });
+  await device.run("set_grant_days", { days: 7 });
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstGen + 2, "on", 7));
+  // The record of the first on reaches the log store now: its write was held back.
+  world.putSetting(nodeKeys(keys), setting(firstGen, "on", held.command.days), held.at, "set");
+  const current = world.currentSetting(nodeKeys(keys), world.clock.now);
+  assert.deepEqual(setting(current.gen, current.state, current.days), setting(firstGen + 2, "on", 7));
+  // The off commands of a later turning off carry the same first_gen.
+  await device.run("set_delegation", { enabled: false });
+  assert.equal(world.received("off").length, 4);
+  assert.ok(world.received("off").every((entry) => entry.command.first_gen === firstGen));
+});
+
+test("an off command leaves a device whose store does not take the first_gen, and a first on does not", async () => {
+  const world = new World();
+  const { keys } = keyed(world);
+  const device = earlierKeyed(world, keys);
+  await device.event("session_ready");
+  const name = "first_gen." + keys.keyId;
+  device.storeRefuses = (key) => key === name;
+  // A first on makes the value and keeps it before a command leaves: no command leaves.
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: true })), "store_failed");
+  assert.equal(world.commands.length, 0);
+  // A turning off the user presses leaves all the same, and no node answers it.
+  world.loseReplies = true;
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: false })), "revoke_incomplete");
+  const pressed = world.received("off");
+  assert.equal(pressed.length, 3);
+  assert.equal(new Set(pressed.map((entry) => entry.command.first_gen)).size, 1);
+  assert.ok(pressed.every((entry) => Number.isSafeInteger(entry.command.first_gen) && entry.command.first_gen >= 1 && entry.command.first_gen < 2 ** 52));
+  assert.equal(device.kept(name), null);
+  assert.equal(device.kept("delegation." + keys.keyId).off_pending, true);
+  // So does the off command the device sends again at the next opening of the app.
+  await world.clock.advance(60000);
+  await device.event("foreground");
+  assert.equal(world.received("off").length, 6);
+  assert.equal(device.kept(name), null);
+  // Once the store takes the value, the device keeps it and its off commands carry it.
+  device.storeRefuses = null;
+  world.loseReplies = false;
+  await world.clock.advance(60000);
+  await device.event("foreground");
+  const sent = world.received("off").slice(6);
+  assert.equal(sent.length, 3);
+  assert.ok(sent.every((entry) => entry.command.first_gen === device.kept(name).gen));
+});
+
 test("a renewal no node took is sent again at the next opening, without waiting for the interval", async () => {
   const world = new World();
   const { device, keys } = keyed(world);

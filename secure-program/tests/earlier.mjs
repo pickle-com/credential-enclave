@@ -62,11 +62,7 @@ export class EarlierDevice extends Device {
         return null;
       },
       storeGet: (key) => (device.store.has(key) ? device.store.get(key) : null),
-      storeSet: (key, value) => {
-        if (typeof value === "string") device.store.set(key, value);
-        else device.store.delete(key);
-        return null;
-      },
+      storeSet: (key, value) => device.storeWrite(key, value),
       publish: (fields) => {
         for (const tree of ["state", "runtime"]) {
           const given = fields === null || typeof fields !== "object" ? null : fields[tree];

@@ -10,8 +10,10 @@ function keptDelegation(keyId) {
 }
 
 /** Whether the device knows that the delegation of the key is on: the kept setting is on and no
- *  turning off of this device waits for its confirmation. Only such a device, and a device whose
- *  user just pressed turning on or a period, makes a command that carries the user key. */
+ *  turning off of this device waits for its confirmation. A command that carries the user key is
+ *  made by such a device, by a device whose user just pressed turning on or a period, and by a
+ *  device that moves an on or a shorter period its user set in the structure before the rebuild
+ *  (compatMigrate, compatReconcile). No other device makes one. */
 function knowsOn(kept) {
   return kept !== null && kept.off_pending === false && kept.setting !== null && kept.setting.state === "on";
 }
@@ -125,35 +127,56 @@ function randomGen() {
   return value === 0 ? 1 : value;
 }
 
-/** The first_gen of a set command of a key that shows no setting: the generation of the first on
- *  such a command records. The device keeps the value it made for the key, {gen, made_ms}, and
- *  carries it while its clock is within FIRST_GEN_LIFE_MS of the time it made the value. Otherwise
- *  it makes a random one and keeps that before a command carries it.
+/** The first_gen a device carries in the commands of a key that can make the first setting record
+ *  of that key: a set command that shows no setting, and an off command. A node gives the first
+ *  on of a key the first_gen of the set command that turned it on. A node of a release without
+ *  the marking rule gives the first off of a key the first_gen of its off command; a node of the
+ *  marking rule gives that off the generation 2^52 plus half that number, which is above every
+ *  first on. The device keeps the value it made for the key, {gen, made_ms}, and carries it
+ *  while its clock is within FIRST_GEN_LIFE_MS of the time it made the value. Otherwise it makes
+ *  a random one and keeps that before a command carries it.
  *
- *  A device repeats such a command for one key: the user presses on once more after a change no
- *  node confirmed, and the move of what the user set before the rebuild goes out at every read
- *  that finds no record. The connection of a node to the log store passes through the operator
- *  domain, which can hold the write of a record back and let it reach the store later. The
- *  commands a device makes for a key with one kept value carry one first_gen, so their records
- *  are of one generation, and the one that arrives late lengthens no period the user set on a
- *  screen that showed the on of one of them: that period is of the generation after it, and of
- *  two records of on of one generation the shorter period comes first. Were the first_gen of
- *  each command its own, a record that arrives late with the higher one would come before a
- *  shorter period the user set on the screen of the other, and lengthen it. A period set on a
- *  screen that showed another setting is not covered: the settings recorded on top of a first
- *  off that a node without the marking rule recorded while the record was held back can be of
- *  generations below it.
+ *  A device makes several such commands for one key: the user presses on once more after a
+ *  change no node confirmed, the move of what the user set before the rebuild goes out at every
+ *  read that finds no record, and an off command goes out again until a node confirmed it. The
+ *  connection of a node to the log store passes through the operator domain, which can hold the
+ *  write of a record back and let it reach the store later. The commands a device makes for a
+ *  key with one kept value carry one first_gen G. Where every first on of the key, and every
+ *  first off a node without the marking rule recorded for it, is of such a command, every setting
+ *  record of the key is (G, on, days), (G, off), or of a generation above G: every other record
+ *  repeats a setting its node read, is of the generation after one, or is an off of 2^52 or
+ *  above. A first on that arrives late is (G, on, days). It comes before no setting of a
+ *  generation above G and not before the off of its own generation, and of two records of on of
+ *  one generation the shorter period comes first. So it lengthens no period and turns on no
+ *  delegation that is off, however long its write was held. Were the first_gen of each command
+ *  its own, a first on that arrives late with the higher number would come before a shorter
+ *  period the user set on the screen of another first on, and before the settings recorded on
+ *  top of a first off of a node without the marking rule.
  *
  *  A value is not carried for longer: by the clock of the device, the time it is carried ends
- *  long before the records of the key are gone at the end of their retention, so a first on
+ *  long before the records of the key are gone at the end of their retention, so a first record
  *  made after that gets another generation than the key had. */
-function firstOnGen(keyId) {
+function keptFirstGen(keyId) {
   const now = native.nowMs();
   const kept = readStored("first_gen." + keyId);
   if (kept !== null && Math.abs(now - kept.made_ms) < FIRST_GEN_LIFE_MS) return kept.gen;
   const gen = randomGen();
   writeStored("first_gen." + keyId, { gen: gen, made_ms: now });
   return gen;
+}
+
+/** The first_gen of an off command of a key: the one the device keeps for the key (keptFirstGen).
+ *  A turning off waits for no write of that value: on a device whose store does not give or take
+ *  it, the off command leaves all the same, with a random first_gen. That number is none a first
+ *  on of the device carries, so for that command what keptFirstGen says of a first on that
+ *  arrives late does not hold where a node without the marking rule records the first off. */
+function offFirstGen(keyId) {
+  try {
+    return keptFirstGen(keyId);
+  } catch (error) {
+    if (failureCode(error) === "cancelled") throw error;
+    return randomGen();
+  }
 }
 
 /** The members every command begins with. base is {user_id, node, challenge, nonce} and, for a
@@ -337,8 +360,10 @@ function sendRenew(key, turn) {
   return sendCommands(key, function (base) { return renewCommand(key, base); }, turn, renewGuard(key));
 }
 
+/** Sends the off command of a key to every verified node of the assignment. The commands of one
+ *  sending carry one first_gen, the one the device keeps for the key (offFirstGen). */
 function sendOff(key, turn) {
-  const firstGen = randomGen();
+  const firstGen = offFirstGen(key.keyId);
   return sendCommands(key, function (base) { return offCommand(key, base, firstGen); }, turn);
 }
 
@@ -415,15 +440,17 @@ async function resendOffs(judged) {
  *  command again by itself), and when the setting that leads is the one this command sets and no
  *  node that marks a change answered so (the kept setting follows it all the same);
  *  setting_changed when another setting leads, which the kept setting follows. A command that
- *  shows no setting carries the first_gen the device keeps for the key (firstOnGen); a node reads
- *  no first_gen of a command that shows a setting. */
+ *  shows no setting carries the first_gen the device keeps for the key (keptFirstGen); where the
+ *  device has to make that value and its store does not take it, the change ends with
+ *  store_failed before a command leaves. A node reads no first_gen of a command that shows a
+ *  setting. */
 async function changeSetting(key, days, seen, turn) {
   const own = innerTurn(CHANGE_DEADLINE_MS, turn);
   const kept = keptDelegation(key.keyId);
   if (kept !== null && kept.off_pending) {
     writeStored("delegation." + key.keyId, { setting: kept.setting, off_pending: false, period_days: kept.period_days });
   }
-  const firstGen = seen === null ? firstOnGen(key.keyId) : randomGen();
+  const firstGen = seen === null ? keptFirstGen(key.keyId) : randomGen();
   const sent = await sendCommands(key, function (base) { return setCommand(key, base, seen, days, firstGen); }, own);
   const target = { gen: seen === null ? firstGen : seen.gen + 1, state: "on", days: days };
   if (sent.stated === "unknown") throw fail("change_unconfirmed", sent.failure === null ? "" : sent.failure);

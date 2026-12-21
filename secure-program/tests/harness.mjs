@@ -1057,6 +1057,8 @@ export class Device {
     this.foreground = given.foreground !== false;
     this.signedIn = given.signedIn !== false;
     this.store = new Map();
+    // The keys the device store takes no write of: a function of the key, or null for none.
+    this.storeRefuses = null;
     this.keyStore = new Map();
     this.keyStoreWrites = [];
     this.pendingNames = [];
@@ -1101,11 +1103,7 @@ export class Device {
       },
       keyStorePendingNames: () => device.pendingNames.slice(),
       storeGet: (key) => (device.store.has(key) ? device.store.get(key) : null),
-      storeSet: (key, value) => {
-        if (typeof value === "string") device.store.set(key, value);
-        else device.store.delete(key);
-        return null;
-      },
+      storeSet: (key, value) => device.storeWrite(key, value),
       programInfo: () => ({
         version: device.program.version, sha256: c.sha256(c.utf8(device.source)).toString("hex"),
         screens_sha256: device.heldScreens === undefined ? null : device.heldScreens,
@@ -1282,6 +1280,16 @@ export class Device {
   /** What the device keeps under a key of the program store, parsed. */
   kept(key) {
     return this.store.has(key) ? JSON.parse(this.store.get(key)) : null;
+  }
+
+  /** The storeSet of the bridge: keeps a text under a key and removes the key for any other value.
+   *  A write the device store does not take (storeRefuses) ends with store_failed, and the value
+   *  kept under the key stays as it was. */
+  storeWrite(key, value) {
+    if (this.storeRefuses !== null && this.storeRefuses(key)) throw new SecureError("store_failed", String(key));
+    if (typeof value === "string") this.store.set(key, value);
+    else this.store.delete(key);
+    return null;
   }
 
   /** Puts a master key into the key store under the name of its key_id and returns its keys. */

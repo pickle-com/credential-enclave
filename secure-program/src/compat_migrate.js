@@ -138,13 +138,16 @@ async function compatMigrate(key, timeMs) {
   if (merged === null || !(merged.granted || merged.revoked_ms > 0 || merged.resumed_ms > 0 || merged.ttl_set_ms > 0)) {
     return unmoved(FIRST_PERIOD_DAYS);
   }
-  // The set command of the move shows no setting, as a first on the user presses does: both carry
-  // the first_gen the device keeps for the key.
-  const firstGen = merged.revoked_ms > merged.resumed_ms ? randomGen() : firstOnGen(key.keyId);
+  // The command of the move can make the first setting record of the key, as a first on and a
+  // turning off the user presses can: each carries the first_gen the device keeps for the key.
+  // The off command leaves a device whose store does not take that value as well (offFirstGen);
+  // the set command, which shows no setting, does not (keptFirstGen).
+  const off = merged.revoked_ms > merged.resumed_ms;
+  const firstGen = off ? offFirstGen(key.keyId) : keptFirstGen(key.keyId);
   const guard = function () {
     return keptDelegation(key.keyId) === null && appState().foreground === true ? null : "invalid_state";
   };
-  if (merged.revoked_ms > merged.resumed_ms) {
+  if (off) {
     compatRevokeEarlier(key).then(noop, noop);
     await sendCommands(key, function (base) { return offCommand(key, base, firstGen); }, null, guard);
     // An answer that stated a setting was followed: the device keeps it now, with the period the
@@ -199,7 +202,9 @@ async function compatReconcile(key, records, setting, timeMs) {
   const off = merged.revoked_ms > merged.resumed_ms;
   const shorter = merged.ttl_set_ms > 0 && merged.ttl_days < setting.days;
   if (!off && !shorter) return "none";
-  const firstGen = randomGen();
+  // The off command carries the first_gen the device keeps for the key (offFirstGen). The set
+  // command shows a setting, and a node reads no first_gen of such a command.
+  const firstGen = off ? offFirstGen(key.keyId) : randomGen();
   const guard = function () {
     return keptDelegation(key.keyId) === null && appState().foreground === true ? null : "invalid_state";
   };

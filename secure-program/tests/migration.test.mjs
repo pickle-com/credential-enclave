@@ -228,6 +228,36 @@ test("the move of an on and a first on the user presses carry one first_gen", as
   assert.equal(new Set(sets.map((entry) => entry.command.first_gen)).size, 1);
 });
 
+test("the off command of the move and a first on the user presses carry one first_gen", async () => {
+  const world = new World();
+  const ledger = earlierLedger({ revoked_ms: 200, resumed_ms: 100, ttl_days: 7, ttl_set_ms: 5 });
+  const { device, keys } = earlierUser(world, { ledger: ledger });
+  // The log store confirms no record: the off of the move at the start is not confirmed, and
+  // neither is the on the user presses after it.
+  for (const node of world.nodes) node.writeDown = true;
+  await device.event("session_ready");
+  assert.equal(world.received("off").length, 3);
+  const firstGen = device.kept("first_gen." + keys.keyId).gen;
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: true })), "change_unconfirmed");
+  assert.ok(world.received("off").every((entry) => entry.command.first_gen === firstGen));
+  const sets = world.received("set");
+  assert.equal(sets.length, 3);
+  assert.ok(sets.every((entry) => entry.command.seen === null && entry.command.first_gen === firstGen));
+});
+
+test("the off command of the move leaves a device whose store does not take the first_gen", async () => {
+  const world = new World();
+  const ledger = earlierLedger({ revoked_ms: 200, resumed_ms: 100, ttl_days: 7, ttl_set_ms: 5 });
+  const { device, keys } = earlierUser(world, { ledger: ledger });
+  device.storeRefuses = (key) => key.startsWith("first_gen.");
+  await device.event("session_ready");
+  const offs = world.received("off");
+  assert.equal(offs.length, 3);
+  assert.equal(new Set(offs.map((entry) => entry.command.first_gen)).size, 1);
+  assert.equal(device.kept("first_gen." + keys.keyId), null);
+  assert.equal(keptSetting(device, keys).setting.state, "off");
+});
+
 test("a setting another device recorded in the meantime is followed instead of the move", async () => {
   const world = new World();
   const first = earlierUser(world, { ledger: earlierLedger({ ttl_days: 30 }) });
@@ -286,6 +316,9 @@ test("a turning off that had not reached the shared ledger is moved by the devic
   assert.equal(world.received("off").length, 3);
   assert.equal(world.received("renew").length, 0);
   assert.equal(world.received("set").length, 3);
+  // Its off commands carry the first_gen it keeps for the key.
+  const carried = knowing.kept("first_gen." + moved.keys.keyId).gen;
+  assert.ok(world.received("off").every((entry) => entry.command.first_gen === carried));
   assert.equal(keptSetting(knowing, moved.keys).setting.state, "off");
   assert.equal(knowing.state.grant.state, "off");
   // The device that moved still knows on: its renewal at the next opening is answered with the
