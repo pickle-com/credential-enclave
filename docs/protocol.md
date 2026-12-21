@@ -403,19 +403,24 @@ recorded in between: such an `off` is of that generation or of the upper half, a
 set on a screen that showed the first `on` is of that generation, and within one generation
 `off` comes before `on` and the shorter period before the longer. It comes before a longer
 period set on such a screen in between, and the period is then again the one of the turning on.
-The outcome of the turning on is that of the first command, and a device does not send the
-second command again by itself: where no node recorded it, the key holds the `on` of one
-generation until its user changes the setting again. The two records tell a turning on of the
-user from an `on` a device moved from the structure before the rebuild, which is one `set`
-command that names no setting and leaves the `on` of one generation (below).
+The outcome of the turning on is that of the first command: the act of the user ends once that
+command is confirmed and does not wait for the reply to the second. A device does not send the
+second command again by itself: where no node recorded it (it did not reach a node, or the
+program stopped running before it left the device), the key holds the `on` of one generation
+until its user changes the setting again. A turning off the user presses while the second
+command is on its way does not wait for that command either: the device drops the reply to the
+second command, and a second command that had not left the device does not leave. The two
+records tell a turning on of the user from an `on` a device moved from the structure before the
+rebuild, which is one `set` command that names no setting and leaves the `on` of one generation
+(below).
 
 Once the second record is stored, a record of the number G that was held back and arrives later
 is of a generation below the setting: the first `off` a node without the marking rule recorded
 with that number, and a first `on` of that number with a shorter period. Each is of a command
 its device made before that turning on, and the setting stays the one the user turned on. Where
 such a record arrives between the two records, the node does not record the second command and
-its reply states the setting it read: the device shows that setting, and the turning on does
-not end as failed.
+its reply states the setting it read. The turning on has ended as confirmed by then, and the
+device shows that setting once that reply came.
 
 Two such commands of one key carry different numbers when two devices made them, when a program
 before version 111 made one of them, when the program no longer finds the number it kept on the
