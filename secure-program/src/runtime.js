@@ -165,6 +165,10 @@ function storedForm(key, value) {
     return (value.setting === null || isSetting(value.setting)) && typeof value.off_pending === "boolean" &&
       isPeriod(value.period_days);
   }
+  if (key.indexOf("first_gen.") === 0) {
+    return Number.isSafeInteger(value.gen) && value.gen >= 1 && value.gen < FIRST_GEN_BOUND &&
+      Number.isSafeInteger(value.made_ms) && value.made_ms >= 0;
+  }
   if (key.indexOf("log.") === 0) return Number.isSafeInteger(value.read_ms) && value.read_ms >= 0;
   if (key === "account") return typeof value.key_id === "string" && /^[0-9a-f]{16}$/.test(value.key_id);
   if (key.indexOf("compat.") === 0) return compatStoredForm(key, value);

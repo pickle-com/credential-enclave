@@ -138,7 +138,9 @@ async function compatMigrate(key, timeMs) {
   if (merged === null || !(merged.granted || merged.revoked_ms > 0 || merged.resumed_ms > 0 || merged.ttl_set_ms > 0)) {
     return unmoved(FIRST_PERIOD_DAYS);
   }
-  const firstGen = randomGen();
+  // The set command of the move shows no setting, as a first on the user presses does: both carry
+  // the first_gen the device keeps for the key.
+  const firstGen = merged.revoked_ms > merged.resumed_ms ? randomGen() : firstOnGen(key.keyId);
   const guard = function () {
     return keptDelegation(key.keyId) === null && appState().foreground === true ? null : "invalid_state";
   };

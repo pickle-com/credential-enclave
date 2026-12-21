@@ -224,6 +224,16 @@
   // The period of the delegation a new encryption key starts with, and the period a screen offers on
   // a device that keeps none: the longest period.
   const FIRST_PERIOD_DAYS = 30;
+  // The first_gen of a command is an integer of at least 1 and below this number, 2^52.
+  const FIRST_GEN_BOUND = 4503599627370496;
+  // How long a device carries the first_gen it made for a key in the set commands of that key that
+  // show no setting: while its clock is within 30 days of the time it made the value. Commands that
+  // carry one value record one generation, whenever their records reach the log store; two such
+  // commands of a device that still keeps its value get two values only where, by the clock of the
+  // device, the 30 days of that value ended between them. The number stays far below the 365 days
+  // after which the setting records of a key are removed, so that a value is not given to a first
+  // on of the key again once the records that carried it are gone.
+  const FIRST_GEN_LIFE_MS = 2592000000;
   // The shortest interval between two renewals of one key in one runtime.
   const RENEW_INTERVAL_MS = 600000;
   // The shortest interval between two checks of the served program in one runtime.
@@ -466,6 +476,10 @@
     if (key.indexOf("delegation.") === 0) {
       return (value.setting === null || isSetting(value.setting)) && typeof value.off_pending === "boolean" &&
         isPeriod(value.period_days);
+    }
+    if (key.indexOf("first_gen.") === 0) {
+      return Number.isSafeInteger(value.gen) && value.gen >= 1 && value.gen < FIRST_GEN_BOUND &&
+        Number.isSafeInteger(value.made_ms) && value.made_ms >= 0;
     }
     if (key.indexOf("log.") === 0) return Number.isSafeInteger(value.read_ms) && value.read_ms >= 0;
     if (key === "account") return typeof value.key_id === "string" && /^[0-9a-f]{16}$/.test(value.key_id);
@@ -1945,6 +1959,34 @@
     return value === 0 ? 1 : value;
   }
 
+  /** The first_gen of a set command of a key that shows no setting: the generation of the first on
+   *  such a command records. The device keeps the value it made for the key, {gen, made_ms}, and
+   *  carries it while its clock is within FIRST_GEN_LIFE_MS of the time it made the value. Otherwise
+   *  it makes a random one and keeps that before a command carries it.
+   *
+   *  A device repeats such a command for one key: the user presses on once more after a change no
+   *  node confirmed, and the move of what the user set before the rebuild goes out at every read
+   *  that finds no record. The connection of a node to the log store passes through the operator
+   *  domain, which can hold the write of a record back and let it reach the store later. The
+   *  commands a device makes for a key with one kept value carry one first_gen, so their records
+   *  are of one generation, and the one that arrives late lengthens no period the device had
+   *  confirmed in between: a period set on a screen that showed the on of either record is of the
+   *  generation after it, and of two records of on of one generation the shorter period comes
+   *  first. Were the first_gen of each command its own, a record that arrives late with the higher
+   *  one would come before a shorter period the user set on the screen of the other, and lengthen
+   *  it.
+   *
+   *  A value is not carried for longer: a generation a key had is not given to a first on of that
+   *  key again once the records of the key are gone at the end of their retention. */
+  function firstOnGen(keyId) {
+    const now = native.nowMs();
+    const kept = readStored("first_gen." + keyId);
+    if (kept !== null && Math.abs(now - kept.made_ms) < FIRST_GEN_LIFE_MS) return kept.gen;
+    const gen = randomGen();
+    writeStored("first_gen." + keyId, { gen: gen, made_ms: now });
+    return gen;
+  }
+
   /** The members every command begins with. base is {user_id, node, challenge, nonce} and, for a
    *  renew and a set command, peers_mark. */
   function commandHead(type, base, key) {
@@ -2203,14 +2245,16 @@
    *  setting; change_unconfirmed when no answer stated a setting (the program does not send the
    *  command again by itself), and when the setting that leads is the one this command sets and no
    *  node that marks a change answered so (the kept setting follows it all the same);
-   *  setting_changed when another setting leads, which the kept setting follows. */
+   *  setting_changed when another setting leads, which the kept setting follows. A command that
+   *  shows no setting carries the first_gen the device keeps for the key (firstOnGen); a node reads
+   *  no first_gen of a command that shows a setting. */
   async function changeSetting(key, days, seen, turn) {
     const own = innerTurn(CHANGE_DEADLINE_MS, turn);
     const kept = keptDelegation(key.keyId);
     if (kept !== null && kept.off_pending) {
       writeStored("delegation." + key.keyId, { setting: kept.setting, off_pending: false, period_days: kept.period_days });
     }
-    const firstGen = randomGen();
+    const firstGen = seen === null ? firstOnGen(key.keyId) : randomGen();
     const sent = await sendCommands(key, function (base) { return setCommand(key, base, seen, days, firstGen); }, own);
     const target = { gen: seen === null ? firstGen : seen.gen + 1, state: "on", days: days };
     if (sent.stated === "unknown") throw fail("change_unconfirmed", sent.failure === null ? "" : sent.failure);
@@ -5708,7 +5752,9 @@
     if (merged === null || !(merged.granted || merged.revoked_ms > 0 || merged.resumed_ms > 0 || merged.ttl_set_ms > 0)) {
       return unmoved(FIRST_PERIOD_DAYS);
     }
-    const firstGen = randomGen();
+    // The set command of the move shows no setting, as a first on the user presses does: both carry
+    // the first_gen the device keeps for the key.
+    const firstGen = merged.revoked_ms > merged.resumed_ms ? randomGen() : firstOnGen(key.keyId);
     const guard = function () {
       return keptDelegation(key.keyId) === null && appState().foreground === true ? null : "invalid_state";
     };

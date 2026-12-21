@@ -214,6 +214,20 @@ test("a set command that no node confirmed keeps nothing and is tried at the nex
   assert.equal(world.received("renew").length, 3);
 });
 
+test("the move of an on and a first on the user presses carry one first_gen", async () => {
+  const world = new World();
+  const { device } = earlierUser(world, { ledger: earlierLedger({ ttl_days: 14, ttl_set_ms: 5 }) });
+  // The log store confirms no record: neither the move at the start nor the press is confirmed.
+  for (const node of world.nodes) node.writeDown = true;
+  await device.event("session_ready");
+  assert.equal(world.received("set").length, 3);
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: true })), "change_unconfirmed");
+  const sets = world.received("set");
+  assert.ok(sets.length > 3);
+  assert.ok(sets.every((entry) => entry.command.seen === null));
+  assert.equal(new Set(sets.map((entry) => entry.command.first_gen)).size, 1);
+});
+
 test("a setting another device recorded in the meantime is followed instead of the move", async () => {
   const world = new World();
   const first = earlierUser(world, { ledger: earlierLedger({ ttl_days: 30 }) });

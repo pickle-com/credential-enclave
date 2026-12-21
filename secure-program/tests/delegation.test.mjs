@@ -206,6 +206,81 @@ test("a change the nodes could not record is not confirmed, and is not told as a
   assert.deepEqual(device.kept("delegation." + keys.keyId).setting, { gen: before.setting.gen + 1, state: "on", days: 3 });
 });
 
+test("a first on a device repeats carries the first_gen of the one before, and its record that arrives late lengthens no period", async () => {
+  const world = new World();
+  const { keys } = keyed(world);
+  const device = earlierKeyed(world, keys);
+  await device.event("session_ready");
+  // The first on: every node reads no setting, and the log store confirms no record of it.
+  for (const node of world.nodes) node.writeDown = true;
+  assert.equal(await failureOf(device.run("set_delegation", { enabled: true })), "change_unconfirmed");
+  const held = world.received("set").slice();
+  assert.equal(held.length, 3);
+  const firstGen = held[0].command.first_gen;
+  const days = held[0].command.days;
+  assert.deepEqual(device.kept("first_gen." + keys.keyId).gen, firstGen);
+  // The user presses on once more a minute later, and the nodes record it.
+  for (const node of world.nodes) node.writeDown = false;
+  await world.clock.advance(60000);
+  await device.run("set_delegation", { enabled: true });
+  assert.equal(world.received("set").length, 6);
+  assert.ok(world.received("set").every((entry) => entry.command.seen === null && entry.command.first_gen === firstGen));
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstGen, "on", days));
+  // A shorter period, set on the setting the device knows.
+  await device.run("set_grant_days", { days: 7 });
+  assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(firstGen + 1, "on", 7));
+  // The record of the first command reaches the log store now: its write was held back.
+  world.putSetting(nodeKeys(keys), setting(firstGen, "on", days), held[0].at, "set");
+  const current = world.currentSetting(nodeKeys(keys), world.clock.now);
+  assert.deepEqual(setting(current.gen, current.state, current.days), setting(firstGen + 1, "on", 7));
+});
+
+test("the kept first_gen is carried while the clock of the device is within thirty days of its making", async () => {
+  const LIFE_MS = 30 * DAY_MS;
+  const world = new World();
+  const { keys } = keyed(world);
+  const device = earlierKeyed(world, keys);
+  await device.event("session_ready");
+  for (const node of world.nodes) node.writeDown = true;
+  const name = "first_gen." + keys.keyId;
+  /** A first on no node records: the first_gen its commands carried. */
+  const press = async () => {
+    const before = world.received("set").length;
+    assert.equal(await failureOf(device.run("set_delegation", { enabled: true })), "change_unconfirmed");
+    const carried = new Set(world.received("set").slice(before).map((entry) => entry.command.first_gen));
+    assert.equal(carried.size, 1);
+    return Array.from(carried)[0];
+  };
+  const moveTo = (timeMs) => world.clock.advance(timeMs - world.clock.now);
+  const first = await press();
+  const made = device.kept(name);
+  assert.deepEqual(Object.keys(made).sort(), ["gen", "made_ms", "v"]);
+  assert.equal(made.gen, first);
+  // One millisecond short of thirty days after the making: the same value, and the kept one as it was.
+  await moveTo(made.made_ms + LIFE_MS - 1);
+  assert.equal(await press(), first);
+  assert.deepEqual(device.kept(name), made);
+  // Thirty days after the making: another value, made now.
+  await moveTo(made.made_ms + LIFE_MS);
+  const second = await press();
+  assert.notEqual(second, first);
+  const remade = device.kept(name);
+  assert.deepEqual(remade, { v: 1, gen: second, made_ms: world.clock.now });
+  // A clock of the device that stands one millisecond short of thirty days before the making: the
+  // same value. Thirty days before it: another value.
+  device.clockSkewMs = -(world.clock.now - remade.made_ms) - LIFE_MS + 1;
+  assert.equal(await press(), second);
+  device.clockSkewMs = -(world.clock.now - remade.made_ms) - LIFE_MS;
+  assert.notEqual(await press(), second);
+  device.clockSkewMs = 0;
+  // A kept value outside its form is no value, and the value of another key is not carried.
+  device.store.set(name, JSON.stringify({ v: 1, gen: 2 ** 52, made_ms: world.clock.now }));
+  assert.notEqual(await press(), 2 ** 52);
+  device.store.set("first_gen." + "0".repeat(16), JSON.stringify({ v: 1, gen: 88, made_ms: world.clock.now }));
+  device.store.delete(name);
+  assert.notEqual(await press(), 88);
+});
+
 test("a renewal no node took is sent again at the next opening, without waiting for the interval", async () => {
   const world = new World();
   const { device, keys } = keyed(world);
