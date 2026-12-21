@@ -203,21 +203,21 @@ A guarantee can be checked only when its end is stated. This is where this one e
   30 days of the time it made the number. So this does not happen between those commands, however
   long a write is held: the records that get that number are of one generation, in which `off`
   comes before `on` and the shorter period before the longer, and a setting recorded on top of
-  one of them is of a later generation. A first turning on the user pressed also leaves, once
-  it is confirmed, the same `on` with the generation after that number, and a record of that
-  number that arrives after it is of a generation below the setting
-  ([docs/protocol.md](docs/protocol.md)). It can happen between the commands of two devices of an
-  account, with a command of a program before version 111, on a device on which the program no
-  longer finds the number it kept or whose clock moved 30 days or more away from the time it made
-  the number, between a command a device made before the 30 days of a number ended and one it
-  made after, and with an off command of a device whose store did not take a new number: that
-  command carries a number of its own. Where the other command is an off command and a node of a
-  release without the marking rule recorded the first `off` of the key with its number, the
-  settings that give way are the ones recorded on top of that `off`, among them a period a node
-  of the marking rule confirmed. The record that arrived is a row of the access log, the
-  protected screen shows the setting, and the user can shorten the period again. A turning off
-  that a node of the marking rule confirmed is not undone this way: such a node gives every
-  `off` a generation above every such number ([docs/protocol.md](docs/protocol.md)).
+  one of them is of a later generation. Once a first turning on the user pressed is confirmed,
+  its device sends a second command for the same `on` with the generation after that number, and
+  where a node recorded it, a record of that number that arrives later is of a generation below
+  the setting ([docs/protocol.md](docs/protocol.md)). It can happen between the commands of two
+  devices of an account, with a command of a program before version 111, on a device on which the
+  program no longer finds the number it kept or whose clock moved 30 days or more away from the
+  time it made the number, between a command a device made before the 30 days of a number ended
+  and one it made after, and with an off command of a device whose store did not take a new
+  number: that command carries a number of its own. Where the other command is an off command and
+  a node of a release without the marking rule recorded the first `off` of the key with its
+  number, the settings that give way are the ones recorded on top of that `off`, among them a
+  period a node of the marking rule confirmed. The record that arrived is a row of the access
+  log, the protected screen shows the setting, and the user can shorten the period again. A
+  turning off that a node of the marking rule confirmed is not undone this way: such a node gives
+  every `off` a generation above every such number ([docs/protocol.md](docs/protocol.md)).
 - **A setting of the structure before the rebuild, moved without an act of the user.** The
   node pools and the secure programs before version 100 wrote no setting record. A program of
   that structure kept, in a ledger on the device, when the user turned the delegation on and
@@ -238,8 +238,12 @@ A guarantee can be checked only when its end is stated. This is where this one e
   confirmed the first command, or no node recorded the second, and a device sends neither again
   by itself), and for a device that reads the records between the two. There a delegation the
   user turned on in this structure is turned off, or its period shortened, without an act of
-  the user at that time. Every such record is a row of the access log, the protected screen
-  shows the setting, and the user turns the delegation on again there
+  the user at that time. Every such record is a row of the access log, the protected screen shows
+  the setting, and the user turns the delegation on again there. For a key whose setting records
+  are of more than one generation, or hold an `off`, the device moves nothing. So an off or a
+  shorter period the user sets with a program before version 100, after a turning on or a change
+  in this structure left such records, stays in the ledgers: the delegation stays as the setting
+  records state it, the protected screen shows that setting, and the user changes it there
   ([docs/protocol.md](docs/protocol.md)).
 - **Being visible is not being seen.** What the operator does shows in the tags of this
   repository and the public ledger, in the user's credential log, or, when the operator starts

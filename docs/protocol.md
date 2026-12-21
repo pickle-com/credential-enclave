@@ -397,12 +397,17 @@ setting record. The first command names no setting and carries the number G the 
 Once a node of the marking rule confirmed its `on`, the second command names that `on` and sets
 the same period. A node records it only when the setting it read is that `on` of the generation
 G, and the record is the same `on` of the generation G + 1. So the second command turns no
-delegation on and sets no period the user did not just set. The outcome of the turning on is
-that of the first command, and a device does not send the second command again by itself: where
-no node recorded it, the key holds the `on` of one generation until its user changes the
-setting again. The two records tell a turning on of the user from an `on` a device moved from
-the structure before the rebuild, which is one `set` command that names no setting and leaves
-the `on` of one generation (below).
+delegation on and sets no period the user did not just set. Where the write of that record was
+held back and it reaches the log store later, it comes before no `off` and no shorter period
+recorded in between: such an `off` is of that generation or of the upper half, a shorter period
+set on a screen that showed the first `on` is of that generation, and within one generation
+`off` comes before `on` and the shorter period before the longer. It comes before a longer
+period set on such a screen in between, and the period is then again the one of the turning on.
+The outcome of the turning on is that of the first command, and a device does not send the
+second command again by itself: where no node recorded it, the key holds the `on` of one
+generation until its user changes the setting again. The two records tell a turning on of the
+user from an `on` a device moved from the structure before the rebuild, which is one `set`
+command that names no setting and leaves the `on` of one generation (below).
 
 Once the second record is stored, a record of the number G that was held back and arrives later
 is of a generation below the setting: the first `off` a node without the marking rule recorded
@@ -449,7 +454,10 @@ program before version 111 turned it on and its setting did not change since; th
 of the turning on was not stored, because no reply confirmed the first command or no node
 recorded the second; and a device reads the records between the two, also while the write of the
 second is held back. There the off or the shorter period of an old ledger is moved onto a
-delegation the user turned on in this structure
+delegation the user turned on in this structure. For a key whose setting records are of more
+than one generation, or hold an `off`, the device moves nothing: an off or a shorter period a
+user sets with a program before version 100 after such records were written stays in the
+ledgers, and the delegation stays as the setting records state it
 ([README](../README.md#what-it-does-not-guarantee)).
 
 An off command meets a key without a setting record in the log store in these cases. A device
