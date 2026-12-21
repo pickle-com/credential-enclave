@@ -352,45 +352,67 @@ generation after the setting it names, or a `first_gen` below 2^52, and within o
 `off` comes first already, gives an `off` the generation after the setting that comes first,
 and the first `off` of a key the `first_gen` of its command.
 
-The `first_gen` of a command is a number its device made at random. A device repeats a `set`
-command that names no setting: its user presses turning on once more after a change no node
-confirmed. The connection of a node to the log store passes through the operator domain, which
-can hold the write of a record back and let it reach the log store later (a node takes a command
-within 300 seconds of its challenge and dates no request that carries a record more than 60
-seconds after it named the record, and Amazon S3 takes a request while its clock is within 15
-minutes of that date). So a device that runs the secure program of version 111 or later keeps
-the `first_gen` it made for a key, and carries it in every `set` command of that key that names
-no setting while its clock is within 30 days of the time it made the number. After that it makes
-another. The records of the commands that carry one number are of one generation, and the one
-that arrives late lengthens no period the user set on a screen that showed the `on` of one of
-them, however long its write was held: that period is of the generation after it, and of two
-records of `on` of one generation the shorter period comes first. A number is not carried for
-longer, so that a first `on` does not get a generation the key had before its records were
-deleted at the end of their retention. A device counts the 30 days by its own clock: a device
-whose clock shows a time within 30 days of the time it made the number once more carries that
-number once more. Two such commands of one key carry different numbers when two devices made
-them, when a program before version 111 made one of them, when the program no longer finds the
-number it kept on the device, when the clock of the device moved 30 days or more away from the
-time it made the number, and when the 30 days of a number ended between them. Then the record
-of the one that was held back, when its number is above the generation of the setting at the
-time it arrives, comes before that setting: before a shorter period the user set on the screen
-of the other command, and before a shorter period the other command had set. The period is then
-the one the command of that record set ([README](../README.md#what-it-does-not-guarantee)).
+The `first_gen` of a command is a number its device made at random. Two kinds of commands can
+make the first setting record of a key: a `set` command that names no setting, and an `off`
+command. A node gives the first `on` of a key the `first_gen` of its `set` command. A node of a
+release without the marking rule gives the first `off` of a key the `first_gen` of its off
+command, and a node of the marking rule gives that `off` a generation of the upper half, which
+is above every first `on` (above). A device makes several such commands for one key: its user
+presses turning on once more after a change no node confirmed, a device that moves what its
+user set in the structure before the rebuild sends the command of the move again at each read
+that finds no setting record, and a device sends an off command again until a node of the
+marking rule confirmed it. The connection of a node to the log store passes through the operator
+domain, which can hold the write of a record back and let it reach the log store later (a node
+takes a command within 300 seconds of its challenge and dates no request that carries a record
+more than 60 seconds after it named the record, and Amazon S3 takes a request while its clock is
+within 15 minutes of that date). So a device that runs the secure program of version 111 or
+later keeps the `first_gen` it made for a key, and carries it in the `set` commands of that key
+that name no setting and in the `off` commands of that key while its clock is within 30 days of
+the time it made the number. After that it makes another.
 
-One such command is enough where a node of a release without the marking rule records the first
-`off` of the key while the record of that command is held back. Such a node gives that `off` the
-`first_gen` of the off command (above), a number the device made at random for that command, and
-a turning on and a period the user sets on the screen of that `off` are of the generations after
-it. When the number of the held record is above those generations, the record comes before them
-once it arrives: a period that a node of the marking rule confirmed gives way to the period of
-that record. An off command meets a key without a setting record in the log store in these
-cases. A device that never kept a setting of the key, and whose ledger of the structure before
-the rebuild says that its user had turned the delegation off, sends one by itself after a read
-that found no setting record (`secure-program/src/compat_migrate.js`). On an app build without
-protected screens the screen that offers turning off is one the backend serves. The access log
-screen of the protected screens offers turning off only while it shows the delegation on, and it
-shows that only after a node read or stored a record of `on`, which stays in the log store for
-its retention.
+Where every first `on` of a key, and every first `off` a node without the marking rule recorded
+for it, is of a command that carries one number G, every setting record of the key is an `on`
+of the generation G, the `off` of the generation G, or of a generation above G: every other
+record a node writes is of the generation after a setting it read, an `off` of the upper half,
+or a setting it read, written once more. The record of a first `on` that arrives late is an
+`on` of the generation G. It comes before no setting of a generation above G and not before the
+`off` of the generation G, and of two records of `on` of one generation the shorter period
+comes first. So it lengthens no period and turns on no delegation that is off, however long its
+write was held. The record of a first `off` of the generation G that arrives late comes before
+every `on` of the generation G, and before no setting of a later generation. A number is not
+carried for longer, so that a first record does not get a generation the key had before its
+records were deleted at the end of their retention. A device counts the 30 days by its own
+clock: a device whose clock shows a time within 30 days of the time it made the number once
+more carries that number once more.
+
+A turning off waits for no write of that number. Where a device has to make a number and its
+store does not take it, an off command leaves with a number made for that sending alone, and a
+`set` command that names no setting does not leave: a turning on the user pressed ends as
+failed on the device.
+
+Two such commands of one key carry different numbers when two devices made them, when a program
+before version 111 made one of them, when the program no longer finds the number it kept on the
+device, when the clock of the device moved 30 days or more away from the time it made the
+number, when the 30 days of a number ended between them, and when one of them is an off command
+of a device whose store did not take the number. Then the record of a first `on` that was held
+back, when its number is above the generation of the setting at the time it arrives, comes
+before that setting: before a shorter period the user set on the screen of the other command,
+before a shorter period the other command had set, and before the settings recorded on top of a
+first `off` that a node without the marking rule recorded with the number of the other command,
+among them a period a node of the marking rule confirmed. The period is then the one the command
+of that record set ([README](../README.md#what-it-does-not-guarantee)). A node of the marking
+rule gives every `off` a generation of the upper half whatever number its command carries, so
+no first `on` that arrives late comes before an `off` such a node recorded.
+
+An off command meets a key without a setting record in the log store in these cases. A device
+that never kept a setting of the key, and whose ledger of the structure before the rebuild says
+that its user had turned the delegation off, sends one by itself after a read that found no
+setting record (`secure-program/src/compat_migrate.js`). On an app build without protected
+screens the screen that offers turning off is one the backend serves. The access log screen of
+the protected screens offers turning off only while it shows the delegation on, and it shows
+that only after a node read or stored a record of `on`, which stays in the log store for its
+retention. A device on which a turning off still waits for its confirmation after that
+retention sends an off command that meets a key without a setting record as well.
 
 A `renew` and a `set` command can carry one more key, as their last: `"peers_mark":true`. With
 it the device states that every node the backend named for that command passed its
