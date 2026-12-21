@@ -500,10 +500,13 @@ device does not send a `set` command again by itself: a change of the period tha
 confirmed is reported to the user as not confirmed. One reply is taken up within the same act
 of the user. When the replies to a `set` command that names a setting state the `on` the screen
 showed with the generation after it and the same period, the program makes the command once
-more with that setting as the one named. A node records such a setting for the second command
-of a first turning on and for a change that sets the period the key has, so what the screen
-showed, that the delegation is on and for how long, is the setting of the key. Every other
-setting the replies state ends the change, and the screen shows that setting.
+more with that setting as the one named. A node records such a setting for a `set` command that
+sets that period and names a setting of the generation of that `on`: the second command of a
+first turning on, a change that sets the period the key has, and, where an `off` or a shorter
+period was recorded in that generation as well, a turning on or a change made on a screen that
+showed that one. In each case what the screen showed, that the delegation is on and for how
+long, is the setting of the key. Every other setting the replies state ends the change, and the
+screen shows that setting.
 
 ## The delegation transfer (`transfer.rs`)
 

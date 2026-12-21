@@ -239,12 +239,12 @@ A guarantee can be checked only when its end is stated. This is where this one e
   by itself), and for a device that reads the records between the two. There a delegation the
   user turned on in this structure is turned off, or its period shortened, without an act of
   the user at that time. Every such record is a row of the access log, the protected screen shows
-  the setting, and the user turns the delegation on again there. For a key whose setting records
-  are of more than one generation, or hold an `off`, the device moves nothing. So an off or a
-  shorter period the user sets with a program before version 100, after a turning on or a change
-  in this structure left such records, stays in the ledgers: the delegation stays as the setting
-  records state it, the protected screen shows that setting, and the user changes it there
-  ([docs/protocol.md](docs/protocol.md)).
+  the setting, and there the user turns the delegation on again or sets the period again. For a
+  key whose setting records are of more than one generation, or hold an `off`, the device moves
+  nothing. So an off or a shorter period the user sets with a program before version 100, after a
+  turning on or a change in this structure left such records, stays in the ledgers: the
+  delegation stays as the setting records state it, the protected screen shows that setting, and
+  the user changes it there ([docs/protocol.md](docs/protocol.md)).
 - **Being visible is not being seen.** What the operator does shows in the tags of this
   repository and the public ledger, in the user's credential log, or, when the operator starts
   an authorization of its own at a provider, in the user's browser: the structure guarantees
