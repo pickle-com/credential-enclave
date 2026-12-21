@@ -390,6 +390,28 @@ store does not take it, an off command leaves with a number made for that sendin
 `set` command that names no setting does not leave: a turning on the user pressed ends as
 failed on the device.
 
+A first turning on a user presses sends two `set` commands, one after the other, on a device
+that runs the secure program of version 111 or later. It is a turning on from a screen that
+showed no setting: the making of the encryption key, and the turning on of a key without a
+setting record. The first command names no setting and carries the number G the device keeps.
+Once a node of the marking rule confirmed its `on`, the second command names that `on` and sets
+the same period. A node records it only when the setting it read is that `on` of the generation
+G, and the record is the same `on` of the generation G + 1. So the second command turns no
+delegation on and sets no period the user did not just set. The outcome of the turning on is
+that of the first command, and a device does not send the second command again by itself: where
+no node recorded it, the key holds the `on` of one generation until its user changes the
+setting again. The two records tell a turning on of the user from an `on` a device moved from
+the structure before the rebuild, which is one `set` command that names no setting and leaves
+the `on` of one generation (below).
+
+Once the second record is stored, a record of the number G that was held back and arrives later
+is of a generation below the setting: the first `off` a node without the marking rule recorded
+with that number, and a first `on` of that number with a shorter period. Each is of a command
+its device made before that turning on, and the setting stays the one the user turned on. Where
+such a record arrives between the two records, the node does not record the second command and
+its reply states the setting it read: the device shows that setting, and the turning on does
+not end as failed.
+
 Two such commands of one key carry different numbers when two devices made them, when a program
 before version 111 made one of them, when the program no longer finds the number it kept on the
 device, when the clock of the device moved 30 days or more away from the time it made the
@@ -403,6 +425,32 @@ among them a period a node of the marking rule confirmed. The period is then the
 of that record set ([README](../README.md#what-it-does-not-guarantee)). A node of the marking
 rule gives every `off` a generation of the upper half whatever number its command carries, so
 no first `on` that arrives late comes before an `off` such a node recorded.
+
+A device that never kept a setting of a key moves what its user had set in the structure before
+the rebuild, without an act of the user at that time (`secure-program/src/compat_migrate.js`).
+That structure is the one of the node pools and the secure programs before version 100, which
+wrote no setting record: a program of it kept, in a ledger on the device, when its user turned
+the delegation on and off and which period was set, and shared that ledger with the devices of
+the account through the backend, sealed under a key derived from the master key. The device
+moves what its own ledger and the shared one say while its app is in front, right after a list a
+node signed, and not once the time of that list is after 2027-11-01T00:00:00Z. For a key without
+a setting record it sends an off command when the ledgers say off, and otherwise a `set` command
+that names no setting and sets the period of the ledgers. It moves nothing where the ledgers
+hold neither a grant nor an act of the user. For a key whose setting records are all the `on` of
+one generation it sends an off command when the ledgers say off, and a `set` command that names
+that `on` and sets the shorter period when the ledgers name one. That is meant for an `on`
+another device of the account moved without having learned of the off or the shorter period, and
+it turns no delegation on and lengthens no period. The program compares the ledger of a device
+with no key, so the `on` of one generation is all that tells such an `on` from one the user
+turned on in this structure. A first turning on of the user leaves the `on` of two generations
+(above) and is passed over, by every version of the program that makes this move (103 and
+later). A key the user turned on holds the `on` of one generation all the same in these cases: a
+program before version 111 turned it on and its setting did not change since; the second record
+of the turning on was not stored, because no reply confirmed the first command or no node
+recorded the second; and a device reads the records between the two, also while the write of the
+second is held back. There the off or the shorter period of an old ledger is moved onto a
+delegation the user turned on in this structure
+([README](../README.md#what-it-does-not-guarantee)).
 
 An off command meets a key without a setting record in the log store in these cases. A device
 that never kept a setting of the key, and whose ledger of the structure before the rebuild says
@@ -441,7 +489,13 @@ reads the change marker has read, and a device cannot tell which change shortens
 nodes go by. A device whose turning off is not confirmed shows that on the protected screen,
 sends no command that carries the user key of that key, and sends the off command again. A
 device does not send a `set` command again by itself: a change of the period that was not
-confirmed is reported to the user as not confirmed.
+confirmed is reported to the user as not confirmed. One reply is taken up within the same act
+of the user. When the replies to a `set` command that names a setting state the `on` the screen
+showed with the generation after it and the same period, the program makes the command once
+more with that setting as the one named. A node records such a setting for the second command
+of a first turning on and for a change that sets the period the key has, so what the screen
+showed, that the delegation is on and for how long, is the setting of the key. Every other
+setting the replies state ends the change, and the screen shows that setting.
 
 ## The delegation transfer (`transfer.rs`)
 
