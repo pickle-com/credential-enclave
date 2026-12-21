@@ -229,10 +229,10 @@
   // How long a device carries the first_gen it made for a key in the set commands of that key that
   // show no setting: while its clock is within 30 days of the time it made the value. Commands that
   // carry one value record one generation, whenever their records reach the log store; two such
-  // commands of a device that still keeps its value get two values only where, by the clock of the
-  // device, the 30 days of that value ended between them. The number stays far below the 365 days
-  // after which the setting records of a key are removed, so that a value is not given to a first
-  // on of the key again once the records that carried it are gone.
+  // commands of a device that still keeps its value get two values only where the clock of the
+  // device left the 30 days around the time it made that value between them. The number stays far
+  // below the 365 days after which the setting records of a key are removed, so that a value is
+  // not given to a first on of the key again once the records that carried it are gone.
   const FIRST_GEN_LIFE_MS = 2592000000;
   // The shortest interval between two renewals of one key in one runtime.
   const RENEW_INTERVAL_MS = 600000;
@@ -1969,15 +1969,18 @@
    *  that finds no record. The connection of a node to the log store passes through the operator
    *  domain, which can hold the write of a record back and let it reach the store later. The
    *  commands a device makes for a key with one kept value carry one first_gen, so their records
-   *  are of one generation, and the one that arrives late lengthens no period the device had
-   *  confirmed in between: a period set on a screen that showed the on of either record is of the
-   *  generation after it, and of two records of on of one generation the shorter period comes
-   *  first. Were the first_gen of each command its own, a record that arrives late with the higher
-   *  one would come before a shorter period the user set on the screen of the other, and lengthen
-   *  it.
+   *  are of one generation, and the one that arrives late lengthens no period the user set on a
+   *  screen that showed the on of one of them: that period is of the generation after it, and of
+   *  two records of on of one generation the shorter period comes first. Were the first_gen of
+   *  each command its own, a record that arrives late with the higher one would come before a
+   *  shorter period the user set on the screen of the other, and lengthen it. A period set on a
+   *  screen that showed another setting is not covered: the settings recorded on top of a first
+   *  off that a node without the marking rule recorded while the record was held back can be of
+   *  generations below it.
    *
-   *  A value is not carried for longer: a generation a key had is not given to a first on of that
-   *  key again once the records of the key are gone at the end of their retention. */
+   *  A value is not carried for longer: by the clock of the device, the time it is carried ends
+   *  long before the records of the key are gone at the end of their retention, so a first on
+   *  made after that gets another generation than the key had. */
   function firstOnGen(keyId) {
     const now = native.nowMs();
     const kept = readStored("first_gen." + keyId);

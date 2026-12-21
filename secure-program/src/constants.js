@@ -12,10 +12,10 @@ const FIRST_GEN_BOUND = 4503599627370496;
 // How long a device carries the first_gen it made for a key in the set commands of that key that
 // show no setting: while its clock is within 30 days of the time it made the value. Commands that
 // carry one value record one generation, whenever their records reach the log store; two such
-// commands of a device that still keeps its value get two values only where, by the clock of the
-// device, the 30 days of that value ended between them. The number stays far below the 365 days
-// after which the setting records of a key are removed, so that a value is not given to a first
-// on of the key again once the records that carried it are gone.
+// commands of a device that still keeps its value get two values only where the clock of the
+// device left the 30 days around the time it made that value between them. The number stays far
+// below the 365 days after which the setting records of a key are removed, so that a value is
+// not given to a first on of the key again once the records that carried it are gone.
 const FIRST_GEN_LIFE_MS = 2592000000;
 // The shortest interval between two renewals of one key in one runtime.
 const RENEW_INTERVAL_MS = 600000;

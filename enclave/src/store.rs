@@ -1753,7 +1753,7 @@ pub async fn mark(node: &Node, boot: &Boot, key_id: &str) -> bool {
 /// node that reads the change marker instead of the names ([`read_behind_marker`]) relies on
 /// this order and on this limit. A call with `to` that names no hashed bucket (the numbered
 /// bucket alone, or neither) writes the new version of the change marker and no notice: the
-/// command that calls it answers `ok` for a setting another node recorded, and a node that
+/// command that calls it answers `ok` for a setting that was recorded before, and a node that
 /// reads the change marker lists the names again behind this version.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_setting(

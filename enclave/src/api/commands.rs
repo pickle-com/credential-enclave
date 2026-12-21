@@ -363,8 +363,8 @@ struct Change {
 /// command sets only when the setting it read is that one.
 ///
 /// A reply of `ok` follows a new version of the change marker of the key this node wrote
-/// behind its reading: with the record, or alone when another node recorded the setting of
-/// the same act before (`store::write_setting`). A device that confirms a change by the reply
+/// behind its reading: with the record, or alone when the setting the command sets was
+/// recorded before (`store::write_setting`). A device that confirms a change by the reply
 /// of a node whose binding states a marking rule relies on it.
 async fn set(
     node: &Arc<Node>,
@@ -404,10 +404,13 @@ async fn set(
         now_ms,
         change.peers_mark,
     );
-    // 3. Another node of the assignment recorded the setting of the same act before. A bucket
-    // of the key that holds no record of it gets one first: a write of that record to one of
-    // the two buckets failed. The node writes a new version of the change marker in either
-    // case: the node that recorded the setting may be one without the marking rule.
+    // 3. The setting the command sets is recorded already: by another node of the assignment
+    // for the same act, or for another command that set the same setting (a device carries
+    // one `first_gen` in the set commands of a key that name no setting, and two devices can
+    // set one period on screens that showed one setting). A bucket of the key that holds no
+    // record of it gets one first: a write of that record to one of the two buckets failed.
+    // The node writes a new version of the change marker whether or not it writes that
+    // record: the node that recorded the setting may be one without the marking rule.
     if read == Some(target) {
         let to = records.lacking(&target);
         if !store::write_setting(node, boot, key_id, &name_key, log_pk, &target, "set", to).await {

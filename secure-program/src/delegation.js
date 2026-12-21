@@ -135,15 +135,18 @@ function randomGen() {
  *  that finds no record. The connection of a node to the log store passes through the operator
  *  domain, which can hold the write of a record back and let it reach the store later. The
  *  commands a device makes for a key with one kept value carry one first_gen, so their records
- *  are of one generation, and the one that arrives late lengthens no period the device had
- *  confirmed in between: a period set on a screen that showed the on of either record is of the
- *  generation after it, and of two records of on of one generation the shorter period comes
- *  first. Were the first_gen of each command its own, a record that arrives late with the higher
- *  one would come before a shorter period the user set on the screen of the other, and lengthen
- *  it.
+ *  are of one generation, and the one that arrives late lengthens no period the user set on a
+ *  screen that showed the on of one of them: that period is of the generation after it, and of
+ *  two records of on of one generation the shorter period comes first. Were the first_gen of
+ *  each command its own, a record that arrives late with the higher one would come before a
+ *  shorter period the user set on the screen of the other, and lengthen it. A period set on a
+ *  screen that showed another setting is not covered: the settings recorded on top of a first
+ *  off that a node without the marking rule recorded while the record was held back can be of
+ *  generations below it.
  *
- *  A value is not carried for longer: a generation a key had is not given to a first on of that
- *  key again once the records of the key are gone at the end of their retention. */
+ *  A value is not carried for longer: by the clock of the device, the time it is carried ends
+ *  long before the records of the key are gone at the end of their retention, so a first on
+ *  made after that gets another generation than the key had. */
 function firstOnGen(keyId) {
   const now = native.nowMs();
   const kept = readStored("first_gen." + keyId);
