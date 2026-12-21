@@ -16,6 +16,7 @@ is recorded in the public ledger and approved by an operator signature.
 | `SCREENS_SHA256` | The SHA-256 of the definition of the protected screens this source names: 64 hexadecimal digits and one line feed. Without this file the source names no definition |
 | `src/*.js` | The modules of the source, in the order `build.mjs` lists them. They are script fragments without `import` and `export`: the assembly joins them into the scope of one function |
 | `screens/contract.json` | For every protected screen, the values the program hands it and the actions it takes |
+| `required-node-binding.json` | What the binding of a node must state for the program to take an answer of that node as the confirmation of a change of a setting: one JSON object of the members of a binding that are numbers of rules, each with the lowest number the program takes, and one line feed (`{"mark":1}`). A program that requires nothing of a binding has no such file. The file goes into the folder of the program release beside the source, and the operator serves a program release in an env only where every node states what the file names |
 | `build.mjs` | The assembly |
 | `check.mjs` | The checks |
 | `tests/` | The tests, the models they run the program in (`harness.mjs`, `earlier.mjs`, `parties.mjs`, `crypto.mjs`), the comparison with `protocol/vectors.json` (`vectors.mjs`) and the runner against a backend (`run-backend.mjs`) |
@@ -87,6 +88,7 @@ node secure-program/check.mjs --release 100    # every check, for the release of
 | `assembly` | The committed `secure-program.js` is, byte for byte, what `build.mjs` writes |
 | `evaluate` | The source evaluates where every read of `native` throws, and registers `secureProgram` with the version of `VERSION`, the procedures, `onEvent` and the SHA-256 of the definition it names |
 | `contract` | `screens/contract.json` names values and actions for every protected screen, and no screen, value or action of the program release before is gone |
+| `binding` | `required-node-binding.json` holds, byte for byte, what the program requires of the binding of a node, and is not in the folder when the program requires nothing. What the program requires is read from the program: its verification is called with the document of a development node whose binding states the marking rule 0, 1, 2 and so on, and the lowest rule for which the verification returns a node that marks is the number |
 | `vectors` | The cases of `protocol/vectors.json` give, in the implementation of the program, the results that file states |
 | `tests` | The tests of `tests/` pass |
 
