@@ -465,6 +465,66 @@ test("a first turning on on the access log screen ends when its first command is
   }
 });
 
+test("a first turning on waits for its second command on a runtime that handed a program over", async () => {
+  // The backend of these devices (env local) serves another source of the running version: the
+  // program hands it to the app binary at the first event, and the app binary would put the
+  // runtime away once no procedure is in progress and no protected screen is open.
+  const served = (world) => {
+    const other = SOURCE + "// another source\n";
+    const version = Number(/\n {2}const VERSION = ([0-9]+);\n/.exec(SOURCE)[1]);
+    world.programs = [{
+      version: version, sha256: c.sha256(c.utf8(other)).toString("hex"), source: other, proof: null, operator_signature: null,
+    }];
+  };
+  // The answers to the second command come late: the action ends when they came, not before.
+  {
+    const world = new World();
+    served(world);
+    const { device, keys } = keyed(world);
+    await device.event("start");
+    assert.equal(device.accepted.length, 1);
+    await open(device, "open_access_log", {});
+    const screen = device.screen;
+    await arm(device);
+    const held = holdSecondCommands(world);
+    const began = world.clock.now;
+    let ended = false;
+    const acting = device.action("set_delegation", { enabled: true });
+    acting.then(() => { ended = true; }, () => { ended = true; });
+    await world.clock.advance(0);
+    // The first command is confirmed, the second is with the backend, and the action goes on.
+    assert.equal(world.sent("/api/secure/v4/commands").length, 2);
+    assert.equal(ended, false);
+    const first = device.kept("delegation." + keys.keyId).setting;
+    assert.equal(first.state, "on");
+    held.open();
+    await world.clock.until(acting);
+    assert.equal(world.clock.now, began);
+    assert.deepEqual(device.kept("delegation." + keys.keyId).setting, setting(first.gen + 1, "on", 30));
+    assert.deepEqual(screen.values.setting, { state: "on", days: 30 });
+    assert.equal(world.received("set").length, 6);
+  }
+  // No answer to the second command ever comes: the action ends as confirmed when the time of
+  // that request is over.
+  {
+    const world = new World();
+    served(world);
+    const { device, keys } = keyed(world);
+    await device.event("start");
+    assert.equal(device.accepted.length, 1);
+    await open(device, "open_access_log", {});
+    const screen = device.screen;
+    await arm(device);
+    holdSecondCommands(world);
+    const began = world.clock.now;
+    await act(device, "set_delegation", { enabled: true });
+    assert.equal(world.clock.now - began, 40000);
+    assert.deepEqual(screen.values.setting, { state: "on", days: 30 });
+    assert.equal(device.kept("delegation." + keys.keyId).setting.state, "on");
+    assert.equal(world.received("set").length, 6);
+  }
+});
+
 test("a turning off pressed while the second command of a first turning on is on its way leaves at once and stands", async () => {
   // late: the nodes receive the second command only after the off command. Otherwise they recorded
   // it before the off command came, and its answers are the ones that come late.

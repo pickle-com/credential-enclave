@@ -607,9 +607,18 @@ function sendSecond(key, first, days, turn, ahead) {
  *  the turning on then ends once those requests are with the app binary, which takes the steps of
  *  this runtime that seal the commands and no answer. So the second command has left when the
  *  procedure or the action of the turning on ends, and an app binary that puts this runtime away
- *  at that end (a newer program it holds ready) does so after the requests were given to it. Where
- *  the list did not come yet or another command stands at the gate, the turning on does not wait:
- *  the second command leaves when its turn comes, if this runtime still runs then.
+ *  shortly after that end (it took a newer program from this runtime while the second command was
+ *  on its way) does so after the requests were given to it. Where the list did not come yet or
+ *  another command stands at the gate, the turning on does not wait: the second command leaves
+ *  when its turn comes, if this runtime still runs then.
+ *
+ *  One runtime waits for the second command to be over all the same: the one that handed a
+ *  program of a higher version to the app binary (handedOver). That app binary puts this runtime
+ *  away as soon as the procedure or the screen of the turning on ended, and on some platforms it
+ *  ends the requests this runtime gave it at that moment. So the turning on ends there only once
+ *  the second command is over, which is within the time of the change at the latest, and the
+ *  second record is not lost to the change of the program. The kept setting then follows what the
+ *  answers to the second command stated before the turning on ends.
  *
  *  Returns {setting, changed: true}: setting is the on the first command set. */
 async function firstOn(key, days, turn) {
@@ -620,7 +629,8 @@ async function firstOn(key, days, turn) {
   changeOutcome(await sendSet(key, null, days, first.gen, turn), null, first);
   const straight = listed && commandState(key.keyId).running === 0;
   const left = sendSecond(key, first, days, turn, ahead);
-  if (straight) await left;
+  if (handedOver()) await secondOnItsWay(key.keyId);
+  else if (straight) await left;
   return { setting: first, changed: true };
 }
 
