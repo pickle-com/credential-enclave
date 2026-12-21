@@ -212,6 +212,7 @@ fn a_run_without_a_verdict_ends_with_the_status_2() {
         &["opening"],
         &["statement", &proof],
         &["attest", &proof],
+        &["binding", &proof],
     ] {
         let (status, output, error) = run(arguments);
         assert_eq!((status, output.as_str()), (2, ""), "{arguments:?}");
@@ -227,4 +228,26 @@ fn a_run_without_a_verdict_ends_with_the_status_2() {
     let (status, _, error) = run(&["statement", &proof, &proof]);
     assert_eq!(status, 1);
     assert!(error.contains("is no release statement"), "{error}");
+}
+
+#[test]
+fn binding_writes_the_rules_a_node_of_this_source_states_in_its_binding() {
+    // The marking rule of this source is not 0, so the line names it. A workflow compares this
+    // line with the file of a release pin, and reads `is no subcommand` of a tool built from a
+    // commit before this subcommand as a release whose nodes state no rule.
+    let (status, output, error) = run(&["binding"]);
+    assert_eq!(
+        (status, output, error.as_str()),
+        (
+            0,
+            format!("{{\"mark\":{}}}\n", credential_enclave_protocol::MARK),
+            ""
+        )
+    );
+    let (status, _, error) = run(&["no-such-subcommand"]);
+    assert_eq!(status, 2);
+    assert!(
+        error.starts_with("credential-enclave-verify: no-such-subcommand is no subcommand\n"),
+        "{error}"
+    );
 }
