@@ -70,14 +70,18 @@ function follow(keyId, known, marked) {
 // What the runtime remembers of each key, in memory only: running (the commands in progress),
 // started (a count that rises with every command that starts), gate (the commandGate: the commands
 // of one key run one after another), renewedAt (when the last renewal came to a result), settling
-// (the work of keepNoRecord in progress) and deadlineMs (the latest end of the delegation the
-// nodes stated in their answers to the last command; 0 when none stated one).
+// (the work of keepNoRecord in progress), deadlineMs (the latest end of the delegation the
+// nodes stated in their answers to the last command; 0 when none stated one) and second (the
+// second command of a first turning on that is on its way, {over, giveWay, gave}; null when none
+// is: sendSecond).
 const commandStates = new Map();
 
 function commandState(keyId) {
   let state = commandStates.get(keyId);
   if (state === undefined) {
-    state = { running: 0, started: 0, gate: Promise.resolve(), renewedAt: null, settling: null, deadlineMs: 0 };
+    state = {
+      running: 0, started: 0, gate: Promise.resolve(), renewedAt: null, settling: null, deadlineMs: 0, second: null,
+    };
     commandStates.set(keyId, state);
   }
   return state;
@@ -259,20 +263,35 @@ function listNodes(turn) {
   return api("POST", "/api/secure/v4/nodes", {}, null, NODES_TIMEOUT_MS, turn);
 }
 
+// What a command that gives way waits for comes to this value once the command is told to give
+// way (carryCommands), and so does what the second command of a first turning on came to when it
+// gave way (secondOnItsWay).
+const GAVE_WAY = {};
+
 /** The work of sendCommands inside the gate of the key. */
-async function carryCommands(key, make, turn, guard, ahead) {
+async function carryCommands(key, make, turn, guard, ahead, way, handed) {
   const ended = function (failure) { return { replies: [], stated: "unknown", failure: failure }; };
-  if (guard !== undefined && guard !== null) {
-    const refused = guard();
-    if (refused !== null) return ended(refused);
-  }
+  const refusal = function () { return guard === undefined || guard === null ? null : guard(); };
+  const givesWay = way !== undefined && way !== null;
+  // What the work waits for, or GAVE_WAY when the command is told to give way first.
+  const awaited = function (promise) { return givesWay ? Promise.race([promise, way]) : promise; };
+  const refused = refusal();
+  if (refused !== null) return ended(refused);
   let listed = null;
   try {
     // A list asked for ahead serves this command when it came; otherwise the list is asked for now.
-    const early = ahead === undefined || ahead === null ? null : await ahead;
-    listed = early !== null && early.ok ? early.value : await listNodes(turn);
+    const early = ahead === undefined || ahead === null ? null : await awaited(ahead);
+    if (early === GAVE_WAY) return ended("delegation_off");
+    listed = early !== null && early.ok ? early.value : await awaited(listNodes(turn));
   } catch (error) {
     return ended(failureCode(error));
+  }
+  if (listed === GAVE_WAY) return ended("delegation_off");
+  // A command that gives way is made for the device as it stands once its list came: the guard
+  // is asked once more, so no such command is made after the user turned the delegation off.
+  if (givesWay) {
+    const late = refusal();
+    if (late !== null) return ended(late);
   }
   const userId = listed.user_id;
   if (typeof userId !== "string" || userId === "") return ended("unavailable");
@@ -305,11 +324,16 @@ async function carryCommands(key, make, turn, guard, ahead) {
   // The backend carries at most eight commands in one request.
   const groups = [];
   for (let at = 0; at < sent.length; at += 8) groups.push(sent.slice(at, at + 8));
-  const outcomes = await Promise.all(groups.map(function (group) {
+  const requests = groups.map(function (group) {
     return settled(api("POST", "/api/secure/v4/commands", {
       commands: group.map(function (one) { return { route: one.route, envelope: one.envelope }; }),
     }, null, COMMAND_TIMEOUT_MS, turn));
-  }));
+  });
+  // Every request that carries the commands is with the app binary from here on.
+  if (handed !== undefined && handed !== null) handed();
+  const outcomes = await awaited(Promise.all(requests));
+  // The command gave way while its requests were on their way: what the nodes answer is dropped.
+  if (outcomes === GAVE_WAY) return ended("delegation_off");
   const replies = [];
   groups.forEach(function (group, index) {
     const outcome = outcomes[index];
@@ -344,12 +368,18 @@ async function carryCommands(key, make, turn, guard, ahead) {
  *  function throws no failure. Of the node that answered, an answer keeps whether its binding
  *  states a marking rule (node_marks) and nothing else. ahead, when given, is the settled outcome
  *  of a request for the nodes that was sent before this work began (listNodes): its list serves
- *  this command when it came, so the command leaves without waiting for that request. */
-async function sendCommands(key, make, turn, guard, ahead) {
+ *  this command when it came, so the command leaves without waiting for that request. way, when
+ *  given, is a promise that comes to GAVE_WAY once the command is to give way: the work then ends
+ *  with the failure delegation_off without waiting any longer, whether for the list of the nodes
+ *  or for the answers to its requests, and what the nodes answer after that is dropped. The guard
+ *  of such a command is asked a second time when the list of the nodes came. handed, when given,
+ *  is called once every request that carries the commands was given to the app binary, and not
+ *  when the work ends before that. */
+async function sendCommands(key, make, turn, guard, ahead, way, handed) {
   const state = commandState(key.keyId);
   state.started += 1;
   state.running += 1;
-  const run = state.gate.then(function () { return carryCommands(key, make, turn, guard, ahead); });
+  const run = state.gate.then(function () { return carryCommands(key, make, turn, guard, ahead, way, handed); });
   const over = function () { state.running -= 1; };
   state.gate = run.then(over, over);
   try {
@@ -445,8 +475,8 @@ async function resendOffs(judged) {
 /** Sends one set command of a key to every verified node of the assignment: shown is the setting
  *  the command shows (null: no record of a setting), days the period it sets. A node reads the
  *  first_gen of a command that shows no setting, and of no other. */
-function sendSet(key, shown, days, firstGen, turn, ahead) {
-  return sendCommands(key, function (base) { return setCommand(key, base, shown, days, firstGen); }, turn, null, ahead);
+function sendSet(key, shown, days, firstGen, turn) {
+  return sendCommands(key, function (base) { return setCommand(key, base, shown, days, firstGen); }, turn);
 }
 
 /** What the answers to one set command come to. shown is the setting the command showed and target
@@ -475,12 +505,73 @@ function changeOutcome(sent, shown, target) {
 }
 
 /** Whether a setting the answers stated is the on a screen showed, one generation on: an on of
- *  the generation after shown with the period of shown. A node records such a setting for the
- *  second command of a first turning on (firstOn) and for a change that sets the period the key
- *  has. The delegation is on for the period the screen showed in either case. */
+ *  the generation after shown with the period of shown. A node records such a setting for a set
+ *  command that sets that period and shows a setting of the generation of shown: the second
+ *  command of a first turning on (firstOn), a change that sets the period the key has, and,
+ *  where an off or a shorter period was recorded in that generation as well, a turning on or a
+ *  change made on a screen that showed that one. The delegation is on for the period the screen
+ *  showed in each case. */
 function sameOnAfter(stated, shown) {
   return stated !== "unknown" && stated !== null && shown.state === "on" && stated.state === "on" &&
     stated.gen === shown.gen + 1 && stated.days === shown.days;
+}
+
+/** The second command of a first turning on that is on its way for a key (sendSecond), or null
+ *  when none is: a promise of what the command came to once it is over. That is the setting its
+ *  answers stated (the kept setting followed it by then), "unknown" when they stated none, or
+ *  GAVE_WAY when the command gave way to a turning off. The promise ends with no failure, and no
+ *  later than the time of the change the command is part of. */
+function secondOnItsWay(keyId) {
+  const second = commandState(keyId).second;
+  return second === null ? null : second.over;
+}
+
+/** Sends the second command of a first turning on (firstOn) and waits for none of its answers:
+ *  it shows the on (first) the first command set and sets the same period. The command takes its
+ *  place at the gate of the key at once and is made within turn, the time of the change it is
+ *  part of. While it is on its way the runtime keeps it for the key (secondOnItsWay).
+ *
+ *  It carries the user key and the action of the user it belongs to has ended, so it is made
+ *  like a renewal: only while the device knows that the delegation is on (renewGuard), asked when
+ *  the gate is held and once more when the list of its nodes came. The kept setting follows what
+ *  its answers state (sendCommands).
+ *
+ *  It gives way to a turning off (turnOff): from then on it is not made when it was not made yet,
+ *  and when its requests are on their way it stops waiting for the answers, which are dropped. A
+ *  turning off waits behind no command whose answers change nothing of what the user did.
+ *
+ *  It gives way to no set command. A set command the user makes while it is on its way is made
+ *  when it is over (the screen that takes the confirmation waits: afterSecond, compatSetGrantDays),
+ *  so two set commands of one device are never with the nodes at one time. Were they, a node could
+ *  record the second command first and another the change first, and the device would judge the
+ *  change by whichever answers reached it.
+ *
+ *  Returns a promise that ends once the requests that carry the command were given to the app
+ *  binary, or once the command is over without that. */
+function sendSecond(key, first, days, turn, ahead) {
+  const state = commandState(key.keyId);
+  const entry = { over: null, giveWay: noop, gave: false };
+  const way = new Promise(function (resolve) {
+    entry.giveWay = function () {
+      entry.gave = true;
+      resolve(GAVE_WAY);
+    };
+  });
+  let handed = noop;
+  const left = new Promise(function (resolve) { handed = resolve; });
+  const sending = (async function () {
+    const firstGen = randomGen();
+    const sent = await sendCommands(key, function (base) { return setCommand(key, base, first, days, firstGen); },
+      turn, renewGuard(key), ahead, way, handed);
+    return sent.stated;
+  })();
+  entry.over = sending.then(null, function () { return "unknown"; }).then(function (stated) {
+    handed();
+    if (state.second === entry) state.second = null;
+    return entry.gave ? GAVE_WAY : stated;
+  });
+  state.second = entry;
+  return left;
 }
 
 /** The first turning on of a key by an operation of the user: the screen showed no setting. Two
@@ -498,22 +589,39 @@ function sameOnAfter(stated, shown) {
  *  turning on the user pressed in the rebuilt structure leaves two generations, so no such device
  *  takes it for the move.
  *
- *  The turning on is the first command, and what the second comes to changes nothing of the
- *  outcome. When no answer to the second states a setting, the key may hold the on of one
- *  generation until the user changes the setting again: the program does not send the command
- *  again by itself. When another setting leads by then (a command of another device changed the
- *  setting between the two commands, or a record whose write was held back reached the log
- *  store), the kept setting follows it and the screen shows it. The list of
- *  the nodes for the second command is asked for before the first leaves, so the second leaves as
- *  soon as the first is confirmed: a device that reads the setting records between the two
- *  records reads the on of one generation. Returns {setting, changed: true}: setting is the one
- *  the answers to the second command stated, or the first on when they stated none. */
+ *  The turning on is the first command, and it ends when that command is confirmed: the second
+ *  command leaves in that moment and the turning on waits for none of its answers (sendSecond),
+ *  so the user waits no longer than for one command, also when no answer to the second ever
+ *  comes. What the second comes to changes nothing of the outcome. When no answer to it states a
+ *  setting, the key may hold the on of one generation until the user changes the setting again:
+ *  the program does not send the command again by itself. When another setting leads by then (a
+ *  command of another device changed the setting between the two commands, or a record whose
+ *  write was held back reached the log store), the kept setting follows it once the answers came,
+ *  and a screen that showed the first on shows it then (followSecond). The list of the nodes for
+ *  the second command is asked for before the first leaves, so the second leaves as soon as the
+ *  first is confirmed: a device that reads the setting records between the two records reads the
+ *  on of one generation.
+ *
+ *  Where that list came and no other command of the key stands at the gate, nothing of the
+ *  network stands between the confirmation of the first command and the requests of the second:
+ *  the turning on then ends once those requests are with the app binary, which takes the steps of
+ *  this runtime that seal the commands and no answer. So the second command has left when the
+ *  procedure or the action of the turning on ends, and an app binary that puts this runtime away
+ *  at that end (a newer program it holds ready) does so after the requests were given to it. Where
+ *  the list did not come yet or another command stands at the gate, the turning on does not wait:
+ *  the second command leaves when its turn comes, if this runtime still runs then.
+ *
+ *  Returns {setting, changed: true}: setting is the on the first command set. */
 async function firstOn(key, days, turn) {
   const first = { gen: keptFirstGen(key.keyId), state: "on", days: days };
+  let listed = false;
   const ahead = settled(listNodes(turn));
+  ahead.then(function (outcome) { listed = outcome.ok; });
   changeOutcome(await sendSet(key, null, days, first.gen, turn), null, first);
-  const again = await sendSet(key, first, days, randomGen(), turn, ahead);
-  return { setting: again.stated === "unknown" ? first : again.stated, changed: true };
+  const straight = listed && commandState(key.keyId).running === 0;
+  const left = sendSecond(key, first, days, turn, ahead);
+  if (straight) await left;
+  return { setting: first, changed: true };
 }
 
 /** Turns the delegation of a key on for days (1 to 30), by an operation of the user. seen is the
@@ -556,7 +664,13 @@ async function changeSetting(key, days, seen, turn) {
  *  recorded adds no version to the change marker, and a node that reads the change marker in the
  *  place of the setting records would go on using the key. An answer that states "no record"
  *  does not confirm it either: its node could not record the off. The delegations the nodes of
- *  the structure before the rebuild hold are revoked as well (compatRevokeEarlier). */
+ *  the structure before the rebuild hold are revoked as well (compatRevokeEarlier).
+ *
+ *  The second command of a first turning on that is on its way for the key gives way (sendSecond),
+ *  so the off command leaves at once. Whatever comes of that second command, the off stands: a
+ *  node records the second command only where the setting it read is the first on, as the on of
+ *  the generation after it, and the off a node of the marking rule records is of the upper half
+ *  of the generations and above it; a node that read the off records nothing for it. */
 async function turnOff(key, turn) {
   const own = innerTurn(CHANGE_DEADLINE_MS, turn);
   const kept = keptDelegation(key.keyId);
@@ -566,6 +680,8 @@ async function turnOff(key, turn) {
   });
   publishState();
   compatRevokeEarlier(key).then(noop, noop);
+  const second = commandState(key.keyId).second;
+  if (second !== null) second.giveWay();
   const sent = await sendOff(key, own);
   return {
     confirmed: sent.stated !== "unknown" && sent.stated !== null && sent.stated.state === "off" &&

@@ -52,21 +52,33 @@ function keptLogValues(view) {
 }
 
 /** Hands the setting of the selected key to the screen as the device knows it now. read is
- *  whether a node stated it in this screen. */
-function showLogSetting(view, setting, read) {
+ *  whether a node stated it in this screen. anew is whether the screen shows another setting by
+ *  this than it showed: a confirmation is then taken only after SCREEN_ARM_MS (reshowScreen). */
+function showLogSetting(view, setting, read, anew) {
   const kept = keptDelegation(view.selected);
   view.seen = setting;
   if (read) view.confirmed = true;
-  updateScreen(view.session, {
+  const values = {
     setting: shownSetting(setting, kept), setting_read: view.confirmed, off_pending: kept !== null && kept.off_pending,
-  });
+  };
+  if (anew === true) reshowScreen(view.session, values);
+  else updateScreen(view.session, values);
+}
+
+/** Whether the screen of a view would show another setting {state, days} by shown than it shows. */
+function showsAnother(view, shown) {
+  const was = view.session.values.setting;
+  return was.state !== shown.state || was.days !== shown.days;
 }
 
 /** Reads the first content of the selected key on the read line and hands it to the screen, then
  *  counts the uses of the last seven days page by page. A read the user left behind (another key,
  *  a closed screen) hands nothing. A read a newer read of the same key waits behind hands nothing
  *  it read; when it could not read, it says so, so the screen does not go on saying that it reads
- *  for the time of two reads. */
+ *  for the time of two reads. While the second command of a first turning on of the key is on its
+ *  way, the action that turned the delegation on is over and the user looks at what it showed: a
+ *  read that shows another setting then is taken as in followSecond, and a confirmation waits
+ *  SCREEN_ARM_MS from it. */
 function startLogRead(view) {
   const keyId = view.selected;
   const key = view.keys.get(keyId);
@@ -86,12 +98,15 @@ function startLogRead(view) {
     const kept = keptDelegation(keyId);
     view.seen = first.setting_read ? first.setting : kept === null ? null : kept.setting;
     if (first.setting_read) view.confirmed = true;
-    updateScreen(view.session, {
+    const shown = shownSetting(view.seen, kept);
+    const values = {
       read_state: first.events_read ? "read" : "unread",
       read_text: first.read_ms === 0 ? null : formatTime(first.read_ms, "stamp"),
-      setting: shownSetting(view.seen, kept), setting_read: view.confirmed, off_pending: kept !== null && kept.off_pending,
+      setting: shown, setting_read: view.confirmed, off_pending: kept !== null && kept.off_pending,
       days: rowDays(view.rows), has_more: first.has_more, older_state: "idle",
-    });
+    };
+    if (secondOnItsWay(keyId) !== null && showsAnother(view, shown)) reshowScreen(view.session, values);
+    else updateScreen(view.session, values);
     if (first.first !== null) {
       fillSummary(key, first.first, function (counted) {
         if (current()) updateScreen(view.session, { summary: counted });
@@ -108,9 +123,59 @@ function currentLogKey(view) {
   return key;
 }
 
+/** The screen and the second command of a first turning on (sendSecond). The action or the
+ *  procedure that turned the delegation on ended when the first command was confirmed, and the
+ *  second command is on its way. Once it is over, and the screen still shows that key, the screen
+ *  follows what the device keeps when the answers stated a setting, and the first content is read
+ *  anew. When the screen shows another setting by that (another setting came to lead between the
+ *  two commands), a confirmation is taken only after SCREEN_ARM_MS from then: the user confirms
+ *  what the screen shows now. A command that gave way to a turning off is not followed: that
+ *  turning off shows what it came to. Returns the promise of that following, or null when no
+ *  second command of the key is on its way. One command is followed once by one screen. */
+function followSecond(view, keyId) {
+  const over = secondOnItsWay(keyId);
+  if (over === null) return null;
+  if (view.following !== null && view.following.over === over) return view.following.done;
+  const done = over.then(function (stated) {
+    if (view.following !== null && view.following.over === over) view.following = null;
+    if (stated === GAVE_WAY || view.session.ended || view.selected !== keyId) return;
+    if (stated !== "unknown") {
+      const kept = keptDelegation(keyId);
+      const setting = kept === null ? null : kept.setting;
+      showLogSetting(view, setting, true, showsAnother(view, shownSetting(setting, kept)));
+    }
+    startLogRead(view);
+  }).then(noop, noop);
+  view.following = { over: over, done: done };
+  return done;
+}
+
+/** The setting a set command of the screen names. A confirmation the user gave while the second
+ *  command of a first turning on of the key is on its way waits for that command to be over and
+ *  for the screen to have followed it (followSecond), before the time of the change begins: two
+ *  set commands of one device are never with the nodes at one time, and the command of the user
+ *  names the setting the second command left. When the screen shows another setting {state, days}
+ *  after that than it showed at the press (the answers of the second command stated a setting
+ *  another command had recorded in between), the confirmation is not taken, with too_early, the
+ *  failure of a confirmation that came before the screen showed what it shows: a period is set
+ *  and a delegation turned on only from a screen that showed the setting. No command leaves for
+ *  it. A screen that closed while it waited takes no confirmation either. */
+async function afterSecond(view, key) {
+  const pressed = view.session.values.setting;
+  const followed = followSecond(view, key.keyId);
+  if (followed === null) return view.seen;
+  await followed;
+  if (view.session.ended) throw fail("screen_closed", "access_log");
+  const shown = view.session.values.setting;
+  if (shown.state !== pressed.state || shown.days !== pressed.days) throw fail("too_early", "the setting the screen showed");
+  return view.seen;
+}
+
 /** One operation on the setting of the selected key. operation returns whether a node confirmed
  *  that the setting is recorded. The screen follows what the device keeps afterwards, whatever the
- *  operation came to, and the first content is read anew: the rows of the setting records changed. */
+ *  operation came to, and the first content is read anew: the rows of the setting records changed.
+ *  An operation that left the second command of a first turning on on its way is followed once
+ *  more when that command is over (followSecond). */
 async function logOperation(view, operation) {
   const keyId = view.selected;
   try {
@@ -127,6 +192,7 @@ async function logOperation(view, operation) {
     throw error;
   } finally {
     if (view.selected === keyId) startLogRead(view);
+    followSecond(view, keyId);
   }
   return {};
 }
@@ -146,7 +212,7 @@ async function openAccessLogProcedure(args, turn) {
   });
   const view = {
     session: null, keys: keys, accountKeyId: accountKeyId, selected: order.length === 0 ? null : order[0],
-    seen: null, confirmed: false, rows: [], reads: 0,
+    seen: null, confirmed: false, rows: [], reads: 0, following: null,
   };
   const values = Object.assign({
     keys: order.map(function (keyId) { return { key_id: keyId, short: keyId.slice(0, 4), current: keyId === accountKeyId }; }),
@@ -182,6 +248,7 @@ async function openAccessLogProcedure(args, turn) {
       view.selected = given.key_id;
       updateScreen(view.session, keptLogValues(view));
       startLogRead(view);
+      followSecond(view, view.selected);
       return {};
     } },
     set_delegation: { confirm: true, run: async function (given, actionTurn) {
@@ -189,8 +256,10 @@ async function openAccessLogProcedure(args, turn) {
       if (given.enabled) {
         const key = currentLogKey(view);
         const days = view.session.values.setting.days;
-        const seen = view.seen;
-        return logOperation(view, async function () { return (await changeSetting(key, days, seen, actionTurn)).changed; });
+        return logOperation(view, async function () {
+          const seen = await afterSecond(view, key);
+          return (await changeSetting(key, days, seen, actionTurn)).changed;
+        });
       }
       const key = view.keys.get(view.selected);
       if (key === undefined) throw fail("invalid_state", "no key");
@@ -201,14 +270,21 @@ async function openAccessLogProcedure(args, turn) {
       if (days === null) throw fail("invalid_input", "days");
       const key = currentLogKey(view);
       if (view.session.values.setting.state !== "on") throw fail("invalid_state", "the delegation is off");
-      const seen = view.seen;
-      return logOperation(view, async function () { return (await changeSetting(key, days, seen, actionTurn)).changed; });
+      return logOperation(view, async function () {
+        const seen = await afterSecond(view, key);
+        return (await changeSetting(key, days, seen, actionTurn)).changed;
+      });
     } },
   };
   let session = null;
   session = await showScreen("access_log", values, Object.assign(actions, closingActions(function () { endScreen(session, {}); })));
   view.session = session;
-  if (view.selected !== null) startLogRead(view);
+  if (view.selected !== null) {
+    startLogRead(view);
+    // The second command of a first turning on can be on its way when the screen opens: the screen
+    // of the key creation closed when the first command was confirmed.
+    followSecond(view, view.selected);
+  }
   // The procedure ends with {} however the screen closed.
   return { finished: session.finished.then(function () { return {}; }, function () { return {}; }) };
 }

@@ -153,11 +153,16 @@ async function compatSetDelegation(args, turn) {
 }
 
 /** Changes the period of the delegation. While the delegation is on the set command goes out;
- *  while it is off only the period the next turning on offers changes. */
+ *  while it is off only the period the next turning on offers changes. A second command of a
+ *  first turning on of the key that is on its way (sendSecond) is waited for first, and the
+ *  setting the device keeps is read after it: two set commands of one device are never with the
+ *  nodes at one time, and the command of this change names the setting that command left. */
 async function compatSetGrantDays(args, turn) {
   const days = compatPeriod(args.days);
   if (days === null) throw fail("invalid_input", "days");
   const key = (await presentKey(turn)).key;
+  const second = secondOnItsWay(key.keyId);
+  if (second !== null) await second;
   if (keptDelegation(key.keyId) === null) await settled(readSetting(key, turn));
   const kept = keptDelegation(key.keyId);
   if (kept === null) throw fail("change_unconfirmed", "setting unknown");
