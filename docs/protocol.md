@@ -362,19 +362,35 @@ minutes of that date). So a device that runs the secure program of version 111 o
 the `first_gen` it made for a key, and carries it in every `set` command of that key that names
 no setting while its clock is within 30 days of the time it made the number. After that it makes
 another. The records of the commands that carry one number are of one generation, and the one
-that arrives late lengthens no period the user set in between, however long its write was held:
-a period set on a screen that showed the `on` of either record is of the generation after it,
-and of two records of `on` of one generation the shorter period comes first. A number is not
-carried for longer, so that a first `on` does not get a generation the key had before its
-records were deleted at the end of their retention. Two such commands of one key carry different
-numbers when two devices made them, when a program before version 111 made one of them, when the
-program no longer finds the number it kept on the device, when the clock of the device moved 30
-days or more away from the time it made the number, and when the 30 days of a number ended
-between them. Then the record of the one that was held back, when its number is above the
-generation of the setting at the time it arrives, comes before that setting: before a shorter
-period the user set on the screen of the other command, and before a shorter period the other
-command had set. The period is then the one the command of that record set
-([README](../README.md#what-it-does-not-guarantee)).
+that arrives late lengthens no period the user set on a screen that showed the `on` of one of
+them, however long its write was held: that period is of the generation after it, and of two
+records of `on` of one generation the shorter period comes first. A number is not carried for
+longer, so that a first `on` does not get a generation the key had before its records were
+deleted at the end of their retention. A device counts the 30 days by its own clock: a device
+whose clock shows a time within 30 days of the time it made the number once more carries that
+number once more. Two such commands of one key carry different numbers when two devices made
+them, when a program before version 111 made one of them, when the program no longer finds the
+number it kept on the device, when the clock of the device moved 30 days or more away from the
+time it made the number, and when the 30 days of a number ended between them. Then the record
+of the one that was held back, when its number is above the generation of the setting at the
+time it arrives, comes before that setting: before a shorter period the user set on the screen
+of the other command, and before a shorter period the other command had set. The period is then
+the one the command of that record set ([README](../README.md#what-it-does-not-guarantee)).
+
+One such command is enough where a node of a release without the marking rule records the first
+`off` of the key while the record of that command is held back. Such a node gives that `off` the
+`first_gen` of the off command (above), a number the device made at random for that command, and
+a turning on and a period the user sets on the screen of that `off` are of the generations after
+it. When the number of the held record is above those generations, the record comes before them
+once it arrives: a period that a node of the marking rule confirmed gives way to the period of
+that record. An off command meets a key without a setting record in the log store in these
+cases. A device that never kept a setting of the key, and whose ledger of the structure before
+the rebuild says that its user had turned the delegation off, sends one by itself after a read
+that found no setting record (`secure-program/src/compat_migrate.js`). On an app build without
+protected screens the screen that offers turning off is one the backend serves. The access log
+screen of the protected screens offers turning off only while it shows the delegation on, and it
+shows that only after a node read or stored a record of `on`, which stays in the log store for
+its retention.
 
 A `renew` and a `set` command can carry one more key, as their last: `"peers_mark":true`. With
 it the device states that every node the backend named for that command passed its
