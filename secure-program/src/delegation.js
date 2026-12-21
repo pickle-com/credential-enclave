@@ -501,8 +501,9 @@ function sameOnAfter(stated, shown) {
  *  The turning on is the first command, and what the second comes to changes nothing of the
  *  outcome. When no answer to the second states a setting, the key may hold the on of one
  *  generation until the user changes the setting again: the program does not send the command
- *  again by itself. When another setting leads by then (another device changed the setting
- *  between the two commands), the kept setting follows it and the screen shows it. The list of
+ *  again by itself. When another setting leads by then (a command of another device changed the
+ *  setting between the two commands, or a record whose write was held back reached the log
+ *  store), the kept setting follows it and the screen shows it. The list of
  *  the nodes for the second command is asked for before the first leaves, so the second leaves as
  *  soon as the first is confirmed: a device that reads the setting records between the two
  *  records reads the on of one generation. Returns {setting, changed: true}: setting is the one

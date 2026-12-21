@@ -383,6 +383,28 @@ test("a first turning on on the access log screen is one row, and its period is 
   assert.deepEqual(rowsOf(screen).map((row) => [row.kind, row.detail]), [["access_on", "7"], ["access_on", "30"]]);
 });
 
+test("an on of the generation after an off, or after an on of a shorter period, is a row of its own", async () => {
+  // The setting records of a key: an on of 30 days and an off of one generation (the off leads
+  // there), a turning on from that off with the same 30 days, an on of 7 days of the generation
+  // of that turning on (the shorter period leads there), and 30 days set on those 7.
+  const world = new World();
+  const { device, keys } = keyed(world);
+  const at = world.clock.now - DAY_MS;
+  world.putSetting(nodeKeys(keys), setting(41, "on", 30), at, "set");
+  world.putSetting(nodeKeys(keys), setting(41, "off", 0), at + 1000, "off");
+  world.putSetting(nodeKeys(keys), setting(42, "on", 30), at + 2000, "set");
+  world.putSetting(nodeKeys(keys), setting(42, "on", 7), at + 3000, "set");
+  world.putSetting(nodeKeys(keys), setting(43, "on", 30), at + 4000, "set");
+  await device.event("start");
+  await open(device, "open_access_log", {});
+  await world.clock.advance(0);
+  assert.deepEqual(device.screen.values.setting, { state: "on", days: 30 });
+  // Latest first. The turning on from the off and the longer period are rows, although an on of
+  // 30 days stands one generation before each of them.
+  assert.deepEqual(rowsOf(device.screen).map((row) => [row.kind, row.detail]),
+    [["access_on", "30"], ["access_on", "7"], ["access_on", "30"], ["access_off", ""], ["access_on", "30"]]);
+});
+
 test("an operation another device overtook ends as setting_changed and shows the setting of the answer", async () => {
   const world = new World();
   const { device, keys } = await delegated(world, 7);

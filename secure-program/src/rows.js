@@ -337,10 +337,14 @@ function eventRows(record, events) {
  *  the generations of the records given, is no item of its own: a node records an off of a new
  *  generation for every off command it takes, also where off came first already, so one turning
  *  off can leave several generations of off. The delegation went off at the earliest of them.
- *  An on of the generation after an on of the same period is no item of its own either: the
- *  first turning on of a key leaves the same on in two generations (firstOn in delegation.js),
- *  and so does a change that sets the period the key has. The delegation is on for that period
- *  since the earlier of the two. */
+ *  An on of the generation after an on of the same period is no item of its own either, where
+ *  that earlier on is the setting that leads among the records of its generation: the first
+ *  turning on of a key leaves the same on in two generations (firstOn in delegation.js), and so
+ *  does a change that sets the period the key has. The delegation is on for that period since
+ *  the earlier of the two. Where the records of the earlier generation hold an off, or an on of a
+ *  shorter period, that one leads there, and the on of the later generation may be a turning on
+ *  from that off or a longer period set on that on: it is an item of its own, so that no turning
+ *  on and no longer period goes without a row. */
 function settingRows(records) {
   const groups = new Map();
   for (const record of records) {
@@ -352,6 +356,12 @@ function settingRows(records) {
   const ordered = Array.from(groups.values()).sort(function (a, b) {
     return a.gen !== b.gen ? a.gen - b.gen : a.state === b.state ? 0 : a.state === "off" ? 1 : -1;
   });
+  // The setting that leads among the records of each generation.
+  const leading = new Map();
+  for (const record of ordered) {
+    const top = leading.get(record.gen);
+    if (top === undefined || leads(record, top)) leading.set(record.gen, record);
+  }
   const items = [];
   // The item of each on, by its generation and its period.
   const ons = new Map();
@@ -363,7 +373,9 @@ function settingRows(records) {
     }
     if (record.state === "on") {
       off = null;
-      const before = ons.get(String(record.gen - 1) + "." + String(record.days));
+      const top = leading.get(record.gen - 1);
+      const before = top !== undefined && top.state === "on" && top.days === record.days
+        ? ons.get(String(record.gen - 1) + "." + String(record.days)) : undefined;
       if (before !== undefined) {
         if (record.time_ms < before.time_ms) before.time_ms = record.time_ms;
         ons.set(String(record.gen) + "." + String(record.days), before);
