@@ -45,7 +45,7 @@ The host program makes these calls, and every role takes them:
 
 | Call | Module | What the node does |
 | --- | --- | --- |
-| `GET /v4/health` | `api/health.rs` | states its identifier, its release, its env and role, whether it booted, is ready and is closing, and its counts. Nothing of an account is in the answer |
+| `GET /v4/health` | `api/health.rs` | states its identifier, its release, its env and role, whether it booted, is ready and is closing, its counts, and the memory and the CPU time of the kernel it runs in. Nothing of an account is in the answer |
 | `POST /v4/boot` | `api/boot.rs` | takes its boot values once: the env, the role, the log store and the number of calls it handles at once. It writes its binding (the two public keys of the key pairs it made when its process started, and those values) and has its Nitro Secure Module make the attestation document with that binding |
 | `GET /v4/attestation` | `api/attestation.rs` | returns that attestation document |
 | `POST /v4/close` | `api/close.rs` | begins its planned end: it takes no new call that uses a credential and no new authorization, and finishes the ones in progress |
@@ -118,7 +118,7 @@ GET  /v4/health
          "capabilities":["hidden_definitions"],"closing":false,"credentials_expires_ms":0,
          "filled":true,"ready":true,"started_ms":0,"time_ms":0,"slots":256,"slots_in_use":0,
          "delegations":0,"pending_authorizations":0,"lingering_connections":0,"counts":{...},
-         "memory":{...}}
+         "memory":{...},"cpu":{"user_ms":0,"system_ms":0,"idle_ms":0}}
 
 POST /v4/boot
      {"env":"prod","role":"call","log":{"name":"...","region":"us-west-2","account":"...","buckets":1024},
@@ -224,6 +224,16 @@ these calls. A caller chooses what it does by a name of this list, not by the na
 release. A node that states `hidden_definitions` reads definition bytes with an entry whose
 value is `null`, takes openings, and handles the calls of hidden definitions
 ([protocol.md](protocol.md)).
+
+`cpu` in the answer of `health` is the CPU time of the kernel the node runs in, from the first
+line of `/proc/stat`: the time in user mode, in kernel mode and idle, in milliseconds since that
+kernel booted, of all its processors together. In an enclave that kernel runs the node and
+nothing else, so the first two are the CPU time the vCPUs of the enclave spent: the operator
+sizes a pool of nodes from their rate against the rate of calls. They are sums over everything
+the kernel ran. No call, account or key has a value of its own in them, and they move in steps
+of one clock tick of the kernel. `cpu` is `null` where the kernel exposes no CPU time. The host
+program writes the three times as the counters `credential_enclave_cpu_user_seconds_total`,
+`credential_enclave_cpu_system_seconds_total` and `credential_enclave_cpu_idle_seconds_total`.
 
 `openings` of `definitions` is optional: the openings of hidden definitions of that release. A
 node takes an opening only when its name is an entry of those definition bytes and it keeps

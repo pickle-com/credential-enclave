@@ -9,8 +9,8 @@
 //! `Serialize`, so a response type that holds one does not compile. What a response carries is
 //! one of:
 //!
-//! - a public value: a constant of the source, the node time, a count, node randomness, a
-//!   public key, a hash;
+//! - a public value: a constant of the source, the node time, a count, a memory size or a CPU
+//!   time of the kernel the node runs in, node randomness, a public key, a hash;
 //! - a value the caller gave in this call;
 //! - a credential record: ciphertext under a user key;
 //! - an envelope only a verified node can open;
@@ -115,6 +115,16 @@ pub struct HealthMemory {
     pub body_in_use_bytes: u64,
 }
 
+/// `cpu` of `GET /v4/health`: the CPU time of the kernel the node runs in since that kernel
+/// booted, of all its processors together, in milliseconds. Sums over everything the kernel
+/// ran: no value of one call.
+#[derive(Serialize)]
+pub struct HealthCpu {
+    pub user_ms: u64,
+    pub system_ms: u64,
+    pub idle_ms: u64,
+}
+
 /// `GET /v4/health`. None of its values is a secret.
 #[derive(Serialize)]
 pub struct Health<'a> {
@@ -138,6 +148,8 @@ pub struct Health<'a> {
     pub lingering_connections: usize,
     pub counts: HealthCounts,
     pub memory: HealthMemory,
+    /// Null when the kernel exposes no CPU time.
+    pub cpu: Option<HealthCpu>,
 }
 
 /// `POST /v4/boot`.

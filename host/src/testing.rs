@@ -122,7 +122,7 @@ pub fn health_body(health: &Health) -> String {
             r#""store_write_failures":1,"store_reads":96,"store_read_failures":0,"provider_requests":70,"#,
             r#""provider_failures":5,"lingering_cut":6}},"#,
             r#""memory":{{"total_bytes":4294967296,"available_bytes":3221225472,"body_limit_bytes":2147483648,"#,
-            r#""body_in_use_bytes":1048576}}}}"#
+            r#""body_in_use_bytes":1048576}},"cpu":{{"user_ms":1234,"system_ms":567,"idle_ms":89012}}}}"#
         ),
         booted = health.booted,
         env = env,
