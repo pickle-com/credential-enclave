@@ -221,6 +221,26 @@
       {"host": "github.com", "prefixes": [], "exact": [], "suffixes": ["/info/refs", "/git-upload-pack", "/git-receive-pack"]}
     ]
   },
+  "wisprflow": {
+    "client": "dynamic",
+    "authorize": {"url": "https://mcp-auth.wisprflow.com/oauth2/authorize", "fixed": [["resource", "https://api.wisprflow.ai/connect/mcp"]], "allowed": ["scope"], "key_param": ""},
+    "scope_param": "scope",
+    "scope_delimiter": " ",
+    "pkce": "S256",
+    "token": {"url": "https://mcp-auth.wisprflow.com/oauth2/token", "client_auth": "none", "body": "form", "headers": [], "bearer": "", "fixed": [["resource", "https://api.wisprflow.ai/connect/mcp"]], "ok_field": ""},
+    "token_container": "",
+    "revoke": {"url": "https://mcp-auth.wisprflow.com/oauth2/revoke", "client_auth": "none", "bearer": ""},
+    "inject": {"header": "Authorization", "prefix": "Bearer ", "paths": ["access_token"]},
+    "public": [
+      {"path": "scope", "type": "string", "max": 8192},
+      {"path": "expires_in", "type": "integer"},
+      {"path": "token_type", "type": "string", "max": 32}
+    ],
+    "id_token_claims": [],
+    "api": [
+      {"host": "api.wisprflow.ai", "prefixes": [], "exact": ["/connect/mcp"]}
+    ]
+  },
   "hidden_36d5cfc73d6c172f1b22709c934bbc49f5efcbeb32cfebd1fbb133e2e2b4cb97": null,
   "hidden_75ffdf9d9a2f4e50dfb2d410aa43dad2a513975dcc33838e25cc14decc629f81": null,
   "hidden_82cd1c68bda63be945452044706ee7fec1882756724805b2a2ad73b4875699c3": null,
