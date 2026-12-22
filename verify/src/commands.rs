@@ -1,4 +1,5 @@
-//! The five subcommands: each reads the files of its arguments and ends with a verdict.
+//! The subcommands: five read the files of their arguments and end with a verdict, and
+//! `binding` writes a constant of the source.
 
 use std::fmt::Write as _;
 
@@ -9,7 +10,7 @@ use credential_enclave_protocol::release::{
     read_statement, verify_operator_signature, verify_proof, ReleaseKind, ReleaseStatement, Trust,
 };
 use credential_enclave_protocol::verification::{examine_node, Outcome, Verifier};
-use credential_enclave_protocol::FORMAT;
+use credential_enclave_protocol::{FORMAT, MARK};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -61,6 +62,28 @@ fn read_json(path: &str) -> Result<Value, End> {
         .ok_or_else(|| End::not_verified(format!("{path} is not one JSON value")))
 }
 
+/// The rules a node built from this source states in its binding, as one line of JSON: the
+/// members of a binding that are numbers of rules, with the values the source gives them. The
+/// one such member is `mark`, the number of the rule by which the node marks a change of a
+/// setting in the log store ([`MARK`]). A source without that rule writes a binding without
+/// that member, and this line is `{}` then.
+///
+/// A release pin names a node release, and the file of the pin that states what the nodes of
+/// that release state in their binding is this line of the tool built from the commit of that
+/// release.
+fn binding() -> End {
+    let mut stated = serde_json::Map::new();
+    let mark = MARK;
+    if mark != 0 {
+        stated.insert("mark".to_string(), Value::from(mark));
+    }
+    End {
+        status: VERIFIED,
+        output: format!("{}\n", Value::Object(stated)),
+        error: String::new(),
+    }
+}
+
 /// The trust that is compiled into this tool.
 fn trust() -> Result<Trust, End> {
     Trust::embedded()
@@ -87,6 +110,7 @@ pub fn run(command: &Command) -> End {
         Command::Definitions { file } => definitions(file),
         Command::Opening { file } => opening(file),
         Command::Statement { statement, proof } => statement_of_a_build(statement, proof),
+        Command::Binding => Ok(binding()),
     };
     ended.unwrap_or_else(|end| end)
 }
