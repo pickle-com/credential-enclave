@@ -7,6 +7,19 @@ const LOG_FORMAT = 4;
 // The period of the delegation a new encryption key starts with, and the period a screen offers on
 // a device that keeps none: the longest period.
 const FIRST_PERIOD_DAYS = 30;
+// The first_gen of a command is an integer of at least 1 and below this number, 2^52.
+const FIRST_GEN_BOUND = 4503599627370496;
+// How long a device carries the first_gen it made for a key in the commands of that key that can
+// make its first setting record (a set command that shows no setting, and an off command): while
+// its clock is within 30 days of the time it made the value. A first on, and a first off a node
+// without the marking rule records, get the first_gen of their command as their generation, so
+// those of the commands that carry one value are of one generation, whenever their records reach
+// the log store. Two such commands of a device that still keeps its value get two values only
+// where the clock of the device left the 30 days around the time it made that value between
+// them. The number stays far below the 365 days after which the setting records of a key are
+// removed, so that a value is not given to a first record of the key again once the records
+// that carried it are gone.
+const FIRST_GEN_LIFE_MS = 2592000000;
 // The shortest interval between two renewals of one key in one runtime.
 const RENEW_INTERVAL_MS = 600000;
 // The shortest interval between two checks of the served program in one runtime.

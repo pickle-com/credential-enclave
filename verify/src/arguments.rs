@@ -13,6 +13,7 @@ usage:
   credential-enclave-verify definitions FILE
   credential-enclave-verify opening OPENING
   credential-enclave-verify statement STATEMENT PROOF
+  credential-enclave-verify binding
 
   MATERIAL   the verification material of a node:
              {\"document\": ..., \"proof\": ..., \"operator_signature\": ...}
@@ -24,7 +25,8 @@ usage:
   STATEMENT  the statement.json of a build of your own
   ENV        prod, dev, alpha or local
 
-exit status: 0 verified, 1 not verified, 2 no verdict (the arguments or a file)";
+exit status: 0 verified, 1 not verified, 2 no verdict (the arguments or a file).
+binding verifies nothing and reads no file: its exit status is 0";
 
 /// What the tool is asked to do.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +51,8 @@ pub enum Command {
     Opening { file: String },
     /// Compare the statement of a build of one's own with the statement of a proof.
     Statement { statement: String, proof: String },
+    /// Write the rules a node built from this source states in its binding.
+    Binding,
 }
 
 /// The words of a command line behind the subcommand: the files in their order, and the
@@ -162,6 +166,10 @@ pub fn parse(arguments: &[String]) -> Result<Command, String> {
         "statement" => {
             let [statement, proof] = words.files()?;
             Ok(Command::Statement { statement, proof })
+        }
+        "binding" => {
+            let [] = words.files()?;
+            Ok(Command::Binding)
         }
         other => Err(format!("{other} is no subcommand")),
     }

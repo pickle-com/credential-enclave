@@ -4,6 +4,20 @@
 // When this runtime checked the served program last (null: not yet).
 let programCheckedAt = null;
 
+// The sources this runtime handed to the app binary: made counts the ones the app binary took
+// (programAccept ended without a failure), making the ones it is taking right now.
+const handOvers = { made: 0, making: 0 };
+
+/** Whether the app binary holds a program of a higher version this runtime handed to it, or is
+ *  taking one right now. Such an app binary puts this runtime away for that program as soon as no
+ *  procedure is in progress and no protected screen is open, and a request this runtime gave it
+ *  shortly before may end there without reaching the backend. Work that goes on after the
+ *  procedure or the action that started it asks this (firstOn). A source the app binary did not
+ *  take leaves nothing with it, and an app build without the hand-over never holds one. */
+function handedOver() {
+  return handOvers.made > 0 || handOvers.making > 0;
+}
+
 /** One element of the list of the served releases, {version, sha256}, or null. */
 function servedRelease(value) {
   return isObject(value) && Number.isSafeInteger(value.version) && value.version >= 1 && isHex(value.sha256, 64)
@@ -99,9 +113,17 @@ async function checkProgram() {
       const named = namedScreens(source);
       if (typeof named === "string" && (screens === null || hex(sha256(utf8(screens))) !== named)) continue;
     }
-    await native.programAccept(screens !== null
-      ? { version: candidate.version, source: source, screens: screens }
-      : { version: candidate.version, source: source });
+    // The app binary may put this runtime away from the moment it takes the source: the hand-over
+    // counts from before the call, and not at all when the call fails.
+    handOvers.making += 1;
+    try {
+      await native.programAccept(screens !== null
+        ? { version: candidate.version, source: source, screens: screens }
+        : { version: candidate.version, source: source });
+      handOvers.made += 1;
+    } finally {
+      handOvers.making -= 1;
+    }
     return;
   }
 }

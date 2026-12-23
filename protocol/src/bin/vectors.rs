@@ -329,7 +329,24 @@ fn binding_section() -> Value {
         refused("more than 512 bytes", &|binding| {
             binding["padding"] = json!("x".repeat(512))
         }),
+        refused("a marking rule that is no number", &|binding| {
+            binding["mark"] = json!("1")
+        }),
     ];
+    // The binding of a node of a release without a marking rule: the same bytes without the
+    // key `mark`. A verifier reads it as the marking rule 0.
+    let unmarked = {
+        let mut value: Value = serde_json::from_slice(&bytes).expect("a binding is JSON");
+        value
+            .as_object_mut()
+            .expect("a binding is an object")
+            .remove("mark");
+        to_json(&value)
+    };
+    assert_eq!(
+        Binding::from_bytes(&unmarked).map(|binding| binding.mark),
+        Some(0)
+    );
 
     let log_stores: Vec<Value> = [
         (
@@ -387,7 +404,9 @@ fn binding_section() -> Value {
         "role": Role::Call.as_str(),
         "log": log.to_value(),
         "format": FORMAT,
+        "mark": binding.mark,
         "binding_text": text(&bytes),
+        "unmarked_binding_text": text(&unmarked),
         "local_document_text": text(&local_document(&bytes)),
         "refused": refused,
         "log_stores": log_stores,

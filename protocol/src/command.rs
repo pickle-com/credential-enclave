@@ -29,6 +29,11 @@
 //! period, `off` turns it off, and `deposit` leaves a one-time value with the node. `renew` and
 //! `set` carry the user key. `off` carries the log name key in its place.
 //!
+//! A renew command and a set command may carry `"peers_mark":true`: the device states that
+//! every node the backend named for this command passed its verification with a binding that
+//! states a marking rule ([`crate::binding::Binding::marks`]). A command without the key
+//! states nothing of the kind.
+//!
 //! The node answers a command whose signature verified with a reply it signs, so the operator
 //! domain cannot make up the answer of a node:
 //!
@@ -98,6 +103,9 @@ pub enum Action {
     Renew {
         log_pk: [u8; 32],
         user_key: Secret<[u8; 32]>,
+        /// Whether the device states that every node the backend named for this command
+        /// marks a change of a setting in the log store.
+        peers_mark: bool,
     },
     /// The set command: turn the delegation on with a period of `days` days.
     Set {
@@ -111,6 +119,8 @@ pub enum Action {
         /// The generation of the first record of the setting, when the key has none: a random
         /// number from 1 to below 2^52.
         first_gen: u64,
+        /// As in [`Action::Renew`].
+        peers_mark: bool,
     },
     /// The off command: turn the delegation off.
     Off {
@@ -144,7 +154,7 @@ pub enum Action {
 /// | Check | Rule | Failure |
 /// | --- | --- | --- |
 /// | 6 | `node` of the command is the identifier of this node | `wrong_node` |
-/// | 6 | `user_id` keeps the rule of the names, `challenge` is a text, `nonce` is the base64url of 16 to 64 bytes, and the keys of the type have their form: `log_pk` is the base64url of 32 bytes HPKE can seal to, `user_key` and `name_key` are the base64url of 32 bytes, `seen` is null or a setting, `days` is an integer, `first_gen` is an integer from 1 to below 2^52 | `invalid_request` |
+/// | 6 | `user_id` keeps the rule of the names, `challenge` is a text, `nonce` is the base64url of 16 to 64 bytes, and the keys of the type have their form: `log_pk` is the base64url of 32 bytes HPKE can seal to, `user_key` and `name_key` are the base64url of 32 bytes, `seen` is null or a setting, `days` is an integer, `first_gen` is an integer from 1 to below 2^52, `peers_mark` is absent or a boolean | `invalid_request` |
 /// | 6 | `days` is from 1 to 30 | `bad_period` |
 ///
 /// The checks 5 (the `user_id` of the command is the account id of the request), 7 (the
@@ -260,10 +270,15 @@ fn read_command(node: &str, kind: &str, command: &Value) -> Result<Command, Prot
             .filter(|gen| (limits::FIRST_GEN_MIN..limits::FIRST_GEN_BOUND).contains(gen))
             .ok_or(INVALID)
     };
+    let peers_mark = || match command.get("peers_mark") {
+        None => Ok(false),
+        Some(stated) => stated.as_bool().ok_or(INVALID),
+    };
     let action = match kind {
         "renew" => Action::Renew {
             log_pk: log_pk()?,
             user_key: key("user_key")?,
+            peers_mark: peers_mark()?,
         },
         "set" => {
             let log_pk = log_pk()?;
@@ -283,6 +298,7 @@ fn read_command(node: &str, kind: &str, command: &Value) -> Result<Command, Prot
                 seen,
                 days: days as u8,
                 first_gen,
+                peers_mark: peers_mark()?,
             }
         }
         "off" => Action::Off {
@@ -485,6 +501,18 @@ pub fn set_payload(
     written(Value::Object(command))
 }
 
+/// The payload `payload` of a renew command or a set command with the statement of the device
+/// that every node the backend named for the command marks a change of a setting:
+/// `"peers_mark":true` as its last key, as the secure program writes it. `None` for bytes that
+/// are no JSON object.
+pub fn with_peers_mark(payload: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let mut command: Value = serde_json::from_slice(payload).ok()?;
+    command
+        .as_object_mut()?
+        .insert("peers_mark".to_string(), Value::from(true));
+    Some(written(command))
+}
+
 /// The payload of an off command. It carries the log name key and no user key.
 pub fn off_payload(
     account: &AccountKeys,
@@ -609,9 +637,15 @@ mod tests {
         assert_eq!(renew.key_id(), fixture.account.key_id());
         let command = renew.body.unwrap();
         assert_eq!(command.challenge, CHALLENGE);
-        let Action::Renew { log_pk, user_key } = command.action else {
+        let Action::Renew {
+            log_pk,
+            user_key,
+            peers_mark,
+        } = command.action
+        else {
             panic!("not a renew command");
         };
+        assert!(!peers_mark);
         assert_eq!(log_pk, fixture.account.log_pk());
         assert_eq!(
             user_key.expose_secret(),
@@ -671,6 +705,57 @@ mod tests {
             name_key.expose_secret(),
             fixture.account.name_key().expose_secret()
         );
+    }
+
+    #[test]
+    fn a_renew_and_a_set_command_carry_what_the_device_states_of_the_other_nodes() {
+        let fixture = fixture();
+        let node = fixture.node.node();
+        let to = addressed(&node);
+        let renew = with_peers_mark(&renew_payload(&fixture.account, &to)).unwrap();
+        assert!(String::from_utf8(renew.to_vec())
+            .unwrap()
+            .ends_with(r#","peers_mark":true}"#));
+        let opened = open_command(&fixture.node, &sealed(&fixture, &renew)).unwrap();
+        assert!(matches!(
+            opened.body.unwrap().action,
+            Action::Renew {
+                peers_mark: true,
+                ..
+            }
+        ));
+        let set = with_peers_mark(&set_payload(&fixture.account, &to, None, 30, 1)).unwrap();
+        let opened = open_command(&fixture.node, &sealed(&fixture, &set)).unwrap();
+        assert!(matches!(
+            opened.body.unwrap().action,
+            Action::Set {
+                peers_mark: true,
+                ..
+            }
+        ));
+        // A command without the key states nothing, and a value that is no boolean is no
+        // statement.
+        let plain = set_payload(&fixture.account, &to, None, 30, 1);
+        let opened = open_command(&fixture.node, &sealed(&fixture, &plain)).unwrap();
+        assert!(matches!(
+            opened.body.unwrap().action,
+            Action::Set {
+                peers_mark: false,
+                ..
+            }
+        ));
+        let opened = open_command(
+            &fixture.node,
+            &changed(&fixture, &plain, |command| {
+                command["peers_mark"] = serde_json::json!(1)
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            opened.body.map(|_| ()).unwrap_err(),
+            ProtocolError::InvalidRequest
+        );
+        assert!(with_peers_mark(b"[]").is_none());
     }
 
     #[test]

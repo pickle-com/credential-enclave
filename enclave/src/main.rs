@@ -35,6 +35,7 @@
 
 mod api;
 mod clock;
+mod cpu;
 mod egress;
 mod frame;
 mod imap;

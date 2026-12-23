@@ -25,8 +25,8 @@ use axum::Router;
 use credential_enclave_protocol::attestation::local_document;
 use credential_enclave_protocol::binding::Role;
 use credential_enclave_protocol::command::{
-    deposit_payload, off_payload, open_reply, renew_payload, seal_command, set_payload, Addressed,
-    Reply as CommandReply,
+    deposit_payload, off_payload, open_reply, renew_payload, seal_command, set_payload,
+    with_peers_mark, Addressed, Reply as CommandReply,
 };
 use credential_enclave_protocol::definitions::Definitions;
 use credential_enclave_protocol::encoding::{b64u, to_json, Signed};
@@ -613,20 +613,48 @@ pub struct Written {
     pub request: Seen,
 }
 
+/// The versions of one object, the latest last: the number of each, which no other version of
+/// the store has, and its content.
+type Versions = Vec<(u64, Vec<u8>)>;
+
 #[derive(Default)]
 struct LogState {
     /// Every version of every object, by bucket and name.
-    objects: BTreeMap<(String, String), Vec<Vec<u8>>>,
+    objects: BTreeMap<(String, String), Versions>,
+    /// The objects a delete marker covers.
+    covered: std::collections::BTreeSet<(String, String)>,
+    /// The versions the store took so far.
+    versions: u64,
     written: Vec<Written>,
 }
 
-/// The log store stand-in: what Amazon S3 does with the two requests of a node. A `PUT` of an
-/// object adds a version of it, and a `GET` of a bucket with `versions` lists the versions of
-/// the objects under a prefix, in the order of their names, a page at a time.
+impl LogState {
+    fn add(&mut self, bucket: &str, name: &str, body: &[u8]) {
+        self.versions += 1;
+        let version = self.versions;
+        self.objects
+            .entry((bucket.to_string(), name.to_string()))
+            .or_default()
+            .push((version, body.to_vec()));
+    }
+}
+
+/// True for the name of a record: an object of the family `s` or `e` of a key. The notices
+/// and the change marker of a key are no records.
+fn is_record(name: &str) -> bool {
+    matches!(name.get(32..35), Some("/s/" | "/e/"))
+}
+
+/// The log store stand-in: what Amazon S3 does with the three requests of a node. A `PUT` of
+/// an object adds a version of it, a `GET` of a bucket with `versions` lists the versions of
+/// the objects under a prefix, in the order of their names, a page at a time, and a `HEAD` of
+/// an object names its latest version.
 pub struct LogStore {
     state: Mutex<LogState>,
     writes: Mutex<Mode>,
     reads: Mutex<Mode>,
+    /// How the stand-in answers the readings of the latest version of an object.
+    heads: Mutex<Mode>,
     /// How the stand-in answers the writes to single buckets, in the place of `writes`.
     bucket_writes: Mutex<BTreeMap<String, Mode>>,
     /// How the stand-in answers the readings of single buckets, in the place of `reads`.
@@ -641,6 +669,7 @@ impl Default for LogStore {
             state: Mutex::new(LogState::default()),
             writes: Mutex::new(Mode::Confirm),
             reads: Mutex::new(Mode::Confirm),
+            heads: Mutex::new(Mode::Confirm),
             bucket_writes: Mutex::new(BTreeMap::new()),
             bucket_reads: Mutex::new(BTreeMap::new()),
             page: AtomicUsize::new(1000),
@@ -689,9 +718,45 @@ impl LogStore {
         self.page.store(entries, Ordering::SeqCst);
     }
 
-    /// Every record written so far, in the order the writes arrived.
+    /// How the stand-in answers the readings of the latest version of an object from now
+    /// on.
+    pub fn answer_heads(&self, mode: Mode) {
+        *held(&self.heads) = mode;
+    }
+
+    /// Every record written so far, in the order the writes arrived. The notices and the
+    /// versions of the change marker a node wrote are no records ([`LogStore::marks_of`]).
     pub fn written(&self) -> Vec<Written> {
-        held(&self.state).written.clone()
+        held(&self.state)
+            .written
+            .iter()
+            .filter(|written| is_record(&written.name))
+            .cloned()
+            .collect()
+    }
+
+    /// Every write so far of a notice or of the change marker of `key_id`, in the order the
+    /// writes arrived.
+    pub fn marks_of(&self, key_id: &str) -> Vec<Written> {
+        let front = credential_enclave_protocol::log::prefix(key_id);
+        held(&self.state)
+            .written
+            .iter()
+            .filter(|written| written.name.starts_with(&front) && !is_record(&written.name))
+            .cloned()
+            .collect()
+    }
+
+    /// Every write so far of an object whose name begins with the front of `key_id`, records
+    /// and others, in the order the writes arrived: the bucket and the name of each.
+    pub fn order_of(&self, key_id: &str) -> Vec<(String, String)> {
+        let front = credential_enclave_protocol::log::prefix(key_id);
+        held(&self.state)
+            .written
+            .iter()
+            .filter(|written| written.name.starts_with(&front))
+            .map(|written| (written.bucket.clone(), written.name.clone()))
+            .collect()
     }
 
     /// The records written so far whose names begin with the front of `key_id`, in the order
@@ -718,11 +783,26 @@ impl LogStore {
     /// Puts an object into the store without a request of a node: what the operator domain,
     /// which can write to the same buckets, can do.
     pub fn plant(&self, bucket: &str, name: &str, body: &[u8]) {
-        held(&self.state)
+        held(&self.state).add(bucket, name, body);
+    }
+
+    /// Removes the latest version of an object, as the operator domain can for a version it
+    /// planted without a retention.
+    pub fn unplant(&self, bucket: &str, name: &str) {
+        if let Some(versions) = held(&self.state)
             .objects
-            .entry((bucket.to_string(), name.to_string()))
-            .or_default()
-            .push(body.to_vec());
+            .get_mut(&(bucket.to_string(), name.to_string()))
+        {
+            versions.pop();
+        }
+    }
+
+    /// Covers an object with a delete marker, as the operator domain can: the versions stay,
+    /// and a `HEAD` of the object names none.
+    pub fn cover(&self, bucket: &str, name: &str) {
+        held(&self.state)
+            .covered
+            .insert((bucket.to_string(), name.to_string()));
     }
 
     fn paused(mode: Mode, reply: Reply) -> Reply {
@@ -755,11 +835,7 @@ impl LogStore {
                 .map(|(_, value)| value.into_owned())
                 .unwrap_or_default();
                 let mut state = held(&self.state);
-                state
-                    .objects
-                    .entry((bucket.to_string(), name.clone()))
-                    .or_default()
-                    .push(seen.body.clone());
+                state.add(bucket, &name, &seen.body);
                 state.written.push(Written {
                     bucket: bucket.to_string(),
                     name,
@@ -767,6 +843,40 @@ impl LogStore {
                     request: seen.clone(),
                 });
                 LogStore::paused(mode, Reply::with_body(200, &[], b""))
+            }
+            "HEAD" => {
+                let Some((bucket, encoded)) = path.split_once('/') else {
+                    return Reply::with_body(400, &[], b"");
+                };
+                let mode = *held(&self.heads);
+                if let Mode::Status(status) = mode {
+                    return Reply::with_body(status, &[], b"");
+                }
+                let name: String = url::form_urlencoded::parse(
+                    format!("k={}", encoded.replace('+', "%2B")).as_bytes(),
+                )
+                .next()
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default();
+                let state = held(&self.state);
+                let object = (bucket.to_string(), name);
+                let latest = match state.covered.contains(&object) {
+                    true => None,
+                    false => state
+                        .objects
+                        .get(&object)
+                        .and_then(|versions| versions.last())
+                        .map(|(version, _)| *version),
+                };
+                let reply = match latest {
+                    Some(version) => Reply::with_body(
+                        200,
+                        &[("x-amz-version-id", format!("version-{version}").as_str())],
+                        b"",
+                    ),
+                    None => Reply::with_body(404, &[], b""),
+                };
+                LogStore::paused(mode, reply)
             }
             "GET" => {
                 let mode = held(&self.bucket_reads)
@@ -1282,6 +1392,30 @@ impl Device {
         self.command(harness, |to| renew_payload(&self.keys, to))
             .await
             .unwrap()
+    }
+
+    /// The renew command of a device that states that every node of its account marks a
+    /// change of a setting.
+    pub async fn renew_marked(&self, harness: &Harness) -> CommandReply {
+        self.command(harness, |to| {
+            with_peers_mark(&renew_payload(&self.keys, to)).unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The set command of such a device.
+    pub async fn set_marked(
+        &self,
+        harness: &Harness,
+        seen: Option<Setting>,
+        days: u64,
+    ) -> CommandReply {
+        self.command(harness, |to| {
+            with_peers_mark(&set_payload(&self.keys, to, seen.as_ref(), days, 7)).unwrap()
+        })
+        .await
+        .unwrap()
     }
 
     pub async fn off(&self, harness: &Harness) -> CommandReply {

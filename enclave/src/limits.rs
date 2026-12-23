@@ -39,9 +39,65 @@ pub const KEY_AUTHORIZATIONS: usize = 8;
 /// key whose names it cannot read to their end. A setting record cannot be deleted for 365
 /// days. So a key with more than four pages of setting records would be of no use for a year,
 /// and nothing could undo it. A user changes the setting a few times a year; a faulty screen
-/// or a faulty program that repeats the change stops here. The off command is not bound: it
-/// erases the user key first, and records `off` only when the setting is not `off` already.
+/// or a faulty program that repeats the change stops here. An off command that turns a
+/// delegation off is not bound: it erases the user key first, and records `off` whatever the
+/// key holds. An off command for a key that is `off` already has the bound
+/// [`KEY_OFF_RECORDS`].
 pub const KEY_SETTING_RECORDS: usize = 1_000;
+/// The setting records of one `key_id` at which a node records no further `off` for a key
+/// whose setting is `off` already: 3,000, three of the four pages of names a node reads.
+///
+/// An off command records an `off` of a higher generation also where `off` comes first
+/// already, so that a set command made on the screen of that `off` before the off command
+/// does not turn the delegation on after it (`crate::api::commands`). A device whose turning
+/// off is not confirmed sends the off command again every time its app comes to the screen,
+/// and each of those commands adds a record at every node it reaches. Without a bound, a
+/// device whose replies do not arrive would fill the pages of names of its key, and the key
+/// would be of no use for the 365 days the records stay. At this bound the node writes a new
+/// version of the change marker and no record, and answers `account_limit`: no device takes
+/// that reply as the confirmation of a turning off, so nothing is claimed for an `off` the
+/// node did not record. The bound lies above [`KEY_SETTING_RECORDS`]: a node records no
+/// setting that turns the delegation of a key on while the key holds this many records.
+pub const KEY_OFF_RECORDS: usize = 3_000;
+/// The age of the latest record of the setting `on` above which a node of the call role that
+/// handles a renew command writes that setting again, in days: one day more than the age at
+/// which a node of the reserve role writes it
+/// (`credential_enclave_protocol::limits::SETTING_RENEW_DAYS`). The renew commands of one
+/// opening of the app reach the node of each pool of an account at the same time, and each
+/// node reads the same records before any of them wrote: with one age for every role the
+/// three nodes write three records of the same setting, to two buckets each. One record
+/// keeps the setting young. So the node of the reserve role writes it, and a node of the call
+/// role writes it only when the user opened the app after eight days and no node wrote one in
+/// between.
+pub const CALL_SETTING_RENEW_DAYS: u64 = 8;
+/// The latest date a request that writes a setting record to the hashed bucket of its key
+/// carries, counted from the time in the name of the record: 60 seconds. The node builds no
+/// such request at a later node time (`crate::store::Store::put_dated`). It wrote the notice of
+/// the record and a new version of the change marker before, each within the ten seconds of
+/// one write, so a node whose store answers is far within it.
+pub const NOTICE_WRITE_MS: u64 = 60_000;
+/// How long after the time in its name a notice still counts as one whose record may be on
+/// its way to the log store: 45 minutes.
+///
+/// Amazon S3 takes a request only while its clock is within 15 minutes of the date of the
+/// request. A setting record a node took as written to the hashed bucket was stored by a
+/// request dated at most [`NOTICE_WRITE_MS`] after the time in its name, and the node had
+/// the answer within the ten seconds of that write: the record was stored no later than 16
+/// minutes and 10 seconds after the time in its name, by the clock of the store. The request
+/// that lists the records is answered no earlier than 15 minutes before its date, by the same
+/// clock. So a record a node took as written is in every list a node sent more than 31
+/// minutes and 10 seconds after the time in the name of the record, by the clock of the
+/// listing node. The rest of the 45 minutes is room for the two limits of the store.
+///
+/// A record whose write its node did not take as written (no answer came in time) is no
+/// record a command answered `ok` for, and this limit says nothing about when it is stored.
+pub const NOTICE_PENDING_MS: u64 = 45 * 60_000;
+/// How long a node does not read the change marker of a key after a reading that left it
+/// without a version to keep: five minutes. The object did not exist, the node could not read
+/// it, a notice waited for its record, or the two buckets of the key did not state the same
+/// setting. Until then the node lists the names before every use, as it does for a
+/// delegation without the statement of the device.
+pub const MARKER_RETRY_MS: u64 = 300_000;
 /// Bytes of bodies the calls of one `user_id` hold at the same time: 192 MiB.
 pub const ACCOUNT_BODY_BYTES: usize = 192 * 1024 * 1024;
 /// The largest share of the body memory one parsed JSON request may take: 64 MiB. A request

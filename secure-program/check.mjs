@@ -18,6 +18,11 @@
 // contract looks at screens/contract.json: the names of the values the program hands every
 // protected screen and of the actions it takes. The definition of the protected screens is no
 // file of this repository.
+//
+// binding looks at required-node-binding.json: what the binding of a node must state for the
+// program to take an answer of that node as the confirmation of a change of a setting. The file
+// goes into the folder of the program release as it is, and a deployment reads it there: a
+// program release is served in an env only where every node states what the file names.
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -29,6 +34,7 @@ import { assemble, startedAs } from "./build.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const COMMITTED = path.join(HERE, "secure-program.js");
+const REQUIRED_BINDING = path.join(HERE, "required-node-binding.json");
 
 function versionOfFile() {
   return Number(fs.readFileSync(path.join(HERE, "VERSION"), "utf8").trim());
@@ -112,6 +118,39 @@ function previousContract() {
   return shown.status === 0 ? JSON.parse(shown.stdout) : null;
 }
 
+// ---- What the program requires of the binding of a node ----
+
+/** The lowest number of the marking rule a binding must state for the verification of the
+ *  program to return a node that marks (verifyNodeFor of src/verify.js: marks), or null when the
+ *  verification returns no such member. The program takes the answer of a node to a set command
+ *  and to an off command as the confirmation of the change only when the node marks
+ *  (carryCommands of src/delegation.js), so this number is what the program requires of a node.
+ *  It is read from the program itself: the verification is called with the document of a
+ *  development node whose binding states mark 0, 1, 2 and so on. */
+async function requiredMark(source) {
+  const { Device, World, probeSource } = await import("./tests/harness.mjs");
+  const device = new Device(new World({ nodes: 0 }), {});
+  device.load(probeSource(source, ["verifyNodeFor"]));
+  const b64u = (bytes) => Buffer.from(bytes).toString("base64url");
+  const verified = (mark) => {
+    const binding = { v: 4, sign: b64u(new Uint8Array(32).fill(1)), seal: b64u(new Uint8Array(32).fill(2)), env: "local", role: "call" };
+    if (mark > 0) binding.mark = mark;
+    const document = { v: 4, platform: "local", binding: b64u(Buffer.from(JSON.stringify(binding), "utf8")) };
+    return device.probe.verifyNodeFor({ document: b64u(Buffer.from(JSON.stringify(document), "utf8")) }, { env: "local", log: null, format: null });
+  };
+  if (verified(0).marks === undefined) return null;
+  for (let mark = 0; mark <= 16; mark += 1) {
+    if (verified(mark).marks === true) return mark;
+  }
+  throw new Error("the verification of the program returns a node that marks for no marking rule up to 16");
+}
+
+/** The bytes required-node-binding.json must hold for a program that requires the marking rule
+ *  mark, or null for a program that requires nothing of a binding: such a program has no file. */
+function requiredBindingBytes(mark) {
+  return mark === null || mark === 0 ? null : Buffer.from(JSON.stringify({ mark: mark }) + "\n", "utf8");
+}
+
 // ---- The checks ----
 
 const CHECKS = {
@@ -155,6 +194,18 @@ const CHECKS = {
   contract() {
     const failures = contractFailures();
     if (failures.length > 0) throw new Error(failures.length + " not as it must be:\n  " + failures.join("\n  "));
+  },
+
+  /** required-node-binding.json holds, byte for byte, what the program requires of the binding of
+   *  a node, and is not in the folder when the program requires nothing. */
+  async binding(release) {
+    const wanted = requiredBindingBytes(await requiredMark(sourceUnderCheck(release)));
+    const held = fs.existsSync(REQUIRED_BINDING) ? fs.readFileSync(REQUIRED_BINDING) : null;
+    if (wanted === null && held !== null) throw new Error("the program requires nothing of the binding of a node, and required-node-binding.json is in the folder");
+    if (wanted !== null && held === null) throw new Error("required-node-binding.json is not in the folder: the program requires " + wanted.toString("utf8").trim());
+    if (wanted !== null && !wanted.equals(held)) {
+      throw new Error("required-node-binding.json is not " + wanted.toString("utf8").trim() + " and a line end, which the program requires");
+    }
   },
 
   /** The cases of protocol/vectors.json give the results that file states. */

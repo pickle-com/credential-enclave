@@ -8,7 +8,8 @@ use axum::extract::State;
 use axum::response::Response;
 
 use super::json_ok;
-use super::responses::{Health, HealthCounts, HealthMemory};
+use super::responses::{Health, HealthCounts, HealthCpu, HealthMemory};
+use crate::cpu::read_cpu;
 use crate::limits::read_memory;
 use crate::state::Node;
 
@@ -59,6 +60,8 @@ pub async fn health(State(node): State<Arc<Node>>) -> Response {
             store_write_failures: read(&node.store.write_failures),
             store_reads: read(&node.store.reads),
             store_read_failures: read(&node.store.read_failures),
+            marker_reads: read(&node.store.marker_reads),
+            marker_hits: read(&node.store.marker_hits),
             provider_requests: read(&node.egress.provider_requests),
             provider_failures: read(&node.egress.provider_failures),
             lingering_cut,
@@ -69,5 +72,10 @@ pub async fn health(State(node): State<Arc<Node>>) -> Response {
             body_limit_bytes: node.limits.body_limit() as u64,
             body_in_use_bytes: node.limits.body_in_use() as u64,
         },
+        cpu: read_cpu().map(|cpu| HealthCpu {
+            user_ms: cpu.user_ms,
+            system_ms: cpu.system_ms,
+            idle_ms: cpu.idle_ms,
+        }),
     })
 }

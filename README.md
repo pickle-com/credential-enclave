@@ -104,7 +104,11 @@ operator domain                               node (AWS Nitro Enclave, state in 
   define (a protected screen: see [What is in effect today](#what-is-in-effect-today)).
 - **The user decides how long the user key stays at a node.** A delegation is turned on only by
   the user on a protected screen (see [What is in effect today](#what-is-in-effect-today)), is
-  extended only when the user opens the app, and ends when the user turns it off.
+  extended only when the user opens the app, and ends when the user turns it off. The setting
+  of a delegation is a record of the credential log, and a node reads the log store before
+  every use of a user key. The device takes a turning off as recorded only by the signed reply
+  of a node that wrote it where every node, of whichever release, reads it before its next use
+  of that key ([docs/protocol.md](docs/protocol.md)).
 
 ## What the source guarantees
 
@@ -158,6 +162,89 @@ A guarantee can be checked only when its end is stated. This is where this one e
   calls to a node while a delegation is valid: a node cannot tell such a call from one the user
   asked for. Every such use is in the user's credential log, and the user decides how long a
   delegation lasts and can turn it off.
+- **A turning off that was not confirmed.** A device reaches a node only through the operator
+  domain, and the operator chooses which node a command reaches and which node release an
+  environment runs. So the operator can keep an off command from the nodes that record it where
+  every node reads it. The device then does not show the turning off as confirmed: the
+  protected screen shows that the delegation is off on this device and that the recording of
+  that off is not confirmed, the device hands no user key to a node, and it sends the off
+  command again while the app is in front. Until a node confirms it, a node that holds the
+  delegation can go on using the key for as long as it holds it: to the deadline of the
+  delegation, which is at most 30 days after the last command that carried the user key to
+  that node. Every such use is in the credential log. The same holds for a shorter period the
+  user set: the device reports a change no such node confirmed as not confirmed, and until one
+  confirms it a node can go on by the period it read before. A device does not send that
+  command again by itself. A node also confirms no off command for a key whose setting is
+  `off` already and that holds 3,000 setting records: it records no further `off` for that
+  key, and the device goes on showing that turning off as not confirmed
+  ([docs/protocol.md](docs/protocol.md)).
+- **A device that runs a secure program before version 111.** Such a program takes the reply
+  of any node it verified as the confirmation of a turning off and of a shorter period. The
+  backend serves the secure program, and a device keeps the highest version it received, so
+  the operator can leave a device at an earlier version by not serving it a later one. For that
+  device the operator can have a node of a release up to `v3.3.0` answer the off command: the
+  device shows the turning off as confirmed, and a node that did not read that record can go on
+  using the key until it lists the setting records of both buckets again. That is, at the
+  latest, the deadline its delegation had when it last listed them: 30 days at the most. Every
+  such use is in the credential log.
+- **A shorter period, after the record of a turning on that arrives late.** Two kinds of commands
+  can make the first setting record of a key: a turning on that names no setting (its device
+  knew of none), and an off command. Each carries a number its device made at random.
+  A turning on of that kind gets that number as its generation, and so does the first `off` of a
+  key that a node of a release without the marking rule records. The connection of a node to the
+  log store passes through the operator domain, so the operator can hold the write of a record
+  back and let it reach the log store later. When two such commands of one key carry different
+  numbers and the record of a turning on arrives after the record of the other command, the
+  record that arrived becomes the setting if its number is above the generation of the setting at
+  that time. A shorter period the user set in between, or a shorter period the other command had
+  set, then gives way to the period of that record, without an act of the user at that time. A
+  device that runs the secure program of version 111 or later keeps the number it made for a key
+  and carries it in the commands of the two kinds it makes for the key while its clock is within
+  30 days of the time it made the number. So this does not happen between those commands, however
+  long a write is held: the records that get that number are of one generation, in which `off`
+  comes before `on` and the shorter period before the longer, and a setting recorded on top of
+  one of them is of a later generation. Once a first turning on the user pressed is confirmed,
+  its device sends a second command for the same `on` with the generation after that number, and
+  where a node recorded it, a record of that number that arrives later is of a generation below
+  the setting ([docs/protocol.md](docs/protocol.md)). It can happen between the commands of two
+  devices of an account, with a command of a program before version 111, on a device on which the
+  program no longer finds the number it kept or whose clock moved 30 days or more away from the
+  time it made the number, between a command a device made before the 30 days of a number ended
+  and one it made after, and with an off command of a device whose store did not take a new
+  number: that command carries a number of its own. Where the other command is an off command and
+  a node of a release without the marking rule recorded the first `off` of the key with its
+  number, the settings that give way are the ones recorded on top of that `off`, among them a
+  period a node of the marking rule confirmed. The record that arrived is a row of the access
+  log, the protected screen shows the setting, and the user can shorten the period again. A
+  turning off that a node of the marking rule confirmed is not undone this way: such a node gives
+  every `off` a generation above every such number ([docs/protocol.md](docs/protocol.md)).
+- **A setting of the structure before the rebuild, moved without an act of the user.** The
+  node pools and the secure programs before version 100 wrote no setting record. A program of
+  that structure kept, in a ledger on the device, when the user turned the delegation on and
+  off and which period was set, and shared the ledger with the devices of the account through
+  the backend, sealed under a key derived from the master key. A device that never kept a
+  setting of a key moves what its own ledger and the shared one say onto the key by itself,
+  while its app is in front and until 2027-11-01T00:00:00Z by the clock of the nodes. For a key
+  without a setting record that can be a turning on. The operator can keep the shared ledger
+  from a device, or give it an earlier one, so a device whose own ledger says on turns the
+  delegation on although the user had turned it off on another device in that structure. For a
+  key whose setting records are all the `on` of one generation, the device moves an off or a
+  shorter period of the ledgers, and never an `on` or a longer period. That rule is meant for
+  an `on` another device moved, and the program compares the ledger of a device with no key. A
+  first turning on a user presses with the secure program of version 111 or later leaves the
+  `on` of two generations and is not taken for a moved one. A key the user turned on holds the
+  `on` of one generation all the same where a program before version 111 turned it on and its
+  setting did not change since, where the second of the two records was not stored (no reply
+  confirmed the first command, or no node recorded the second, and a device sends neither again
+  by itself), and for a device that reads the records between the two. There a delegation the
+  user turned on in this structure is turned off, or its period shortened, without an act of
+  the user at that time. Every such record is a row of the access log, the protected screen shows
+  the setting, and there the user turns the delegation on again or sets the period again. For a
+  key whose setting records are of more than one generation, or hold an `off`, the device moves
+  nothing. So an off or a shorter period the user sets with a program before version 100, after a
+  turning on or a change in this structure left such records, stays in the ledgers: the
+  delegation stays as the setting records state it, the protected screen shows that setting, and
+  the user changes it there ([docs/protocol.md](docs/protocol.md)).
 - **Being visible is not being seen.** What the operator does shows in the tags of this
   repository and the public ledger, in the user's credential log, or, when the operator starts
   an authorization of its own at a provider, in the user's browser: the structure guarantees

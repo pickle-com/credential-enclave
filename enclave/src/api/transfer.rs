@@ -145,6 +145,14 @@ async fn given(node: &Node, request: Request) -> Result<Response, ApiError> {
             )
         }
     };
+    // A receiving node whose binding states no marking rule records a setting without a new
+    // version of the change marker. This node lists the names of the setting records of the
+    // keys it hands over before every use again.
+    if !to.marks() {
+        for outgoing in &chosen {
+            node.delegations.unmark(&key_id(&outgoing.sign_pk));
+        }
+    }
     // 3. The envelope, `null` when no delegation was chosen. `next` is `null` once the node
     // looked at all its delegations: it handed over everything it had to hand over.
     let delegations: Vec<TransferDelegation> = chosen
@@ -202,6 +210,7 @@ async fn taken(node: &Node, request: Request) -> Result<Response, ApiError> {
             user_key: delegation.user_key,
             deadline_ms: delegation.deadline_ms,
             period_days: u64::from(delegation.period_days),
+            peers_mark: false,
         };
         match node.delegations.take(&key_id, incoming, now_ms) {
             crate::state::Taken::Created | crate::state::Taken::Changed => taken += 1,

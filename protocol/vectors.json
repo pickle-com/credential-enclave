@@ -310,36 +310,42 @@
       "buckets": 1024
     },
     "format": 4,
-    "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4}",
-    "local_document_text": "{\"v\":4,\"platform\":\"local\",\"binding\":\"eyJ2Ijo0LCJzaWduIjoiU2ZqdWwtbGNraU5IZGZsQlExYzRMcDNNZldkdDUwcGNOd1hqWENMUFN0dyIsInNlYWwiOiJRb2hZZmIwSmhKazlDeFlWd1h3ZmkwTTlxeHhZSjluel9EVnZVcGVjbjNrIiwiZW52IjoicHJvZCIsInJvbGUiOiJjYWxsIiwibG9nIjp7Im5hbWUiOiJjcmVkZW50aWFsLWxvZy1leGFtcGxlIiwicmVnaW9uIjoidXMtd2VzdC0yIiwiYWNjb3VudCI6IjAwMDAwMDAwMDAwMCIsImJ1Y2tldHMiOjEwMjR9LCJmb3JtYXQiOjR9\"}",
+    "mark": 1,
+    "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4,\"mark\":1}",
+    "unmarked_binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4}",
+    "local_document_text": "{\"v\":4,\"platform\":\"local\",\"binding\":\"eyJ2Ijo0LCJzaWduIjoiU2ZqdWwtbGNraU5IZGZsQlExYzRMcDNNZldkdDUwcGNOd1hqWENMUFN0dyIsInNlYWwiOiJRb2hZZmIwSmhKazlDeFlWd1h3ZmkwTTlxeHhZSjluel9EVnZVcGVjbjNrIiwiZW52IjoicHJvZCIsInJvbGUiOiJjYWxsIiwibG9nIjp7Im5hbWUiOiJjcmVkZW50aWFsLWxvZy1leGFtcGxlIiwicmVnaW9uIjoidXMtd2VzdC0yIiwiYWNjb3VudCI6IjAwMDAwMDAwMDAwMCIsImJ1Y2tldHMiOjEwMjR9LCJmb3JtYXQiOjQsIm1hcmsiOjF9\"}",
     "refused": [
       {
         "name": "another version",
-        "binding_text": "{\"v\":3,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4}"
+        "binding_text": "{\"v\":3,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4,\"mark\":1}"
       },
       {
         "name": "an env that is none",
-        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"staging\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4}"
+        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"staging\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4,\"mark\":1}"
       },
       {
         "name": "a role that is none",
-        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"primary\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4}"
+        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"primary\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4,\"mark\":1}"
       },
       {
         "name": "a signing key of 31 bytes",
-        "binding_text": "{\"v\":4,\"sign\":\"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4}"
+        "binding_text": "{\"v\":4,\"sign\":\"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4,\"mark\":1}"
       },
       {
         "name": "no format",
-        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024}}"
+        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"mark\":1}"
       },
       {
         "name": "a log store without buckets",
-        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":0},\"format\":4}"
+        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":0},\"format\":4,\"mark\":1}"
       },
       {
         "name": "more than 512 bytes",
-        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4,\"padding\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}"
+        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4,\"mark\":1,\"padding\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}"
+      },
+      {
+        "name": "a marking rule that is no number",
+        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4,\"mark\":\"1\"}"
       }
     ],
     "log_stores": [
@@ -1919,8 +1925,8 @@
     "to_seal_private": "lXe6qkpw-iKWcj2vW_GPvRWJPXtvjMcZbRyUXnOv15M",
     "from": "Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw",
     "to": "yzrZLc_0l4RM4PG7utHecaYTsOpZ1x8d8hRGOhy2O7U",
-    "from_binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4}",
-    "to_binding_text": "{\"v\":4,\"sign\":\"yzrZLc_0l4RM4PG7utHecaYTsOpZ1x8d8hRGOhy2O7U\",\"seal\":\"G8qACwlKTdEDqVaz-OYW7FpCpVDYsD6aqYNVJQfaAw4\",\"env\":\"prod\",\"role\":\"reserve\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4}",
+    "from_binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"prod\",\"role\":\"call\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4,\"mark\":1}",
+    "to_binding_text": "{\"v\":4,\"sign\":\"yzrZLc_0l4RM4PG7utHecaYTsOpZ1x8d8hRGOhy2O7U\",\"seal\":\"G8qACwlKTdEDqVaz-OYW7FpCpVDYsD6aqYNVJQfaAw4\",\"env\":\"prod\",\"role\":\"reserve\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4,\"mark\":1}",
     "time_ms": 1794555525999,
     "hpke_seed": "1tG61wcutPjzqmQr70iGhcZVCQlk9q6cHiCVIHBuZis",
     "payload_text": "{\"v\":4,\"type\":\"transfer\",\"from\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"to\":\"yzrZLc_0l4RM4PG7utHecaYTsOpZ1x8d8hRGOhy2O7U\",\"time_ms\":1794555525999,\"delegations\":[{\"user_id\":\"user-7f3a\",\"sign_pk\":\"PLKrMQdx5_RfQcqkci7Gu8qt9sPLBUUKHv2_60wQBxI\",\"log_pk\":\"iYLnXzJQNPfoTfIx4YKvhIS7mlkEXTSnYmrhRaFJ6kY\",\"user_key\":\"MxvlePlwYJVP6wc5oHueSG3ctjyZ1kLhTNfFYTpOHd4\",\"deadline_ms\":1797147525999,\"period_days\":30,\"one_time\":[{\"id\":\"n9Z5QwhOttmGGPA8PDR4Hg\",\"name\":\"RESIDENT_NUMBER\",\"sites\":\"any\",\"value\":\"900101-1234567\",\"deposited_ms\":1794555465999}]},{\"user_id\":\"user-0002\",\"sign_pk\":\"05Yz6oP2iPa9x7BdFMxRjZ5hzvCtW8qzzDn93fB0Woo\",\"log_pk\":\"bkBYCf2fFXXHp_G4KIYubqE0mxVdBZnrRZOvQoE7rXw\",\"user_key\":\"P_4AVk50qbleP53KRAwvzEogoSierLe5-YLgebIgm4Y\",\"deadline_ms\":1794641925999,\"period_days\":1,\"one_time\":[]}]}",
@@ -4730,10 +4736,10 @@
           "local": true
         },
         "material": {
-          "document": "eyJ2Ijo0LCJwbGF0Zm9ybSI6ImxvY2FsIiwiYmluZGluZyI6ImV5SjJJam8wTENKemFXZHVJam9pVTJacWRXd3RiR05yYVU1SVpHWnNRbEV4WXpSTWNETk5abGRrZERVd2NHTk9kMWhxV0VOTVVGTjBkeUlzSW5ObFlXd2lPaUpSYjJoWlptSXdTbWhLYXpsRGVGbFdkMWgzWm1rd1RUbHhlSGhaU2psdWVsOUVWblpWY0dWamJqTnJJaXdpWlc1Mklqb2liRzlqWVd3aUxDSnliMnhsSWpvaWNtVnpaWEoyWlNJc0lteHZaeUk2ZXlKdVlXMWxJam9pWTNKbFpHVnVkR2xoYkMxc2IyY3RaWGhoYlhCc1pTSXNJbkpsWjJsdmJpSTZJblZ6TFhkbGMzUXRNaUlzSW1GalkyOTFiblFpT2lJd01EQXdNREF3TURBd01EQWlMQ0ppZFdOclpYUnpJam94TURJMGZTd2labTl5YldGMElqbzBmUSJ9"
+          "document": "eyJ2Ijo0LCJwbGF0Zm9ybSI6ImxvY2FsIiwiYmluZGluZyI6ImV5SjJJam8wTENKemFXZHVJam9pVTJacWRXd3RiR05yYVU1SVpHWnNRbEV4WXpSTWNETk5abGRrZERVd2NHTk9kMWhxV0VOTVVGTjBkeUlzSW5ObFlXd2lPaUpSYjJoWlptSXdTbWhLYXpsRGVGbFdkMWgzWm1rd1RUbHhlSGhaU2psdWVsOUVWblpWY0dWamJqTnJJaXdpWlc1Mklqb2liRzlqWVd3aUxDSnliMnhsSWpvaWNtVnpaWEoyWlNJc0lteHZaeUk2ZXlKdVlXMWxJam9pWTNKbFpHVnVkR2xoYkMxc2IyY3RaWGhoYlhCc1pTSXNJbkpsWjJsdmJpSTZJblZ6TFhkbGMzUXRNaUlzSW1GalkyOTFiblFpT2lJd01EQXdNREF3TURBd01EQWlMQ0ppZFdOclpYUnpJam94TURJMGZTd2labTl5YldGMElqbzBMQ0p0WVhKcklqb3hmUSJ9"
         },
         "condition": "",
-        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"local\",\"role\":\"reserve\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4}"
+        "binding_text": "{\"v\":4,\"sign\":\"Sfjul-lckiNHdflBQ1c4Lp3MfWdt50pcNwXjXCLPStw\",\"seal\":\"QohYfb0JhJk9CxYVwXwfi0M9qxxYJ9nz_DVvUpecn3k\",\"env\":\"local\",\"role\":\"reserve\",\"log\":{\"name\":\"credential-log-example\",\"region\":\"us-west-2\",\"account\":\"000000000000\",\"buckets\":1024},\"format\":4,\"mark\":1}"
       },
       {
         "name": "placement: a development node of another log store",
@@ -4749,7 +4755,7 @@
           "local": true
         },
         "material": {
-          "document": "eyJ2Ijo0LCJwbGF0Zm9ybSI6ImxvY2FsIiwiYmluZGluZyI6ImV5SjJJam8wTENKemFXZHVJam9pVTJacWRXd3RiR05yYVU1SVpHWnNRbEV4WXpSTWNETk5abGRrZERVd2NHTk9kMWhxV0VOTVVGTjBkeUlzSW5ObFlXd2lPaUpSYjJoWlptSXdTbWhLYXpsRGVGbFdkMWgzWm1rd1RUbHhlSGhaU2psdWVsOUVWblpWY0dWamJqTnJJaXdpWlc1Mklqb2liRzlqWVd3aUxDSnliMnhsSWpvaVkyRnNiQ0lzSW14dlp5STZleUp1WVcxbElqb2lZM0psWkdWdWRHbGhiQzFzYjJjdFpYaGhiWEJzWlNJc0luSmxaMmx2YmlJNkluVnpMWGRsYzNRdE1pSXNJbUZqWTI5MWJuUWlPaUl3TURBd01EQXdNREF3TURBaUxDSmlkV05yWlhSeklqb3pNbjBzSW1admNtMWhkQ0k2TkgwIn0"
+          "document": "eyJ2Ijo0LCJwbGF0Zm9ybSI6ImxvY2FsIiwiYmluZGluZyI6ImV5SjJJam8wTENKemFXZHVJam9pVTJacWRXd3RiR05yYVU1SVpHWnNRbEV4WXpSTWNETk5abGRrZERVd2NHTk9kMWhxV0VOTVVGTjBkeUlzSW5ObFlXd2lPaUpSYjJoWlptSXdTbWhLYXpsRGVGbFdkMWgzWm1rd1RUbHhlSGhaU2psdWVsOUVWblpWY0dWamJqTnJJaXdpWlc1Mklqb2liRzlqWVd3aUxDSnliMnhsSWpvaVkyRnNiQ0lzSW14dlp5STZleUp1WVcxbElqb2lZM0psWkdWdWRHbGhiQzFzYjJjdFpYaGhiWEJzWlNJc0luSmxaMmx2YmlJNkluVnpMWGRsYzNRdE1pSXNJbUZqWTI5MWJuUWlPaUl3TURBd01EQXdNREF3TURBaUxDSmlkV05yWlhSeklqb3pNbjBzSW1admNtMWhkQ0k2TkN3aWJXRnlheUk2TVgwIn0"
         },
         "condition": "placement",
         "binding_text": null

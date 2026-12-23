@@ -45,7 +45,7 @@ The host program makes these calls, and every role takes them:
 
 | Call | Module | What the node does |
 | --- | --- | --- |
-| `GET /v4/health` | `api/health.rs` | states its identifier, its release, its env and role, whether it booted, is ready and is closing, and its counts. Nothing of an account is in the answer |
+| `GET /v4/health` | `api/health.rs` | states its identifier, its release, its env and role, whether it booted, is ready and is closing, its counts, and the memory and the CPU time of the kernel it runs in. Nothing of an account is in the answer |
 | `POST /v4/boot` | `api/boot.rs` | takes its boot values once: the env, the role, the log store and the number of calls it handles at once. It writes its binding (the two public keys of the key pairs it made when its process started, and those values) and has its Nitro Secure Module make the attestation document with that binding |
 | `GET /v4/attestation` | `api/attestation.rs` | returns that attestation document |
 | `POST /v4/close` | `api/close.rs` | begins its planned end: it takes no new call that uses a credential and no new authorization, and finishes the ones in progress |
@@ -118,7 +118,7 @@ GET  /v4/health
          "capabilities":["hidden_definitions"],"closing":false,"credentials_expires_ms":0,
          "filled":true,"ready":true,"started_ms":0,"time_ms":0,"slots":256,"slots_in_use":0,
          "delegations":0,"pending_authorizations":0,"lingering_connections":0,"counts":{...},
-         "memory":{...}}
+         "memory":{...},"cpu":{"user_ms":0,"system_ms":0,"idle_ms":0}}
 
 POST /v4/boot
      {"env":"prod","role":"call","log":{"name":"...","region":"us-west-2","account":"...","buckets":1024},
@@ -225,6 +225,16 @@ release. A node that states `hidden_definitions` reads definition bytes with an 
 value is `null`, takes openings, and handles the calls of hidden definitions
 ([protocol.md](protocol.md)).
 
+`cpu` in the answer of `health` is the CPU time of the kernel the node runs in, from the first
+line of `/proc/stat`: the time in user mode, in kernel mode and idle, in milliseconds since that
+kernel booted, of all its processors together. In an enclave that kernel runs the node and
+nothing else, so the first two are the CPU time the vCPUs of the enclave spent: the operator
+sizes a pool of nodes from their rate against the rate of calls. They are sums over everything
+the kernel ran. No call, account or key has a value of its own in them, and they move in steps
+of one clock tick of the kernel. `cpu` is `null` where the kernel exposes no CPU time. The host
+program writes the three times as the counters `credential_enclave_cpu_user_seconds_total`,
+`credential_enclave_cpu_system_seconds_total` and `credential_enclave_cpu_idle_seconds_total`.
+
 `openings` of `definitions` is optional: the openings of hidden definitions of that release. A
 node takes an opening only when its name is an entry of those definition bytes and it keeps
 the rules of an opening, and one opening that fails refuses every opening of the request
@@ -286,8 +296,11 @@ are:
 - **The delegation.** The node opens and makes a credential record only while it holds the
   delegation of the key the record names: a user key a device handed it, whose deadline has
   not passed, and whose setting in the credential log is on. It reads the setting of the
-  delegation from the log store before it uses the key. A call for a key without a delegation
-  at this node is answered with `delegation_absent`.
+  delegation from the log store before every use of the key: the names of the setting records
+  of the key, or, for a delegation whose device stated that every node of its account marks a
+  change of a setting, the id of the latest version of the change marker of the key, by which
+  the node learns whether to list those names again ([protocol.md](protocol.md)). A call for a
+  key without a delegation at this node is answered with `delegation_absent`.
 - **The record first.** Before the node sends a request with a token, refreshes or revokes a
   token, connects to a mail service, hands out a vault value or a TOTP code, makes a credential
   record or takes a one-time value, it writes the record of that event to the log store and
@@ -315,6 +328,21 @@ are:
 - **Removal does not wait.** When the user turns a delegation off, the node drops the user key
   before the record of that event is confirmed. A value is never kept longer in order to
   record that it was dropped.
+- **A turning off reaches every node.** A node whose binding states a marking rule answers an
+  off command with `ok` only after the `off` stands in both buckets of the key and the node
+  wrote a new version of the change marker of the key behind its reading. So a node the command
+  did not reach reads that `off` before its next use of the key, whichever of the two it reads:
+  the names of the setting records or the change marker. A device takes a turning off as
+  confirmed by the reply of such a node alone ([protocol.md](protocol.md)).
+- **A turning off is not undone by an earlier command.** Such a node answers an off command
+  with `ok` only for an `off` it recorded for that command, with a generation above the setting
+  that comes first among the records it read, whether that setting is `on` or `off`, and of the
+  upper half of the generations, above every first `on` of a key. A set command turns a
+  delegation on only from the setting its screen showed. So a set command that was made before
+  the off command, and its record, do not turn the delegation on after that reply, however
+  long the operator domain held them back. A key whose setting is `off` already and that holds
+  3,000 setting records gets no further `off`: the node answers such an off command with
+  `account_limit`, which confirms nothing ([protocol.md](protocol.md)).
 
 ## What the source is written to show
 

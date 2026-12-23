@@ -83,12 +83,17 @@ The binding is the value a node puts into its attestation document.
 ```text
 binding = UTF-8(JSON {"v":4,"sign":b64u(node signing public key),"seal":b64u(node sealing public key),
                       "env":"prod","role":"call",
-                      "log":{"name":"...","region":"...","account":"...","buckets":n},"format":4})
+                      "log":{"name":"...","region":"...","account":"...","buckets":n},"format":4,
+                      "mark":1})
 ```
 
 `env` (`prod`, `dev` or `alpha`), `role` (`call` or `reserve`) and `log` are the values
 a node received at boot, and `format` is the format number of the credential log in the source
-of the node program. A node does not change its binding after boot.
+of the node program. `mark` is the number of the rule by which the node marks a change of a
+setting in the log store (the marking rule 1 of "The credential log" below). A binding without
+`mark` states no such rule: it is the binding of a node of a release up to `v3.3.0`. A node does
+not change its binding after boot, and a reader of a binding passes over the keys it does not
+know.
 
 | Key of `log` | Form |
 | --- | --- |
@@ -118,10 +123,12 @@ takes no log store whose name is longer than 49 characters: the name of a hashed
 characters longer, and Amazon S3 allows 63.
 
 A node writes the record of the events of a call to the hashed bucket of the key. It writes a
-A node writes the record of the events of a call to the hashed bucket of the key. It writes a
 setting record to both buckets, as one object of one name and one content: to the hashed bucket
 first, and to the numbered bucket once the hashed bucket confirmed it, so no setting record a
-node from `v3.1.0` on makes stands in the numbered bucket alone. A setting record one of the two
+node from `v3.1.0` on makes stands in the numbered bucket alone. A node whose binding states the
+marking rule 1 writes two objects without content to the hashed bucket before the record, each
+once the store confirmed the one before: the notice of the record, and a new version of the
+change marker of the key ("The credential log" below). A setting record one of the two buckets
 did not confirm is no record its command wrote. A node that handles a command and finds the
 setting of the key stated in one of the two buckets only writes one more record of that setting
 to the other.
@@ -136,9 +143,24 @@ delegation it holds, that the hashed bucket states the setting by itself: it rea
 and the setting that comes first among the records of both is the one that comes first among the
 records of the hashed bucket. From then on the calls of that delegation read the hashed bucket
 alone. Every node from `v3.1.0` on writes a setting record to the hashed bucket before it writes
-it to the numbered one, so no record that is made later stands in the numbered bucket alone. A
-node of this release therefore runs only where every node is of `v3.1.0` or later: a node up to
-`v3.0.3` would record a setting where the calls of this node no longer read it.
+it to the numbered one, so no record that such a node makes later stands in the numbered bucket
+alone.
+
+A call and a renew command read the setting in one more way: by the change marker of the key
+("The credential log" below). A node reads that way only for a delegation whose device stated,
+in its last renew or set command to that node, that every node the backend named for the
+command passed its verification with a binding that states a marking rule (`peers_mark`,
+"Commands and replies" below).
+
+A node of a release without the marking rule records a setting where a call of another node may
+not read it before the deadline of its delegation: a node up to `v3.0.3` writes the numbered
+bucket alone, and no node up to `v3.3.0` adds a version to the change marker. Which release a
+node of an env runs is a choice of the operator, so a device does not rely on it: the secure
+program takes a change the user made to the setting (a turning on, a change of the period, a
+turning off) as confirmed only by the reply of a node whose binding states a marking rule. Such
+a node answers `ok` only after the setting stands in both buckets of the key and it wrote a new
+version of the change marker behind its reading, so every node reads that setting before its
+next use of the key.
 
 ## The attestation document and the verification of a node (`attestation.rs`, `verification.rs`)
 
@@ -307,6 +329,167 @@ and `set` carry the user key. `off` carries the log name key in its place. `chal
 value the node gave out just before: a node takes a command once, and only with a challenge of
 its own, so a kept command cannot be delivered later.
 
+A `set` command names the setting the screen of the device showed when the user acted (`seen`,
+`null` for a key without a setting record) and sets the generation after that one, or
+`first_gen` for a key without a record. A node records it only when the setting it read is the
+one named. An `off` command names no setting: a node records `off` whatever the device knew. A
+node whose binding states the marking rule 1 records that `off` also where `off` comes first
+already, and gives it a generation of the upper half, 2^52 or above: the generation after the
+setting that comes first among the records it read when that generation is of the upper half,
+and otherwise 2^52 plus half the `first_gen` of the command, rounded down. One off command
+gets no record: the one for a key whose setting is `off` already and that holds 3,000 setting
+records. A device whose turning off is not confirmed repeats the off command, and a node reads
+at most four pages of 1,000 names for the setting of a key: without a bound the repeated
+commands of one device would leave the key without use for the 365 days the records stay. The
+node writes a new version of the change marker for such a command and answers it with
+`account_limit`, which no device takes as a confirmation. So no `set` command
+that was made before an off command turns the delegation on once a node of the rule answered
+that off command with `ok`. Delivered later, it names a setting that no longer comes first.
+And the record of one a node handled before, which reaches the log store later because its
+write was held back, is of a generation that is not above that `off`: a `set` command sets the
+generation after the setting it names, or a `first_gen` below 2^52, and within one generation
+`off` comes before `on`. A node of a release without the marking rule records no `off` where
+`off` comes first already, gives an `off` the generation after the setting that comes first,
+and the first `off` of a key the `first_gen` of its command.
+
+The `first_gen` of a command is a number its device made at random. Two kinds of commands can
+make the first setting record of a key: a `set` command that names no setting, and an `off`
+command. A node gives the first `on` of a key the `first_gen` of its `set` command. A node of a
+release without the marking rule gives the first `off` of a key the `first_gen` of its off
+command, and a node of the marking rule gives that `off` a generation of the upper half, which
+is above every first `on` (above). A device makes several such commands for one key: its user
+presses turning on once more after a change no node confirmed, a device that moves what its
+user set in the structure before the rebuild sends the command of the move again at each read
+that finds no setting record, and a device sends an off command again until a node of the
+marking rule confirmed it. The connection of a node to the log store passes through the operator
+domain, which can hold the write of a record back and let it reach the log store later (a node
+takes a command within 300 seconds of its challenge and dates no request that carries a record
+more than 60 seconds after it named the record, and Amazon S3 takes a request while its clock is
+within 15 minutes of that date). So a device that runs the secure program of version 111 or
+later keeps the `first_gen` it made for a key, and carries it in the `set` commands of that key
+that name no setting and in the `off` commands of that key while its clock is within 30 days of
+the time it made the number. After that it makes another.
+
+Where every first `on` of a key, and every first `off` a node without the marking rule recorded
+for it, is of a command that carries one number G, every setting record of the key is an `on`
+of the generation G, the `off` of the generation G, or of a generation above G: every other
+record a node writes is of the generation after a setting it read, an `off` of the upper half,
+or a setting it read, written once more. The record of a first `on` that arrives late is an
+`on` of the generation G. It comes before no setting of a generation above G and not before the
+`off` of the generation G, and of two records of `on` of one generation the shorter period
+comes first. So it lengthens no period and turns on no delegation that is off, however long its
+write was held. The record of a first `off` of the generation G that arrives late comes before
+every `on` of the generation G, and before no setting of a later generation. A number is not
+carried for longer, so that a first record does not get a generation the key had before its
+records were deleted at the end of their retention. A device counts the 30 days by its own
+clock: a device whose clock shows a time within 30 days of the time it made the number once
+more carries that number once more.
+
+A turning off waits for no write of that number. Where a device has to make a number and its
+store does not take it, an off command leaves with a number made for that sending alone, and a
+`set` command that names no setting does not leave: a turning on the user pressed ends as
+failed on the device.
+
+A first turning on a user presses sends two `set` commands, one after the other, on a device
+that runs the secure program of version 111 or later. It is a turning on from a screen that
+showed no setting: the making of the encryption key, and the turning on of a key without a
+setting record. The first command names no setting and carries the number G the device keeps.
+Once a node of the marking rule confirmed its `on`, the second command names that `on` and sets
+the same period. A node records it only when the setting it read is that `on` of the generation
+G, and the record is the same `on` of the generation G + 1. So the second command turns no
+delegation on and sets no period the user did not just set. Where the write of that record was
+held back and it reaches the log store later, it comes before no `off` and no shorter period
+recorded in between: such an `off` is of that generation or of the upper half, a shorter period
+set on a screen that showed the first `on` is of that generation, and within one generation
+`off` comes before `on` and the shorter period before the longer. It comes before a longer
+period set on such a screen in between, and the period is then again the one of the turning on.
+The outcome of the turning on is that of the first command: the act of the user ends once that
+command is confirmed and does not wait for the reply to the second. One device waits for the
+second command all the same. A running program receives a program of a higher version the
+backend serves, verifies it and hands it to the app, and the app replaces the running program
+with it once no procedure is in progress and no protected screen is open. A request the
+replaced program had sent can end there before it reached the backend, and a command it had not
+sent yet does not leave. On a device whose running program has handed such a program over, the
+act ends once the second command is over, at the time limit of the change at the latest. A
+device does not send the second command again by itself: where no node recorded it (it
+did not reach a node, or it did not leave the device: the app ended or its user signed out
+first, or the program handed a program of a higher version over after the act had ended and
+was replaced while the second command was on its way), the key holds the `on` of one
+generation until its user changes the setting again. A turning off the user presses while the
+second command is on its way does not wait for that command either: the device drops the reply
+to the second command, and a second command that had not left the device does not leave. The
+two records tell a turning on of the user from an `on` a device moved from the structure before
+the rebuild, which is one `set` command that names no setting and leaves the `on` of one
+generation (below).
+
+Once the second record is stored, a record of the number G that was held back and arrives later
+is of a generation below the setting: the first `off` a node without the marking rule recorded
+with that number, and a first `on` of that number with a shorter period. Each is of a command
+its device made before that turning on, and the setting stays the one the user turned on. Where
+such a record arrives between the two records, the node does not record the second command and
+its reply states the setting it read. The turning on has ended as confirmed by then, and the
+device shows that setting once that reply came.
+
+Two such commands of one key carry different numbers when two devices made them, when a program
+before version 111 made one of them, when the program no longer finds the number it kept on the
+device, when the clock of the device moved 30 days or more away from the time it made the
+number, when the 30 days of a number ended between them, and when one of them is an off command
+of a device whose store did not take the number. Then the record of a first `on` that was held
+back, when its number is above the generation of the setting at the time it arrives, comes
+before that setting: before a shorter period the user set on the screen of the other command,
+before a shorter period the other command had set, and before the settings recorded on top of a
+first `off` that a node without the marking rule recorded with the number of the other command,
+among them a period a node of the marking rule confirmed. The period is then the one the command
+of that record set ([README](../README.md#what-it-does-not-guarantee)). A node of the marking
+rule gives every `off` a generation of the upper half whatever number its command carries, so
+no first `on` that arrives late comes before an `off` such a node recorded.
+
+A device that never kept a setting of a key moves what its user had set in the structure before
+the rebuild, without an act of the user at that time (`secure-program/src/compat_migrate.js`).
+That structure is the one of the node pools and the secure programs before version 100, which
+wrote no setting record: a program of it kept, in a ledger on the device, when its user turned
+the delegation on and off and which period was set, and shared that ledger with the devices of
+the account through the backend, sealed under a key derived from the master key. The device
+moves what its own ledger and the shared one say while its app is in front, right after a list a
+node signed, and not once the time of that list is after 2027-11-01T00:00:00Z. For a key without
+a setting record it sends an off command when the ledgers say off, and otherwise a `set` command
+that names no setting and sets the period of the ledgers. It moves nothing where the ledgers
+hold neither a grant nor an act of the user. For a key whose setting records are all the `on` of
+one generation it sends an off command when the ledgers say off, and a `set` command that names
+that `on` and sets the shorter period when the ledgers name one. That is meant for an `on`
+another device of the account moved without having learned of the off or the shorter period, and
+it turns no delegation on and lengthens no period. The program compares the ledger of a device
+with no key, so the `on` of one generation is all that tells such an `on` from one the user
+turned on in this structure. A first turning on of the user leaves the `on` of two generations
+(above) and is passed over, by every version of the program that makes this move (103 and
+later). A key the user turned on holds the `on` of one generation all the same in these cases: a
+program before version 111 turned it on and its setting did not change since; the second record
+of the turning on was not stored, because no reply confirmed the first command or no node
+recorded the second; and a device reads the records between the two, also while the write of the
+second is held back. There the off or the shorter period of an old ledger is moved onto a
+delegation the user turned on in this structure. For a key whose setting records are of more
+than one generation, or hold an `off`, the device moves nothing: an off or a shorter period a
+user sets with a program before version 100 after such records were written stays in the
+ledgers, and the delegation stays as the setting records state it
+([README](../README.md#what-it-does-not-guarantee)).
+
+An off command meets a key without a setting record in the log store in these cases. A device
+that never kept a setting of the key, and whose ledger of the structure before the rebuild says
+that its user had turned the delegation off, sends one by itself after a read that found no
+setting record (`secure-program/src/compat_migrate.js`). On an app build without protected
+screens the screen that offers turning off is one the backend serves. The access log screen of
+the protected screens offers turning off only while it shows the delegation on, and it shows
+that only after a node read or stored a record of `on`, which stays in the log store for its
+retention. A device on which a turning off still waits for its confirmation after that
+retention sends an off command that meets a key without a setting record as well.
+
+A `renew` and a `set` command can carry one more key, as their last: `"peers_mark":true`. With
+it the device states that every node the backend named for that command passed its
+verification, and that the binding of each states a marking rule. A node reads the setting of a
+key by its change marker only for a delegation whose last `renew` or `set` command carried that
+statement ("The credential log" below). A command without the key states nothing, and a node of
+a release that does not know the key passes over it.
+
 The node answers a command whose signature verified with a reply it signs:
 
 ```text
@@ -314,6 +497,29 @@ body  = UTF-8(JSON {"v":4,"type":"reply","command":"renew","ok":true,"code":"","
                     "key_id":"...","setting_read":true,"setting":null,"deadline_ms":0,"time_ms":n})
 reply = {"body": b64u(body), "sig": b64u(Ed25519(node signing key, "pickle.secure.v4.reply\n" || body))}
 ```
+
+A reply states the setting its node read or recorded, and the device shows the setting the
+replies of the nodes it verified state. The secure program takes a change the user made (a
+turning on, a change of the period, a turning off) as confirmed only when a node whose binding
+states a marking rule answered that command with `ok` and the setting the command sets: whether
+a node marks is read from its binding, which its attestation document proves, and not from its
+reply. The reply of a node without the rule changes what the device shows as the setting and
+confirms nothing. That holds for every change and not for a turning off and a shorter period
+alone: the setting a screen showed may be one a node without the rule recorded and no node that
+reads the change marker has read, and a device cannot tell which change shortens what those
+nodes go by. A device whose turning off is not confirmed shows that on the protected screen,
+sends no command that carries the user key of that key, and sends the off command again. A
+device does not send a `set` command again by itself: a change of the period that was not
+confirmed is reported to the user as not confirmed. One reply is taken up within the same act
+of the user. When the replies to a `set` command that names a setting state the `on` the screen
+showed with the generation after it and the same period, the program makes the command once
+more with that setting as the one named. A node records such a setting for a `set` command that
+sets that period and names a setting of the generation of that `on`: the second command of a
+first turning on, a change that sets the period the key has, and, where an `off` or a shorter
+period was recorded in that generation as well, a turning on or a change made on a screen that
+showed that one. In each case what the screen showed, that the delegation is on and for how
+long, is the setting of the key. Every other setting the replies state ends the change, and the
+screen shows that setting.
 
 ## The delegation transfer (`transfer.rs`)
 
@@ -332,7 +538,11 @@ envelope = JSON {"v":4,"from":"<giving node>","to":"<receiving node>","enc":b64u
 
 Both nodes verified each other first. The giving node writes the deadline and the period of a
 delegation as they are, so a transfer does not move a deadline. A transfer carries at most
-1,000 delegations.
+1,000 delegations. It carries no statement about the other nodes of an account: a node that
+took a delegation lists the names of the setting records of its key before every use, until a
+`renew` or `set` command of the device states `peers_mark` to that node. A node that hands a
+delegation to a node whose binding states no marking rule lists the names of that key again
+from then on ("The credential log" below).
 
 ## Which node holds the delegation of an account (`assignment.rs`)
 
@@ -445,6 +655,85 @@ at a node for less: `off` before `on`, and of two that are `on` the one with the
 period. A record of `on` no longer counts as `on` 364 days after the latest record of that
 setting: one day before its retention ends. A node uses the time of its enclave, and a device
 the time the node wrote into the list it signed.
+
+**The change marker and the notices.** Beside its records, the hashed bucket of a key holds two
+kinds of objects without content:
+
+```text
+notice        = P + "/a/" + the part of the name of a setting record behind P + "/s/"
+change marker = P + "/m"
+```
+
+A node whose binding states the marking rule 1 (`"mark":1`) keeps this rule:
+
+- Before it writes a setting record to the hashed bucket, it writes the notice of that record
+  and then a new version of the change marker, each once the store confirmed the write before
+  it. It dates no request that carries the record to the hashed bucket more than 60 seconds
+  after the time in the name of the record.
+- It answers a `set` and an `off` command with `ok` only after the setting stands in both
+  buckets of the key and it wrote a new version of the change marker behind its reading of the
+  setting: with the record it wrote, or alone when it found the setting of a `set` command
+  recorded in both.
+- It answers an `off` command with `ok` only for an `off` it recorded for that command, with a
+  generation above the setting that comes first among the records it read and of the upper half
+  of the generations ("Commands and replies" above).
+
+A notice and a version of the change marker are written like a record, with a retention of 365
+days in compliance mode. Neither is a record: no device lists them, and a node of a release
+without the rule reads neither.
+
+**How a node reads the setting before a use.** A node reads the log store before every use of a
+user key and for every renew command, and takes no setting from its memory without asking the
+store. For a delegation without the statement `peers_mark` it lists the names of the setting
+records, from the buckets "The binding and the log store of an env" names. For a delegation with
+that statement:
+
+1. It asks the store which version of the change marker is the latest one (HeadObject). It
+   reads no content.
+2. The store names the version the node kept for that delegation: the setting is the one of the
+   record the node kept with that version, computed at the time of this reading.
+3. The store names another version, or the node kept none: after that answer the node lists the
+   names of the setting records in both buckets, and the names of the notices of the last 45
+   minutes in the hashed bucket. It keeps the version of step 1, with the record that states
+   the setting, when it read all three lists to their end, each bucket holds a record of the
+   setting that comes first, and the hashed bucket holds the record of every such notice whose
+   name carries the tag of the key. Otherwise it keeps no version and lists the names before
+   every use for the next five minutes.
+4. The store names no version (the object does not exist, a delete marker covers it, or the
+   node may not read it): the node lists the names, and asks for the version again after five
+   minutes. A node the store did not answer in time lists the names as well.
+
+A node uses a kept version until the deadline the delegation had when the node kept it, which is
+30 days later at the most, and lists the names again then.
+
+A node that handles a renew command writes one more record of a setting that is `on` when the
+latest record of that setting is older than seven days, or eight on a node of the role `call`:
+that is how a setting stays `on` past the 364 days while the user opens the app. It writes that
+record only behind a listing of both buckets in the same command, never on the word of a kept
+version. A record of `on` made on the word of a version that hides an `off` of a node without
+the marking rule could count as `on` after that `off` is gone from the store.
+
+Step 2 misses no setting a node of the marking rule answered `ok` for. A version of the change
+marker is kept like a record, and a bucket with Object Lock cannot stop keeping versions.
+Whoever can write to the bucket can add versions, delete the versions it added and cover the
+object with a delete marker, and cannot delete a version a node wrote. So once a node stored a
+version, the store names that version, one stored after it, or none: never one from before it.
+A node that kept such a version listed the names after the store named it, so after the notice
+of the record was stored, and kept the version only when the hashed bucket held the record too
+or the notice was older than 45 minutes. Amazon S3 takes a request only while its own clock is
+within 15 minutes of the date of the request. A record whose node had the confirmation of the
+store within the ten seconds of its write was therefore stored within 16 minutes and 10 seconds
+of the time in its name, and a list a node sent more than 45 minutes after that time was
+answered after it. Neither clock of a node has to be right for this: both are held against the
+clock of the store. An object under the front of the notices whose name carries no tag of the
+key is the notice of no record.
+
+A node of a release without the marking rule adds no version to the change marker. A node that
+reads by the change marker does not read a setting such a node recorded until it lists the
+names again. That is why a node reads this way only for a delegation whose device stated
+`peers_mark`, why a node that hands a delegation to a node whose binding states no marking rule
+lists the names of that key again from then on, and why a device confirms a change of the
+setting by the reply of a node of the rule alone ("Commands and replies" above).
 
 **The list of names.** The secure program asks a node for the names of the records of a key,
 and the node signs what it read from the log store itself:

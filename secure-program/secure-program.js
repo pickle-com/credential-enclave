@@ -1,7 +1,7 @@
 // Pickle secure program. Source: https://github.com/pickle-com/credential-enclave (secure-program/).
 (function () {
   "use strict";
-  const VERSION = 110;
+  const VERSION = 111;
   // ---- bytes.js ----
   // Bytes and their written forms. The bridge speaks base64url without padding; this module parses
   // and writes formats only (base64, UTF-8, hexadecimal, JSON).
@@ -224,6 +224,19 @@
   // The period of the delegation a new encryption key starts with, and the period a screen offers on
   // a device that keeps none: the longest period.
   const FIRST_PERIOD_DAYS = 30;
+  // The first_gen of a command is an integer of at least 1 and below this number, 2^52.
+  const FIRST_GEN_BOUND = 4503599627370496;
+  // How long a device carries the first_gen it made for a key in the commands of that key that can
+  // make its first setting record (a set command that shows no setting, and an off command): while
+  // its clock is within 30 days of the time it made the value. A first on, and a first off a node
+  // without the marking rule records, get the first_gen of their command as their generation, so
+  // those of the commands that carry one value are of one generation, whenever their records reach
+  // the log store. Two such commands of a device that still keeps its value get two values only
+  // where the clock of the device left the 30 days around the time it made that value between
+  // them. The number stays far below the 365 days after which the setting records of a key are
+  // removed, so that a value is not given to a first record of the key again once the records
+  // that carried it are gone.
+  const FIRST_GEN_LIFE_MS = 2592000000;
   // The shortest interval between two renewals of one key in one runtime.
   const RENEW_INTERVAL_MS = 600000;
   // The shortest interval between two checks of the served program in one runtime.
@@ -466,6 +479,10 @@
     if (key.indexOf("delegation.") === 0) {
       return (value.setting === null || isSetting(value.setting)) && typeof value.off_pending === "boolean" &&
         isPeriod(value.period_days);
+    }
+    if (key.indexOf("first_gen.") === 0) {
+      return Number.isSafeInteger(value.gen) && value.gen >= 1 && value.gen < FIRST_GEN_BOUND &&
+        Number.isSafeInteger(value.made_ms) && value.made_ms >= 0;
     }
     if (key.indexOf("log.") === 0) return Number.isSafeInteger(value.read_ms) && value.read_ms >= 0;
     if (key === "account") return typeof value.key_id === "string" && /^[0-9a-f]{16}$/.test(value.key_id);
@@ -768,8 +785,9 @@
    *  true when the account has a registered key that this device does not hold. The registration
    *  comes before the item: the store has no operation that removes an item, and a key whose
    *  registration failed would stay on the device and in the platform account store with no account
-   *  that uses it. Returns {key_state, key_id, delegation}: delegation is on when the nodes
-   *  answered that the setting is recorded, and unconfirmed when no answer said so. */
+   *  that uses it. Returns {key_state, key_id, delegation}: delegation is on when a node that
+   *  marks a change of a setting answered that the setting is recorded, and unconfirmed when no
+   *  such answer came. */
   async function makeKey(judged, replace, turn) {
     const masterKey = native.randomBytes(32);
     const key = deriveKeys(masterKey);
@@ -1259,11 +1277,13 @@
   }
 
   /** Reads the binding a node put into its document: UTF-8 JSON of at most 512 bytes with v 4, the
-   *  signing and the sealing public key (32 bytes each), env, role, log and format. local is whether
-   *  the document is one of a development node: an attested document states prod, dev or alpha with
-   *  a log store and a format, and whether the env of a development node is the one of the verifier
-   *  is judged with the placement. Members the program does not know are passed over. Throws
-   *  unverified for any other bytes. */
+   *  signing and the sealing public key (32 bytes each), env, role, log, format and mark. local is
+   *  whether the document is one of a development node: an attested document states prod, dev or
+   *  alpha with a log store and a format, and whether the env of a development node is the one of
+   *  the verifier is judged with the placement. mark is the number of the rule by which the node
+   *  marks a change of a setting in the log store, and 0 for a binding without that member: the
+   *  binding of a node of a release that keeps no such rule. Members the program does not know are
+   *  passed over. Throws unverified for any other bytes. */
   function readBinding(bytes, local) {
     const binding = bytes.length <= 512 ? jsonOfBytes(bytes) : undefined;
     const sign = b64uOfLength(member(binding, "sign"), 32);
@@ -1272,7 +1292,11 @@
     const envs = local ? ["prod", "dev", "alpha", "local"] : ["prod", "dev", "alpha"];
     if (envs.indexOf(binding.env) < 0 || ["call", "reserve"].indexOf(binding.role) < 0) throw unverified("binding");
     if (!local && (!isLogStore(binding.log) || !Number.isSafeInteger(binding.format))) throw unverified("binding");
-    return { sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format };
+    const mark = binding.mark === undefined ? 0 : binding.mark;
+    if (!Number.isSafeInteger(mark) || mark < 0) throw unverified("binding");
+    return {
+      sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format, mark: mark,
+    };
   }
 
   /** Verifies the attestation document of a node of platform nitro (COSE_Sign1 over a CBOR payload)
@@ -1604,8 +1628,13 @@
   const verifiedDocuments = new Map();
 
   /** Verifies a node from its verification material {document, proof, operator_signature} for a
-   *  verifier {env, log, format} and returns {node, sign_pk, seal_pk, role} read from the
-   *  binding of its document. The conditions, in this order: attestation (the attestation document
+   *  verifier {env, log, format} and returns {node, sign_pk, seal_pk, role, marks} read from the
+   *  binding of its document. marks is whether the binding states a marking rule: such a node
+   *  answers an off command and a set command with ok only after it wrote a new version of the
+   *  change marker of the key, so every node that reads the change marker reads the setting anew
+   *  before its next use of the key. It is no condition of the verification: a node of a release
+   *  without the rule verifies, and its answer confirms no turning off (carryCommands).
+   *  The conditions, in this order: attestation (the attestation document
    *  verifies), proof (the proof is the record of a node release in the public ledger whose
    *  measurement is the one of the document), operator_signature (the operator signature approves
    *  that release for the env of the verifier), placement (the env, the log store and the log
@@ -1653,7 +1682,10 @@
         binding.format !== verifier.format)) {
       throw failed("placement");
     }
-    return { node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role };
+    return {
+      node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role,
+      marks: binding.mark >= 1,
+    };
   }
 
   /** Verifies a node for this device: the env is the env of the device, the log store the value of
@@ -1700,6 +1732,20 @@
 
   // When this runtime checked the served program last (null: not yet).
   let programCheckedAt = null;
+
+  // The sources this runtime handed to the app binary: made counts the ones the app binary took
+  // (programAccept ended without a failure), making the ones it is taking right now.
+  const handOvers = { made: 0, making: 0 };
+
+  /** Whether the app binary holds a program of a higher version this runtime handed to it, or is
+   *  taking one right now. Such an app binary puts this runtime away for that program as soon as no
+   *  procedure is in progress and no protected screen is open, and a request this runtime gave it
+   *  shortly before may end there without reaching the backend. Work that goes on after the
+   *  procedure or the action that started it asks this (firstOn). A source the app binary did not
+   *  take leaves nothing with it, and an app build without the hand-over never holds one. */
+  function handedOver() {
+    return handOvers.made > 0 || handOvers.making > 0;
+  }
 
   /** One element of the list of the served releases, {version, sha256}, or null. */
   function servedRelease(value) {
@@ -1796,9 +1842,17 @@
         const named = namedScreens(source);
         if (typeof named === "string" && (screens === null || hex(sha256(utf8(screens))) !== named)) continue;
       }
-      await native.programAccept(screens !== null
-        ? { version: candidate.version, source: source, screens: screens }
-        : { version: candidate.version, source: source });
+      // The app binary may put this runtime away from the moment it takes the source: the hand-over
+      // counts from before the call, and not at all when the call fails.
+      handOvers.making += 1;
+      try {
+        await native.programAccept(screens !== null
+          ? { version: candidate.version, source: source, screens: screens }
+          : { version: candidate.version, source: source });
+        handOvers.made += 1;
+      } finally {
+        handOvers.making -= 1;
+      }
       return;
     }
   }
@@ -1815,8 +1869,10 @@
   }
 
   /** Whether the device knows that the delegation of the key is on: the kept setting is on and no
-   *  turning off of this device waits for its confirmation. Only such a device, and a device whose
-   *  user just pressed turning on or a period, makes a command that carries the user key. */
+   *  turning off of this device waits for its confirmation. A command that carries the user key is
+   *  made by such a device, by a device whose user just pressed turning on or a period, and by a
+   *  device that moves an on or a shorter period its user set in the structure before the rebuild
+   *  (compatMigrate, compatReconcile). No other device makes one. */
   function knowsOn(kept) {
     return kept !== null && kept.off_pending === false && kept.setting !== null && kept.setting.state === "on";
   }
@@ -1843,11 +1899,17 @@
    *  off of the same gen when its time passes, and the setting is gone when the records are removed.
    *  A device that never kept a setting of the key does not keep "no record" here: keepNoRecord is
    *  the one place that does. A turning off that waits for its confirmation is confirmed by a
-   *  setting of off only. "No record" does not confirm it: the delegation is off then, but the off
-   *  the user pressed is not recorded, and a set command that shows "no setting" (one made before
-   *  the press and carried after it, or the move of what a user set before the rebuild on another
-   *  device) would turn the delegation on. Such a device goes on sending the off command. */
-  function follow(keyId, known) {
+   *  setting of off, and only when marked is true: a node whose binding states a marking rule
+   *  answered an off command with ok and that setting (carryCommands). A setting of off the device
+   *  learned in another way (a list of the setting records, the answer to a renew command, the
+   *  answer of a node of a release without the marking rule) changes the kept setting and confirms
+   *  nothing: a node that reads the change marker of the key in the place of the setting records
+   *  may not have read that off yet. "No record" does not confirm it either: the delegation is off
+   *  then, but the off the user pressed is not recorded, and a set command that shows "no setting"
+   *  (one made before the press and carried after it, or the move of what a user set before the
+   *  rebuild on another device) would turn the delegation on. Such a device goes on sending the off
+   *  command. */
+  function follow(keyId, known, marked) {
     const kept = keptDelegation(keyId);
     if (kept === null && known === null) return;
     const next = {
@@ -1856,7 +1918,7 @@
       period_days: kept === null ? FIRST_PERIOD_DAYS : kept.period_days,
     };
     if (known !== null && known.state === "on") next.period_days = known.days;
-    if (known !== null && known.state === "off") next.off_pending = false;
+    if (known !== null && known.state === "off" && marked === true) next.off_pending = false;
     writeStored("delegation." + keyId, next);
     publishState();
     // The device learns that the delegation is off, and its user did not turn it off here.
@@ -1867,14 +1929,18 @@
   // What the runtime remembers of each key, in memory only: running (the commands in progress),
   // started (a count that rises with every command that starts), gate (the commandGate: the commands
   // of one key run one after another), renewedAt (when the last renewal came to a result), settling
-  // (the work of keepNoRecord in progress) and deadlineMs (the latest end of the delegation the
-  // nodes stated in their answers to the last command; 0 when none stated one).
+  // (the work of keepNoRecord in progress), deadlineMs (the latest end of the delegation the
+  // nodes stated in their answers to the last command; 0 when none stated one) and second (the
+  // second command of a first turning on that is on its way, {over, giveWay, gave}; null when none
+  // is: sendSecond).
   const commandStates = new Map();
 
   function commandState(keyId) {
     let state = commandStates.get(keyId);
     if (state === undefined) {
-      state = { running: 0, started: 0, gate: Promise.resolve(), renewedAt: null, settling: null, deadlineMs: 0 };
+      state = {
+        running: 0, started: 0, gate: Promise.resolve(), renewedAt: null, settling: null, deadlineMs: 0, second: null,
+      };
       commandStates.set(keyId, state);
     }
     return state;
@@ -1924,7 +1990,60 @@
     return value === 0 ? 1 : value;
   }
 
-  /** The members every command begins with. base is {user_id, node, challenge, nonce}. */
+  /** The first_gen a device carries in the commands of a key that can make the first setting record
+   *  of that key: a set command that shows no setting, and an off command. A node gives the first
+   *  on of a key the first_gen of the set command that turned it on. A node of a release without
+   *  the marking rule gives the first off of a key the first_gen of its off command; a node of the
+   *  marking rule gives that off the generation 2^52 plus half that number, which is above every
+   *  first on. The device keeps the value it made for the key, {gen, made_ms}, and carries it
+   *  while its clock is within FIRST_GEN_LIFE_MS of the time it made the value. Otherwise it makes
+   *  a random one and keeps that before a command carries it.
+   *
+   *  A device makes several such commands for one key: the user presses on once more after a
+   *  change no node confirmed, the move of what the user set before the rebuild goes out at every
+   *  read that finds no record, and an off command goes out again until a node confirmed it. The
+   *  connection of a node to the log store passes through the operator domain, which can hold the
+   *  write of a record back and let it reach the store later. The commands a device makes for a
+   *  key with one kept value carry one first_gen G. Where every first on of the key, and every
+   *  first off a node without the marking rule recorded for it, is of such a command, every setting
+   *  record of the key is (G, on, days), (G, off), or of a generation above G: every other record
+   *  repeats a setting its node read, is of the generation after one, or is an off of 2^52 or
+   *  above. A first on that arrives late is (G, on, days). It comes before no setting of a
+   *  generation above G and not before the off of its own generation, and of two records of on of
+   *  one generation the shorter period comes first. So it lengthens no period and turns on no
+   *  delegation that is off, however long its write was held. Were the first_gen of each command
+   *  its own, a first on that arrives late with the higher number would come before a shorter
+   *  period the user set on the screen of another first on, and before the settings recorded on
+   *  top of a first off of a node without the marking rule.
+   *
+   *  A value is not carried for longer: by the clock of the device, the time it is carried ends
+   *  long before the records of the key are gone at the end of their retention, so a first record
+   *  made after that gets another generation than the key had. */
+  function keptFirstGen(keyId) {
+    const now = native.nowMs();
+    const kept = readStored("first_gen." + keyId);
+    if (kept !== null && Math.abs(now - kept.made_ms) < FIRST_GEN_LIFE_MS) return kept.gen;
+    const gen = randomGen();
+    writeStored("first_gen." + keyId, { gen: gen, made_ms: now });
+    return gen;
+  }
+
+  /** The first_gen of an off command of a key: the one the device keeps for the key (keptFirstGen).
+   *  A turning off waits for no write of that value: on a device whose store does not give or take
+   *  it, the off command leaves all the same, with a random first_gen. That number is none a first
+   *  on of the device carries, so for that command what keptFirstGen says of a first on that
+   *  arrives late does not hold where a node without the marking rule records the first off. */
+  function offFirstGen(keyId) {
+    try {
+      return keptFirstGen(keyId);
+    } catch (error) {
+      if (failureCode(error) === "cancelled") throw error;
+      return randomGen();
+    }
+  }
+
+  /** The members every command begins with. base is {user_id, node, challenge, nonce} and, for a
+   *  renew and a set command, peers_mark. */
   function commandHead(type, base, key) {
     return {
       v: 4, type: type, user_id: base.user_id, node: base.node, challenge: base.challenge, nonce: base.nonce,
@@ -1932,8 +2051,16 @@
     };
   }
 
+  /** The last member of a renew and of a set command whose device states that every node the
+   *  backend named for it marks a change of a setting, and no member otherwise. A node reads the
+   *  change marker of the key in the place of its setting records only for a delegation whose last
+   *  such command states this. */
+  function peersMark(base) {
+    return base.peers_mark === true ? { peers_mark: true } : {};
+  }
+
   function renewCommand(key, base) {
-    return Object.assign(commandHead("renew", base, key), { log_pk: key.logPk, user_key: key.userKey });
+    return Object.assign(commandHead("renew", base, key), { log_pk: key.logPk, user_key: key.userKey }, peersMark(base));
   }
 
   function setCommand(key, base, seen, days, firstGen) {
@@ -1941,7 +2068,7 @@
       log_pk: key.logPk, user_key: key.userKey,
       seen: seen === null ? null : { gen: seen.gen, state: seen.state, days: seen.days },
       days: days, first_gen: firstGen,
-    });
+    }, peersMark(base));
   }
 
   function offCommand(key, base, firstGen) {
@@ -1978,24 +2105,59 @@
     return reply;
   }
 
+  /** Whether one of the answers is the answer of a node that marks a change of a setting to a
+   *  command of the type that says ok and states the setting wanted, or, for wanted null, a setting
+   *  of off. Such a node wrote a new version of the change marker of the key before it answered,
+   *  so every node that reads the change marker reads the setting anew before its next use. */
+  function markedBy(replies, type, wanted) {
+    return replies.some(function (reply) {
+      return reply.node_marks === true && reply.command === type && reply.ok === true && reply.setting_read === true &&
+        reply.setting !== null && (wanted === null ? reply.setting.state === "off" : sameSetting(reply.setting, wanted));
+    });
+  }
+
+  /** The request for the nodes of the assignment of the account, with the verification material of
+   *  each and a challenge each of them issued for one command. */
+  function listNodes(turn) {
+    return api("POST", "/api/secure/v4/nodes", {}, null, NODES_TIMEOUT_MS, turn);
+  }
+
+  // What a command that gives way waits for comes to this value once the command is told to give
+  // way (carryCommands), and so does what the second command of a first turning on came to when it
+  // gave way (secondOnItsWay).
+  const GAVE_WAY = {};
+
   /** The work of sendCommands inside the gate of the key. */
-  async function carryCommands(key, make, turn, guard) {
+  async function carryCommands(key, make, turn, guard, ahead, way, handed) {
     const ended = function (failure) { return { replies: [], stated: "unknown", failure: failure }; };
-    if (guard !== undefined && guard !== null) {
-      const refused = guard();
-      if (refused !== null) return ended(refused);
-    }
+    const refusal = function () { return guard === undefined || guard === null ? null : guard(); };
+    const givesWay = way !== undefined && way !== null;
+    // What the work waits for, or GAVE_WAY when the command is told to give way first.
+    const awaited = function (promise) { return givesWay ? Promise.race([promise, way]) : promise; };
+    const refused = refusal();
+    if (refused !== null) return ended(refused);
     let listed = null;
     try {
-      listed = await api("POST", "/api/secure/v4/nodes", {}, null, NODES_TIMEOUT_MS, turn);
+      // A list asked for ahead serves this command when it came; otherwise the list is asked for now.
+      const early = ahead === undefined || ahead === null ? null : await awaited(ahead);
+      if (early === GAVE_WAY) return ended("delegation_off");
+      listed = early !== null && early.ok ? early.value : await awaited(listNodes(turn));
     } catch (error) {
       return ended(failureCode(error));
     }
+    if (listed === GAVE_WAY) return ended("delegation_off");
+    // A command that gives way is made for the device as it stands once its list came: the guard
+    // is asked once more, so no such command is made after the user turned the delegation off.
+    if (givesWay) {
+      const late = refusal();
+      if (late !== null) return ended(late);
+    }
     const userId = listed.user_id;
     if (typeof userId !== "string" || userId === "") return ended("unavailable");
-    const sent = [];
+    const named = Array.isArray(listed.nodes) ? listed.nodes : [];
+    const verified = [];
     const taken = new Set();
-    for (const item of Array.isArray(listed.nodes) ? listed.nodes : []) {
+    for (const item of named) {
       if (!isObject(item) || typeof item.route !== "string" || typeof item.challenge !== "string") continue;
       let node = null;
       try {
@@ -2005,26 +2167,42 @@
       }
       if (node === null || taken.has(node.node)) continue;
       taken.add(node.node);
-      const nonce = native.randomBytes(16);
-      const command = make({ user_id: userId, node: node.node, challenge: item.challenge, nonce: nonce });
-      sent.push({ route: item.route, node: node, nonce: nonce, type: command.type, envelope: sealCommand(key, node, command) });
+      verified.push({ route: item.route, challenge: item.challenge, node: node });
     }
-    if (sent.length === 0) return ended("node_unverified");
+    if (verified.length === 0) return ended("node_unverified");
+    // Every node the backend named verified, each once, and the binding of each states a marking
+    // rule: no node of the assignment records a setting without a new version of the change marker.
+    const peers = verified.length === named.length && verified.every(function (one) { return one.node.marks === true; });
+    const sent = verified.map(function (one) {
+      const nonce = native.randomBytes(16);
+      const command = make({
+        user_id: userId, node: one.node.node, challenge: one.challenge, nonce: nonce, peers_mark: peers,
+      });
+      return { route: one.route, node: one.node, nonce: nonce, type: command.type, envelope: sealCommand(key, one.node, command) };
+    });
     // The backend carries at most eight commands in one request.
     const groups = [];
     for (let at = 0; at < sent.length; at += 8) groups.push(sent.slice(at, at + 8));
-    const outcomes = await Promise.all(groups.map(function (group) {
+    const requests = groups.map(function (group) {
       return settled(api("POST", "/api/secure/v4/commands", {
         commands: group.map(function (one) { return { route: one.route, envelope: one.envelope }; }),
       }, null, COMMAND_TIMEOUT_MS, turn));
-    }));
+    });
+    // Every request that carries the commands is with the app binary from here on.
+    if (handed !== undefined && handed !== null) handed();
+    const outcomes = await awaited(Promise.all(requests));
+    // The command gave way while its requests were on their way: what the nodes answer is dropped.
+    if (outcomes === GAVE_WAY) return ended("delegation_off");
     const replies = [];
     groups.forEach(function (group, index) {
       const outcome = outcomes[index];
       const carried = outcome.ok && Array.isArray(outcome.value.replies) ? outcome.value.replies : [];
       group.forEach(function (one, at) {
         const reply = readReply(carried[at], one, key.keyId);
-        if (reply !== null) replies.push(reply);
+        if (reply === null) return;
+        // Whether the node that answered marks a change: read from its binding, not from its answer.
+        reply.node_marks = one.node.marks === true;
+        replies.push(reply);
       });
     });
     let stated = "unknown";
@@ -2035,7 +2213,7 @@
       if (stated === "unknown" || leads(reply.setting, stated)) stated = reply.setting;
     }
     if (replies.length > 0) commandState(key.keyId).deadlineMs = deadline;
-    if (stated !== "unknown") follow(key.keyId, stated);
+    if (stated !== "unknown") follow(key.keyId, stated, markedBy(replies, "off", null));
     return { replies: replies, stated: stated, failure: null };
   }
 
@@ -2046,12 +2224,21 @@
    *  answers that passed the checks, stated the setting that leads among the answers that read the
    *  setting (a setting, null for no record of a setting, or "unknown"), failure the name of what
    *  ended the work before a command was sent, or null. The kept setting follows stated. This
-   *  function throws no failure. Which node answered is not kept. */
-  async function sendCommands(key, make, turn, guard) {
+   *  function throws no failure. Of the node that answered, an answer keeps whether its binding
+   *  states a marking rule (node_marks) and nothing else. ahead, when given, is the settled outcome
+   *  of a request for the nodes that was sent before this work began (listNodes): its list serves
+   *  this command when it came, so the command leaves without waiting for that request. way, when
+   *  given, is a promise that comes to GAVE_WAY once the command is to give way: the work then ends
+   *  with the failure delegation_off without waiting any longer, whether for the list of the nodes
+   *  or for the answers to its requests, and what the nodes answer after that is dropped. The guard
+   *  of such a command is asked a second time when the list of the nodes came. handed, when given,
+   *  is called once every request that carries the commands was given to the app binary, and not
+   *  when the work ends before that. */
+  async function sendCommands(key, make, turn, guard, ahead, way, handed) {
     const state = commandState(key.keyId);
     state.started += 1;
     state.running += 1;
-    const run = state.gate.then(function () { return carryCommands(key, make, turn, guard); });
+    const run = state.gate.then(function () { return carryCommands(key, make, turn, guard, ahead, way, handed); });
     const over = function () { state.running -= 1; };
     state.gate = run.then(over, over);
     try {
@@ -2072,8 +2259,10 @@
     return sendCommands(key, function (base) { return renewCommand(key, base); }, turn, renewGuard(key));
   }
 
+  /** Sends the off command of a key to every verified node of the assignment. The commands of one
+   *  sending carry one first_gen, the one the device keeps for the key (offFirstGen). */
   function sendOff(key, turn) {
-    const firstGen = randomGen();
+    const firstGen = offFirstGen(key.keyId);
     return sendCommands(key, function (base) { return offCommand(key, base, firstGen); }, turn);
   }
 
@@ -2142,33 +2331,215 @@
 
   // ---- The change of the setting and the turning off ----
 
+  /** Sends one set command of a key to every verified node of the assignment: shown is the setting
+   *  the command shows (null: no record of a setting), days the period it sets. A node reads the
+   *  first_gen of a command that shows no setting, and of no other. */
+  function sendSet(key, shown, days, firstGen, turn) {
+    return sendCommands(key, function (base) { return setCommand(key, base, shown, days, firstGen); }, turn);
+  }
+
+  /** What the answers to one set command come to. shown is the setting the command showed and target
+   *  the setting it sets. Returns {setting: target, changed: true} when the setting that leads among
+   *  the answers is target and a node that marks a change of a setting answered the command with ok
+   *  and that setting. Fails with change_unconfirmed when no answer stated a setting (the program
+   *  does not send the command again by itself), when target leads and no node that marks a change
+   *  answered so, and when the answers state shown; with setting_changed when another setting
+   *  leads. The kept setting followed the setting the answers stated in each case (sendCommands). */
+  function changeOutcome(sent, shown, target) {
+    if (sent.stated === "unknown") throw fail("change_unconfirmed", sent.failure === null ? "" : sent.failure);
+    if (sameSetting(sent.stated, target)) {
+      // A change is confirmed like a turning off: by a node that marks a change. Such a node wrote
+      // a new version of the change marker before it answered, so every node reads the setting
+      // anew before its next use. That counts for a shorter period, which takes the user key from
+      // the nodes earlier, and a device cannot tell which change shortens what the nodes go by:
+      // the setting its screen showed may be one a node without the marking rule recorded and a
+      // node that reads the change marker never read. So every change is confirmed this way.
+      if (!markedBy(sent.replies, "set", target)) throw fail("change_unconfirmed", "not marked");
+      return { setting: target, changed: true };
+    }
+    // The answers state the setting the screen showed: no one changed it, and no node recorded the
+    // change (a node that read that setting records the change unless it cannot).
+    if (sameSetting(sent.stated, shown)) throw fail("change_unconfirmed", "not recorded");
+    throw fail("setting_changed");
+  }
+
+  /** Whether a setting the answers stated is the on a screen showed, one generation on: an on of
+   *  the generation after shown with the period of shown. A node records such a setting for a set
+   *  command that sets that period and shows a setting of the generation of shown: the second
+   *  command of a first turning on (firstOn), a change that sets the period the key has, and,
+   *  where an off or a shorter period was recorded in that generation as well, a turning on or a
+   *  change made on a screen that showed that one. The delegation is on for the period the screen
+   *  showed in each case. */
+  function sameOnAfter(stated, shown) {
+    return stated !== "unknown" && stated !== null && shown.state === "on" && stated.state === "on" &&
+      stated.gen === shown.gen + 1 && stated.days === shown.days;
+  }
+
+  /** The second command of a first turning on that is on its way for a key (sendSecond), or null
+   *  when none is: a promise of what the command came to once it is over. That is the setting its
+   *  answers stated (the kept setting followed it by then), "unknown" when they stated none, or
+   *  GAVE_WAY when the command gave way to a turning off. The promise ends with no failure, and no
+   *  later than the time of the change the command is part of. */
+  function secondOnItsWay(keyId) {
+    const second = commandState(keyId).second;
+    return second === null ? null : second.over;
+  }
+
+  /** Sends the second command of a first turning on (firstOn) and waits for none of its answers:
+   *  it shows the on (first) the first command set and sets the same period. The command takes its
+   *  place at the gate of the key at once and is made within turn, the time of the change it is
+   *  part of. While it is on its way the runtime keeps it for the key (secondOnItsWay).
+   *
+   *  It carries the user key and the action of the user it belongs to has ended, so it is made
+   *  like a renewal: only while the device knows that the delegation is on (renewGuard), asked when
+   *  the gate is held and once more when the list of its nodes came. The kept setting follows what
+   *  its answers state (sendCommands).
+   *
+   *  It gives way to a turning off (turnOff): from then on it is not made when it was not made yet,
+   *  and when its requests are on their way it stops waiting for the answers, which are dropped. A
+   *  turning off waits behind no command whose answers change nothing of what the user did.
+   *
+   *  It gives way to no set command. A set command the user makes while it is on its way is made
+   *  when it is over (the screen that takes the confirmation waits: afterSecond, compatSetGrantDays),
+   *  so two set commands of one device are never with the nodes at one time. Were they, a node could
+   *  record the second command first and another the change first, and the device would judge the
+   *  change by whichever answers reached it.
+   *
+   *  Returns a promise that ends once the requests that carry the command were given to the app
+   *  binary, or once the command is over without that. */
+  function sendSecond(key, first, days, turn, ahead) {
+    const state = commandState(key.keyId);
+    const entry = { over: null, giveWay: noop, gave: false };
+    const way = new Promise(function (resolve) {
+      entry.giveWay = function () {
+        entry.gave = true;
+        resolve(GAVE_WAY);
+      };
+    });
+    let handed = noop;
+    const left = new Promise(function (resolve) { handed = resolve; });
+    const sending = (async function () {
+      const firstGen = randomGen();
+      const sent = await sendCommands(key, function (base) { return setCommand(key, base, first, days, firstGen); },
+        turn, renewGuard(key), ahead, way, handed);
+      return sent.stated;
+    })();
+    entry.over = sending.then(null, function () { return "unknown"; }).then(function (stated) {
+      handed();
+      if (state.second === entry) state.second = null;
+      return entry.gave ? GAVE_WAY : stated;
+    });
+    state.second = entry;
+    return left;
+  }
+
+  /** The first turning on of a key by an operation of the user: the screen showed no setting. Two
+   *  set commands leave, one after the other. The first shows no setting and carries the first_gen
+   *  G the device keeps for the key (keptFirstGen): a node records (G, on, days) for it. Once that
+   *  is confirmed (changeOutcome) the second shows that setting and sets the same period: a node
+   *  records (G + 1, on, days) for it only when the setting it read is (G, on, days). So the second
+   *  command turns no delegation on and sets no period the user did not just set.
+   *
+   *  The second generation tells this turning on from the move of what a user set before the
+   *  rebuild. That move turns a delegation on with one set command that shows no setting, which
+   *  leaves the on of one generation, and a device that never kept a setting of the key moves the
+   *  off or the shorter period of its old ledger onto a key whose setting records are all the on of
+   *  one generation (compatReconcile; the programs from version 103 on hold that condition). A
+   *  turning on the user pressed in the rebuilt structure leaves two generations, so no such device
+   *  takes it for the move.
+   *
+   *  The turning on is the first command, and it ends when that command is confirmed: the second
+   *  command leaves in that moment and the turning on waits for none of its answers (sendSecond),
+   *  so the user waits no longer than for one command, also when no answer to the second ever
+   *  comes. What the second comes to changes nothing of the outcome. When no answer to it states a
+   *  setting, the key may hold the on of one generation until the user changes the setting again:
+   *  the program does not send the command again by itself. When another setting leads by then (a
+   *  command of another device changed the setting between the two commands, or a record whose
+   *  write was held back reached the log store), the kept setting follows it once the answers came,
+   *  and a screen that showed the first on shows it then (followSecond). The list of the nodes for
+   *  the second command is asked for before the first leaves, so the second leaves as soon as the
+   *  first is confirmed: a device that reads the setting records between the two records reads the
+   *  on of one generation.
+   *
+   *  Where that list came and no other command of the key stands at the gate, nothing of the
+   *  network stands between the confirmation of the first command and the requests of the second:
+   *  the turning on then ends once those requests are with the app binary, which takes the steps of
+   *  this runtime that seal the commands and no answer. So the second command has left when the
+   *  procedure or the action of the turning on ends, and an app binary that puts this runtime away
+   *  shortly after that end (it took a newer program from this runtime while the second command was
+   *  on its way) does so after the requests were given to it. Where the list did not come yet or
+   *  another command stands at the gate, the turning on does not wait: the second command leaves
+   *  when its turn comes, if this runtime still runs then.
+   *
+   *  One runtime waits for the second command to be over all the same: the one that handed a
+   *  program of a higher version to the app binary (handedOver). That app binary puts this runtime
+   *  away as soon as the procedure or the screen of the turning on ended, and on some platforms it
+   *  ends the requests this runtime gave it at that moment. So the turning on ends there only once
+   *  the second command is over, which is within the time of the change at the latest, and the
+   *  second record is not lost to the change of the program. The kept setting then follows what the
+   *  answers to the second command stated before the turning on ends.
+   *
+   *  Returns {setting, changed: true}: setting is the on the first command set. */
+  async function firstOn(key, days, turn) {
+    const first = { gen: keptFirstGen(key.keyId), state: "on", days: days };
+    let listed = false;
+    const ahead = settled(listNodes(turn));
+    ahead.then(function (outcome) { listed = outcome.ok; });
+    changeOutcome(await sendSet(key, null, days, first.gen, turn), null, first);
+    const straight = listed && commandState(key.keyId).running === 0;
+    const left = sendSecond(key, first, days, turn, ahead);
+    if (handedOver()) await secondOnItsWay(key.keyId);
+    else if (straight) await left;
+    return { setting: first, changed: true };
+  }
+
   /** Turns the delegation of a key on for days (1 to 30), by an operation of the user. seen is the
    *  setting the screen the user operated was showing (null: no record of a setting). Returns
-   *  {setting, changed: true} when the setting that leads among the answers is the one this command
-   *  sets; change_unconfirmed when no answer stated a setting (the program does not send the command
-   *  again by itself); setting_changed when another setting leads, which the kept setting follows. */
+   *  {setting, changed: true} when a node that marks a change of a setting confirmed the change, and
+   *  fails with change_unconfirmed or setting_changed otherwise (changeOutcome); the kept setting
+   *  follows the setting the answers stated in each case.
+   *
+   *  A screen that showed no setting: the first turning on of the key (firstOn). The command
+   *  carries the first_gen the device keeps for the key (keptFirstGen); where the device has to
+   *  make that value and its store does not take it, the change ends with store_failed before a
+   *  command leaves.
+   *
+   *  A screen that showed a setting: one command that shows it. When the setting that leads among
+   *  the answers is the on the screen showed, one generation on (sameOnAfter), and not the setting
+   *  this change sets, the command is made once more with that setting as the one shown: the
+   *  screen showed the delegation on for the period it has, and the generation alone differs. Any
+   *  other setting ends the change with setting_changed. */
   async function changeSetting(key, days, seen, turn) {
     const own = innerTurn(CHANGE_DEADLINE_MS, turn);
     const kept = keptDelegation(key.keyId);
     if (kept !== null && kept.off_pending) {
       writeStored("delegation." + key.keyId, { setting: kept.setting, off_pending: false, period_days: kept.period_days });
     }
-    const firstGen = randomGen();
-    const sent = await sendCommands(key, function (base) { return setCommand(key, base, seen, days, firstGen); }, own);
-    const target = { gen: seen === null ? firstGen : seen.gen + 1, state: "on", days: days };
-    if (sent.stated === "unknown") throw fail("change_unconfirmed", sent.failure === null ? "" : sent.failure);
-    if (sameSetting(sent.stated, target)) return { setting: target, changed: true };
-    // The answers state the setting the screen showed: no one changed it, and no node recorded the
-    // change (a node that read that setting records the change unless it cannot).
-    if (sameSetting(sent.stated, seen)) throw fail("change_unconfirmed", "not recorded");
-    throw fail("setting_changed");
+    if (seen === null) return firstOn(key, days, own);
+    let shown = seen;
+    let sent = await sendSet(key, shown, days, randomGen(), own);
+    if (sameOnAfter(sent.stated, shown) && sent.stated.days !== days) {
+      shown = sent.stated;
+      sent = await sendSet(key, shown, days, randomGen(), own);
+    }
+    return changeOutcome(sent, shown, { gen: shown.gen + 1, state: "on", days: days });
   }
 
   /** Turns the delegation of a key off. The device keeps that the user pressed it before a command
    *  leaves, and from then on makes no command that carries the user key of that key. Returns
-   *  {confirmed}: whether the setting the answers state is a setting of off. An answer that states
-   *  "no record" does not confirm it: its node could not record the off. The delegations the nodes
-   *  of the structure before the rebuild hold are revoked as well (compatRevokeEarlier). */
+   *  {confirmed}: whether the setting the answers state is a setting of off and a node that marks a
+   *  change of a setting answered the off command with ok and a setting of off. The answer of a
+   *  node of a release without the marking rule confirms nothing, whatever it states: the off it
+   *  recorded adds no version to the change marker, and a node that reads the change marker in the
+   *  place of the setting records would go on using the key. An answer that states "no record"
+   *  does not confirm it either: its node could not record the off. The delegations the nodes of
+   *  the structure before the rebuild hold are revoked as well (compatRevokeEarlier).
+   *
+   *  The second command of a first turning on that is on its way for the key gives way (sendSecond),
+   *  so the off command leaves at once. Whatever comes of that second command, the off stands: a
+   *  node records the second command only where the setting it read is the first on, as the on of
+   *  the generation after it, and the off a node of the marking rule records is of the upper half
+   *  of the generations and above it; a node that read the off records nothing for it. */
   async function turnOff(key, turn) {
     const own = innerTurn(CHANGE_DEADLINE_MS, turn);
     const kept = keptDelegation(key.keyId);
@@ -2178,8 +2549,13 @@
     });
     publishState();
     compatRevokeEarlier(key).then(noop, noop);
+    const second = commandState(key.keyId).second;
+    if (second !== null) second.giveWay();
     const sent = await sendOff(key, own);
-    return { confirmed: sent.stated !== "unknown" && sent.stated !== null && sent.stated.state === "off" };
+    return {
+      confirmed: sent.stated !== "unknown" && sent.stated !== null && sent.stated.state === "off" &&
+        markedBy(sent.replies, "off", null),
+    };
   }
 
   // ---- The requests that need a delegation at a node ----
@@ -3020,7 +3396,18 @@
   /** The items of the setting records of a key, latest first: the records that state the same gen,
    *  state and days are one item at the earliest of their times. Several nodes store the record of
    *  one operation each, and a node that handles a renewal stores the same on anew every seven days;
-   *  so one setting is one row for as long as it lasts. */
+   *  so one setting is one row for as long as it lasts. An off that follows an off, in the order of
+   *  the generations of the records given, is no item of its own: a node records an off of a new
+   *  generation for every off command it takes, also where off came first already, so one turning
+   *  off can leave several generations of off. The delegation went off at the earliest of them.
+   *  An on of the generation after an on of the same period is no item of its own either, where
+   *  that earlier on is the setting that leads among the records of its generation: the first
+   *  turning on of a key leaves the same on in two generations (firstOn in delegation.js), and so
+   *  does a change that sets the period the key has. The delegation is on for that period since
+   *  the earlier of the two. Where the records of the earlier generation hold an off, or an on of a
+   *  shorter period, that one leads there, and the on of the later generation may be a turning on
+   *  from that off or a longer period set on that on: it is an item of its own, so that no turning
+   *  on and no longer period goes without a row. */
   function settingRows(records) {
     const groups = new Map();
     for (const record of records) {
@@ -3028,12 +3415,42 @@
       const first = groups.get(name);
       if (first === undefined || record.time_ms < first.time_ms) groups.set(name, record);
     }
+    // In the order of the generations; within one generation off comes last, as it leads there.
+    const ordered = Array.from(groups.values()).sort(function (a, b) {
+      return a.gen !== b.gen ? a.gen - b.gen : a.state === b.state ? 0 : a.state === "off" ? 1 : -1;
+    });
+    // The setting that leads among the records of each generation.
+    const leading = new Map();
+    for (const record of ordered) {
+      const top = leading.get(record.gen);
+      if (top === undefined || leads(record, top)) leading.set(record.gen, record);
+    }
     const items = [];
-    groups.forEach(function (record) {
+    // The item of each on, by its generation and its period.
+    const ons = new Map();
+    let off = null;
+    for (const record of ordered) {
+      if (record.state === "off" && off !== null) {
+        if (record.time_ms < off.time_ms) off.time_ms = record.time_ms;
+        continue;
+      }
+      if (record.state === "on") {
+        off = null;
+        const top = leading.get(record.gen - 1);
+        const before = top !== undefined && top.state === "on" && top.days === record.days
+          ? ons.get(String(record.gen - 1) + "." + String(record.days)) : undefined;
+        if (before !== undefined) {
+          if (record.time_ms < before.time_ms) before.time_ms = record.time_ms;
+          ons.set(String(record.gen) + "." + String(record.days), before);
+          continue;
+        }
+      }
       const item = newItem(record.tail, record.time_ms, record.state === "on" ? "access_on" : "access_off");
       item.detail = record.state === "on" ? String(record.days) : "";
       items.push(item);
-    });
+      if (record.state === "on") ons.set(String(record.gen) + "." + String(record.days), item);
+      off = record.state === "off" ? item : null;
+    }
     items.sort(function (a, b) { return b.time_ms - a.time_ms; });
     return items;
   }
@@ -3996,8 +4413,9 @@
   }
 
   /** Changes the values of a screen so that what a confirmation on it means is no more what it was
-   *  (the places a value is bound to). An action marked confirm waits SCREEN_ARM_MS from this
-   *  moment: the user confirms what the screen shows now, not what it showed at the press. */
+   *  (the places a value is bound to, the setting of a delegation). An action marked confirm waits
+   *  SCREEN_ARM_MS from this moment: the user confirms what the screen shows now, not what it showed
+   *  at the press. */
   function reshowScreen(session, values) {
     updateScreen(session, values);
     if (session.armedAt !== null) session.armedAt = native.nowMs();
@@ -4164,21 +4582,33 @@
   }
 
   /** Hands the setting of the selected key to the screen as the device knows it now. read is
-   *  whether a node stated it in this screen. */
-  function showLogSetting(view, setting, read) {
+   *  whether a node stated it in this screen. anew is whether the screen shows another setting by
+   *  this than it showed: a confirmation is then taken only after SCREEN_ARM_MS (reshowScreen). */
+  function showLogSetting(view, setting, read, anew) {
     const kept = keptDelegation(view.selected);
     view.seen = setting;
     if (read) view.confirmed = true;
-    updateScreen(view.session, {
+    const values = {
       setting: shownSetting(setting, kept), setting_read: view.confirmed, off_pending: kept !== null && kept.off_pending,
-    });
+    };
+    if (anew === true) reshowScreen(view.session, values);
+    else updateScreen(view.session, values);
+  }
+
+  /** Whether the screen of a view would show another setting {state, days} by shown than it shows. */
+  function showsAnother(view, shown) {
+    const was = view.session.values.setting;
+    return was.state !== shown.state || was.days !== shown.days;
   }
 
   /** Reads the first content of the selected key on the read line and hands it to the screen, then
    *  counts the uses of the last seven days page by page. A read the user left behind (another key,
    *  a closed screen) hands nothing. A read a newer read of the same key waits behind hands nothing
    *  it read; when it could not read, it says so, so the screen does not go on saying that it reads
-   *  for the time of two reads. */
+   *  for the time of two reads. While the second command of a first turning on of the key is on its
+   *  way, the action that turned the delegation on is over and the user looks at what it showed: a
+   *  read that shows another setting then is taken as in followSecond, and a confirmation waits
+   *  SCREEN_ARM_MS from it. */
   function startLogRead(view) {
     const keyId = view.selected;
     const key = view.keys.get(keyId);
@@ -4198,12 +4628,15 @@
       const kept = keptDelegation(keyId);
       view.seen = first.setting_read ? first.setting : kept === null ? null : kept.setting;
       if (first.setting_read) view.confirmed = true;
-      updateScreen(view.session, {
+      const shown = shownSetting(view.seen, kept);
+      const values = {
         read_state: first.events_read ? "read" : "unread",
         read_text: first.read_ms === 0 ? null : formatTime(first.read_ms, "stamp"),
-        setting: shownSetting(view.seen, kept), setting_read: view.confirmed, off_pending: kept !== null && kept.off_pending,
+        setting: shown, setting_read: view.confirmed, off_pending: kept !== null && kept.off_pending,
         days: rowDays(view.rows), has_more: first.has_more, older_state: "idle",
-      });
+      };
+      if (secondOnItsWay(keyId) !== null && showsAnother(view, shown)) reshowScreen(view.session, values);
+      else updateScreen(view.session, values);
       if (first.first !== null) {
         fillSummary(key, first.first, function (counted) {
           if (current()) updateScreen(view.session, { summary: counted });
@@ -4220,9 +4653,59 @@
     return key;
   }
 
+  /** The screen and the second command of a first turning on (sendSecond). The action or the
+   *  procedure that turned the delegation on ended when the first command was confirmed, and the
+   *  second command is on its way. Once it is over, and the screen still shows that key, the screen
+   *  follows what the device keeps when the answers stated a setting, and the first content is read
+   *  anew. When the screen shows another setting by that (another setting came to lead between the
+   *  two commands), a confirmation is taken only after SCREEN_ARM_MS from then: the user confirms
+   *  what the screen shows now. A command that gave way to a turning off is not followed: that
+   *  turning off shows what it came to. Returns the promise of that following, or null when no
+   *  second command of the key is on its way. One command is followed once by one screen. */
+  function followSecond(view, keyId) {
+    const over = secondOnItsWay(keyId);
+    if (over === null) return null;
+    if (view.following !== null && view.following.over === over) return view.following.done;
+    const done = over.then(function (stated) {
+      if (view.following !== null && view.following.over === over) view.following = null;
+      if (stated === GAVE_WAY || view.session.ended || view.selected !== keyId) return;
+      if (stated !== "unknown") {
+        const kept = keptDelegation(keyId);
+        const setting = kept === null ? null : kept.setting;
+        showLogSetting(view, setting, true, showsAnother(view, shownSetting(setting, kept)));
+      }
+      startLogRead(view);
+    }).then(noop, noop);
+    view.following = { over: over, done: done };
+    return done;
+  }
+
+  /** The setting a set command of the screen names. A confirmation the user gave while the second
+   *  command of a first turning on of the key is on its way waits for that command to be over and
+   *  for the screen to have followed it (followSecond), before the time of the change begins: two
+   *  set commands of one device are never with the nodes at one time, and the command of the user
+   *  names the setting the second command left. When the screen shows another setting {state, days}
+   *  after that than it showed at the press (the answers of the second command stated a setting
+   *  another command had recorded in between), the confirmation is not taken, with too_early, the
+   *  failure of a confirmation that came before the screen showed what it shows: a period is set
+   *  and a delegation turned on only from a screen that showed the setting. No command leaves for
+   *  it. A screen that closed while it waited takes no confirmation either. */
+  async function afterSecond(view, key) {
+    const pressed = view.session.values.setting;
+    const followed = followSecond(view, key.keyId);
+    if (followed === null) return view.seen;
+    await followed;
+    if (view.session.ended) throw fail("screen_closed", "access_log");
+    const shown = view.session.values.setting;
+    if (shown.state !== pressed.state || shown.days !== pressed.days) throw fail("too_early", "the setting the screen showed");
+    return view.seen;
+  }
+
   /** One operation on the setting of the selected key. operation returns whether a node confirmed
    *  that the setting is recorded. The screen follows what the device keeps afterwards, whatever the
-   *  operation came to, and the first content is read anew: the rows of the setting records changed. */
+   *  operation came to, and the first content is read anew: the rows of the setting records changed.
+   *  An operation that left the second command of a first turning on on its way is followed once
+   *  more when that command is over (followSecond). */
   async function logOperation(view, operation) {
     const keyId = view.selected;
     try {
@@ -4239,6 +4722,7 @@
       throw error;
     } finally {
       if (view.selected === keyId) startLogRead(view);
+      followSecond(view, keyId);
     }
     return {};
   }
@@ -4258,7 +4742,7 @@
     });
     const view = {
       session: null, keys: keys, accountKeyId: accountKeyId, selected: order.length === 0 ? null : order[0],
-      seen: null, confirmed: false, rows: [], reads: 0,
+      seen: null, confirmed: false, rows: [], reads: 0, following: null,
     };
     const values = Object.assign({
       keys: order.map(function (keyId) { return { key_id: keyId, short: keyId.slice(0, 4), current: keyId === accountKeyId }; }),
@@ -4294,6 +4778,7 @@
         view.selected = given.key_id;
         updateScreen(view.session, keptLogValues(view));
         startLogRead(view);
+        followSecond(view, view.selected);
         return {};
       } },
       set_delegation: { confirm: true, run: async function (given, actionTurn) {
@@ -4301,8 +4786,10 @@
         if (given.enabled) {
           const key = currentLogKey(view);
           const days = view.session.values.setting.days;
-          const seen = view.seen;
-          return logOperation(view, async function () { return (await changeSetting(key, days, seen, actionTurn)).changed; });
+          return logOperation(view, async function () {
+            const seen = await afterSecond(view, key);
+            return (await changeSetting(key, days, seen, actionTurn)).changed;
+          });
         }
         const key = view.keys.get(view.selected);
         if (key === undefined) throw fail("invalid_state", "no key");
@@ -4313,14 +4800,21 @@
         if (days === null) throw fail("invalid_input", "days");
         const key = currentLogKey(view);
         if (view.session.values.setting.state !== "on") throw fail("invalid_state", "the delegation is off");
-        const seen = view.seen;
-        return logOperation(view, async function () { return (await changeSetting(key, days, seen, actionTurn)).changed; });
+        return logOperation(view, async function () {
+          const seen = await afterSecond(view, key);
+          return (await changeSetting(key, days, seen, actionTurn)).changed;
+        });
       } },
     };
     let session = null;
     session = await showScreen("access_log", values, Object.assign(actions, closingActions(function () { endScreen(session, {}); })));
     view.session = session;
-    if (view.selected !== null) startLogRead(view);
+    if (view.selected !== null) {
+      startLogRead(view);
+      // The second command of a first turning on can be on its way when the screen opens: the screen
+      // of the key creation closed when the first command was confirmed.
+      followSecond(view, view.selected);
+    }
     // The procedure ends with {} however the screen closed.
     return { finished: session.finished.then(function () { return {}; }, function () { return {}; }) };
   }
@@ -5622,11 +6116,16 @@
     if (merged === null || !(merged.granted || merged.revoked_ms > 0 || merged.resumed_ms > 0 || merged.ttl_set_ms > 0)) {
       return unmoved(FIRST_PERIOD_DAYS);
     }
-    const firstGen = randomGen();
+    // The command of the move can make the first setting record of the key, as a first on and a
+    // turning off the user presses can: each carries the first_gen the device keeps for the key.
+    // The off command leaves a device whose store does not take that value as well (offFirstGen);
+    // the set command, which shows no setting, does not (keptFirstGen).
+    const off = merged.revoked_ms > merged.resumed_ms;
+    const firstGen = off ? offFirstGen(key.keyId) : keptFirstGen(key.keyId);
     const guard = function () {
       return keptDelegation(key.keyId) === null && appState().foreground === true ? null : "invalid_state";
     };
-    if (merged.revoked_ms > merged.resumed_ms) {
+    if (off) {
       compatRevokeEarlier(key).then(noop, noop);
       await sendCommands(key, function (base) { return offCommand(key, base, firstGen); }, null, guard);
       // An answer that stated a setting was followed: the device keeps it now, with the period the
@@ -5647,17 +6146,26 @@
     return null;
   }
 
-  /** A device that never kept a setting of the key the account uses read setting records of it:
-   *  another device of the account moved what the user set before the rebuild. A turning off, or a
-   *  shorter period, that this device knows from its own ledger may not have reached the shared
-   *  ledger when that device moved, and the move then left the user key at the nodes for longer
-   *  than the user set. This device moves the setting that way, once: an off command when the
-   *  ledgers say off, and a set command that shows the setting read and sets the shorter period
-   *  when the user had set one. It never turns a delegation on and never sets a longer period.
+  /** A device that never kept a setting of the key the account uses read setting records of it.
+   *  Where every one of them is the on of one gen, the program takes that on for the move of what
+   *  the user set before the rebuild, made by another device of the account: the move turns a
+   *  delegation on with one set command that shows no setting, which leaves the on of one gen, and
+   *  a first turning on the user presses with this program leaves the on of two (firstOn in
+   *  delegation.js). A turning off, or a shorter period, that this device knows from its own ledger
+   *  may not have reached the shared ledger when that device moved, and the move then left the user
+   *  key at the nodes for longer than the user set. This device moves the setting that way, once:
+   *  an off command when the ledgers say off, and a set command that shows the setting read and
+   *  sets the shorter period when the user had set one. It never turns a delegation on and never
+   *  sets a longer period.
    *
-   *  It does so only while every setting record of the key is the on of one gen (no one changed
-   *  the setting since the move) and the time of the node (timeMs) is not after MIGRATE_UNTIL_MS:
-   *  an old ledger must not undo what the user set in the rebuilt structure.
+   *  It does so only while every setting record of the key is the on of one gen and the time of
+   *  the node (timeMs) is not after MIGRATE_UNTIL_MS. The ledger a device keeps is compared with
+   *  no key, and the on of one gen is not only what the move leaves. A key the user turned on with
+   *  a program before version 111 holds it until its setting changes again, and so does a key
+   *  whose first turning on got no second record: no answer confirmed the first command, or no
+   *  node recorded the second. On such a key this device moves the off or the shorter period of
+   *  its ledger as well, and so does a device that reads the records between the two records of a
+   *  first turning on.
    *
    *  Returns "none" when there is nothing to move (the caller follows the setting read), "followed"
    *  when a command was answered and the answer was followed, and "pending" when the shared ledger
@@ -5681,7 +6189,9 @@
     const off = merged.revoked_ms > merged.resumed_ms;
     const shorter = merged.ttl_set_ms > 0 && merged.ttl_days < setting.days;
     if (!off && !shorter) return "none";
-    const firstGen = randomGen();
+    // The off command carries the first_gen the device keeps for the key (offFirstGen). The set
+    // command shows a setting, and a node reads no first_gen of such a command.
+    const firstGen = off ? offFirstGen(key.keyId) : randomGen();
     const guard = function () {
       return keptDelegation(key.keyId) === null && appState().foreground === true ? null : "invalid_state";
     };
@@ -6121,11 +6631,16 @@
   }
 
   /** Changes the period of the delegation. While the delegation is on the set command goes out;
-   *  while it is off only the period the next turning on offers changes. */
+   *  while it is off only the period the next turning on offers changes. A second command of a
+   *  first turning on of the key that is on its way (sendSecond) is waited for first, and the
+   *  setting the device keeps is read after it: two set commands of one device are never with the
+   *  nodes at one time, and the command of this change names the setting that command left. */
   async function compatSetGrantDays(args, turn) {
     const days = compatPeriod(args.days);
     if (days === null) throw fail("invalid_input", "days");
     const key = (await presentKey(turn)).key;
+    const second = secondOnItsWay(key.keyId);
+    if (second !== null) await second;
     if (keptDelegation(key.keyId) === null) await settled(readSetting(key, turn));
     const kept = keptDelegation(key.keyId);
     if (kept === null) throw fail("change_unconfirmed", "setting unknown");

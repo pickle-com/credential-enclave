@@ -1065,7 +1065,10 @@ pub fn provider_of<'a>(body: &'a JsonBody, key: &str) -> &'a str {
 ///    ([`Use::open`]).
 /// 6. The record volume of the account ([`Use::record`]).
 /// 7. The node writes the record of the events of the call to the log store and, at the same
-///    time, reads the names of the setting records of the key. It waits for both.
+///    time, reads the setting of the key: the names of its setting records, or, for a
+///    delegation whose device stated that every node of its account marks a change of a
+///    setting, the latest version of the change marker of the key
+///    (`store::read_behind_marker`). It waits for both.
 /// 8. A write that was not confirmed, or a setting that could not be read, is
 ///    `log_store_unavailable`. A setting that is not `on` erases the delegation:
 ///    `delegation_absent`. A setting with a shorter period moves the deadline forward.
@@ -1189,6 +1192,25 @@ impl<'a> Use<'a> {
             true => Buckets::HASHED,
             false => Buckets::BOTH,
         };
+        let read = async {
+            match view.peers_mark {
+                true => {
+                    store::read_behind_marker(
+                        node,
+                        self.boot,
+                        &view.key_id,
+                        &view.name_key,
+                        &view.marker,
+                        from,
+                    )
+                    .await
+                }
+                false => {
+                    store::read_names_alone(node, self.boot, &view.key_id, &view.name_key, from)
+                        .await
+                }
+            }
+        };
         let (written, read) = tokio::join!(
             store::write_events(
                 node,
@@ -1198,7 +1220,7 @@ impl<'a> Use<'a> {
                 &view.log_pk,
                 &events
             ),
-            store::read_setting(node, self.boot, &view.key_id, &view.name_key, from),
+            read,
         );
         let (name, setting) = match (written, read) {
             (Some(name), Some(setting)) => (name, setting),
@@ -1223,9 +1245,11 @@ impl<'a> Use<'a> {
             }
             (None, _) => return Err(ProtocolError::LogStoreUnavailable.into()),
         };
-        if setting.hashed_suffices() {
+        if setting.hashed_suffices {
             node.delegations.read_hashed_alone(&view.key_id);
         }
+        node.delegations
+            .note_marker(&view.key_id, &view.sign_pk, setting.marker);
         if let Err(erased) = node.delegations.judge(
             &view.key_id,
             view.instance,

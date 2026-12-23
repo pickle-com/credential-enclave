@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import test from "node:test";
 
 import * as c from "./crypto.mjs";
-import { World, buildSource, failureOf, register } from "./harness.mjs";
+import { World, buildSource, failureOf, gate, register } from "./harness.mjs";
 import { EarlierDevice } from "./earlier.mjs";
 
 const SOURCE = buildSource();
@@ -71,9 +71,12 @@ test("create_key registers the key, makes its item under the name of its key_id 
   assert.deepEqual(made, { key_state: "present", key_id: keys.keyId, delegation: "on" });
   assert.equal(world.account("user-1").keyId, keys.keyId);
   assert.deepEqual(Object.keys(device.keyItems()), ["k." + keys.keyId]);
+  // The first set command shows no setting; the second shows the on the first one set.
   const sets = world.received("set");
-  assert.equal(sets.length, 3);
-  assert.ok(sets.every((entry) => entry.command.seen === null && entry.command.days === 30));
+  assert.equal(sets.length, 6);
+  assert.ok(sets.every((entry) => entry.command.days === 30));
+  assert.ok(sets.slice(0, 3).every((entry) => entry.command.seen === null));
+  for (const entry of sets.slice(3)) assert.deepEqual(entry.command.seen, { gen: sets[0].command.first_gen, state: "on", days: 30 });
   assert.equal(device.state.key_state, "present");
   assert.equal(device.state.grant.state, "active");
   assert.ok(device.state.grant.not_after_ms > world.clock.now);
@@ -81,6 +84,36 @@ test("create_key registers the key, makes its item under the name of its key_id 
   // A key that exists is not made again.
   assert.deepEqual(await device.run("create_key"), { key_state: "present", key_id: keys.keyId });
   assert.equal(await failureOf(device.run("reset_key")), "invalid_state");
+});
+
+test("create_key ends when its first set command is confirmed and waits for no answer to the second", async () => {
+  const world = new World();
+  const device = fresh(world);
+  await device.event("session_ready");
+  // The second commands request gets no answer.
+  let arrived = 0;
+  let ended = false;
+  let endedAtSecond = null;
+  world.fault((request) => {
+    if (request.path !== "/api/secure/v4/commands") return false;
+    arrived += 1;
+    if (arrived !== 2) return false;
+    endedAtSecond = ended;
+    return true;
+  }, { gate: gate() }, 1);
+  const began = world.clock.now;
+  const making = device.call("create_key");
+  making.then(() => { ended = true; }, () => { ended = true; });
+  const made = await world.clock.until(making);
+  // No time of the model passed: the procedure waited for no timer, and so for no answer.
+  assert.equal(world.clock.now, began);
+  assert.equal(made.delegation, "on");
+  assert.equal(device.state.grant.state, "active");
+  assert.ok(device.state.grant.not_after_ms > world.clock.now);
+  // The second command left the device all the same, and its request was with the backend before
+  // the procedure ended.
+  assert.equal(world.received("set").length, 6);
+  assert.equal(endedAtSecond, false);
 });
 
 test("a key whose first set command no node confirmed is made, and the delegation is unconfirmed", async () => {

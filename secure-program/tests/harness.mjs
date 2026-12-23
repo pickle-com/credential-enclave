@@ -221,6 +221,10 @@ class NodeModel {
       this.binding.log = given.log || LOG_STORES[this.env];
       this.binding.format = given.format === undefined ? 4 : given.format;
     }
+    // The number of the marking rule of the node release: 1 unless the test asks for another,
+    // and no member for 0, as a node of a release without the rule writes its binding.
+    const mark = given.mark === undefined ? 1 : given.mark;
+    if (mark !== 0) this.binding.mark = mark;
     const bindingBytes = c.utf8(JSON.stringify(this.binding));
     if (this.env === "local") {
       this.document = c.utf8(JSON.stringify({ v: 4, platform: "local", binding: c.b64u(bindingBytes) }));
@@ -331,12 +335,20 @@ class NodeModel {
     if (command.type === "off") {
       this.delegations.delete(keyId);
       const top = this.world.topSetting(keys, this);
-      if (top === null || top.state === "on") {
+      // A node of a release with the marking rule records an off of a generation above the
+      // setting that comes first, whether that is on or off, and of the upper half: the first
+      // such off of a key gets 2^52 and half the first_gen. A node of a release without the rule
+      // records no off where off comes first already, gives an off the generation after the
+      // setting that comes first, and the first off of a key the first_gen of the command.
+      const marks = this.binding.mark !== undefined;
+      if (marks || top === null || top.state === "on") {
         // The user key stays erased whatever the log store answers.
         if (this.writeDown) {
           return refused("log_store_unavailable", { setting_read: true, setting: plainSetting(this.world.currentSetting(keys, this.now(), this)) });
         }
-        this.world.putSetting(keys, { gen: top === null ? command.first_gen : top.gen + 1, state: "off", days: 0 }, this.now(), "off");
+        const upper = 2 ** 52 + Math.floor(command.first_gen / 2);
+        const gen = marks ? (top !== null && top.gen >= 2 ** 52 ? top.gen + 1 : upper) : top !== null ? top.gen + 1 : command.first_gen;
+        this.world.putSetting(keys, { gen: gen, state: "off", days: 0 }, this.now(), "off");
       }
       return answer({ setting_read: true, setting: plainSetting(this.world.currentSetting(keys, this.now(), this)) });
     }
@@ -1045,6 +1057,8 @@ export class Device {
     this.foreground = given.foreground !== false;
     this.signedIn = given.signedIn !== false;
     this.store = new Map();
+    // The keys the device store takes no write of: a function of the key, or null for none.
+    this.storeRefuses = null;
     this.keyStore = new Map();
     this.keyStoreWrites = [];
     this.pendingNames = [];
@@ -1089,11 +1103,7 @@ export class Device {
       },
       keyStorePendingNames: () => device.pendingNames.slice(),
       storeGet: (key) => (device.store.has(key) ? device.store.get(key) : null),
-      storeSet: (key, value) => {
-        if (typeof value === "string") device.store.set(key, value);
-        else device.store.delete(key);
-        return null;
-      },
+      storeSet: (key, value) => device.storeWrite(key, value),
       programInfo: () => ({
         version: device.program.version, sha256: c.sha256(c.utf8(device.source)).toString("hex"),
         screens_sha256: device.heldScreens === undefined ? null : device.heldScreens,
@@ -1270,6 +1280,16 @@ export class Device {
   /** What the device keeps under a key of the program store, parsed. */
   kept(key) {
     return this.store.has(key) ? JSON.parse(this.store.get(key)) : null;
+  }
+
+  /** The storeSet of the bridge: keeps a text under a key and removes the key for any other value.
+   *  A write the device store does not take (storeRefuses) ends with store_failed, and the value
+   *  kept under the key stays as it was. */
+  storeWrite(key, value) {
+    if (this.storeRefuses !== null && this.storeRefuses(key)) throw new SecureError("store_failed", String(key));
+    if (typeof value === "string") this.store.set(key, value);
+    else this.store.delete(key);
+    return null;
   }
 
   /** Puts a master key into the key store under the name of its key_id and returns its keys. */

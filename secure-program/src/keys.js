@@ -187,8 +187,9 @@ function registrationProof(key, userId) {
  *  true when the account has a registered key that this device does not hold. The registration
  *  comes before the item: the store has no operation that removes an item, and a key whose
  *  registration failed would stay on the device and in the platform account store with no account
- *  that uses it. Returns {key_state, key_id, delegation}: delegation is on when the nodes
- *  answered that the setting is recorded, and unconfirmed when no answer said so. */
+ *  that uses it. Returns {key_state, key_id, delegation}: delegation is on when a node that
+ *  marks a change of a setting answered that the setting is recorded, and unconfirmed when no
+ *  such answer came. */
 async function makeKey(judged, replace, turn) {
   const masterKey = native.randomBytes(32);
   const key = deriveKeys(masterKey);

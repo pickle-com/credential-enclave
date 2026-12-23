@@ -50,11 +50,13 @@ function sameLogStore(a, b) {
 }
 
 /** Reads the binding a node put into its document: UTF-8 JSON of at most 512 bytes with v 4, the
- *  signing and the sealing public key (32 bytes each), env, role, log and format. local is whether
- *  the document is one of a development node: an attested document states prod, dev or alpha with
- *  a log store and a format, and whether the env of a development node is the one of the verifier
- *  is judged with the placement. Members the program does not know are passed over. Throws
- *  unverified for any other bytes. */
+ *  signing and the sealing public key (32 bytes each), env, role, log, format and mark. local is
+ *  whether the document is one of a development node: an attested document states prod, dev or
+ *  alpha with a log store and a format, and whether the env of a development node is the one of
+ *  the verifier is judged with the placement. mark is the number of the rule by which the node
+ *  marks a change of a setting in the log store, and 0 for a binding without that member: the
+ *  binding of a node of a release that keeps no such rule. Members the program does not know are
+ *  passed over. Throws unverified for any other bytes. */
 function readBinding(bytes, local) {
   const binding = bytes.length <= 512 ? jsonOfBytes(bytes) : undefined;
   const sign = b64uOfLength(member(binding, "sign"), 32);
@@ -63,7 +65,11 @@ function readBinding(bytes, local) {
   const envs = local ? ["prod", "dev", "alpha", "local"] : ["prod", "dev", "alpha"];
   if (envs.indexOf(binding.env) < 0 || ["call", "reserve"].indexOf(binding.role) < 0) throw unverified("binding");
   if (!local && (!isLogStore(binding.log) || !Number.isSafeInteger(binding.format))) throw unverified("binding");
-  return { sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format };
+  const mark = binding.mark === undefined ? 0 : binding.mark;
+  if (!Number.isSafeInteger(mark) || mark < 0) throw unverified("binding");
+  return {
+    sign: sign, seal: seal, env: binding.env, role: binding.role, log: binding.log, format: binding.format, mark: mark,
+  };
 }
 
 /** Verifies the attestation document of a node of platform nitro (COSE_Sign1 over a CBOR payload)
@@ -395,8 +401,13 @@ function verifyOperatorSignature(signature, statement, env) {
 const verifiedDocuments = new Map();
 
 /** Verifies a node from its verification material {document, proof, operator_signature} for a
- *  verifier {env, log, format} and returns {node, sign_pk, seal_pk, role} read from the
- *  binding of its document. The conditions, in this order: attestation (the attestation document
+ *  verifier {env, log, format} and returns {node, sign_pk, seal_pk, role, marks} read from the
+ *  binding of its document. marks is whether the binding states a marking rule: such a node
+ *  answers an off command and a set command with ok only after it wrote a new version of the
+ *  change marker of the key, so every node that reads the change marker reads the setting anew
+ *  before its next use of the key. It is no condition of the verification: a node of a release
+ *  without the rule verifies, and its answer confirms no turning off (carryCommands).
+ *  The conditions, in this order: attestation (the attestation document
  *  verifies), proof (the proof is the record of a node release in the public ledger whose
  *  measurement is the one of the document), operator_signature (the operator signature approves
  *  that release for the env of the verifier), placement (the env, the log store and the log
@@ -444,7 +455,10 @@ function verifyNodeFor(material, verifier) {
       binding.format !== verifier.format)) {
     throw failed("placement");
   }
-  return { node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role };
+  return {
+    node: b64u(binding.sign), sign_pk: b64u(binding.sign), seal_pk: b64u(binding.seal), role: binding.role,
+    marks: binding.mark >= 1,
+  };
 }
 
 /** Verifies a node for this device: the env is the env of the device, the log store the value of

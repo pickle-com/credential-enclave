@@ -25,7 +25,12 @@
 //! `credentials_expires_timestamp_seconds`, `memory_total_bytes`, `memory_available_bytes`,
 //! `body_limit_bytes` and `body_in_use_bytes`. The counters are the keys of `counts` of the
 //! `health` call, each with `_total` behind its name. A counter starts at 0 again when the node
-//! starts again: `started_timestamp_seconds` changes then.
+//! starts again: `started_timestamp_seconds` changes then. Three more counters are the CPU time
+//! of the kernel the node runs in, from `cpu` of the `health` call, in seconds:
+//! `cpu_user_seconds_total`, `cpu_system_seconds_total` and `cpu_idle_seconds_total`. They count
+//! from the boot of that kernel, for all its processors together, and are not written for a node
+//! whose `health` call states no `cpu`. In an enclave that kernel runs the node and nothing
+//! else, so the rate of the first two together is the vCPUs of the enclave in use.
 //!
 //! The series of the host program are named `credential_enclave_host_{name}` and carry no
 //! label of the node: whether its watch sees the node running, its open descriptors and their
@@ -74,6 +79,16 @@ pub struct Memory {
     pub body_in_use_bytes: u64,
 }
 
+/// `cpu` of the `health` call: the CPU time of the kernel the node runs in since that kernel
+/// booted, in milliseconds.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Cpu {
+    pub user_ms: u64,
+    pub system_ms: u64,
+    pub idle_ms: u64,
+}
+
 /// What the host program reads of the response of `GET /v4/health`. A key the response does
 /// not carry has its zero value, and a key this type does not name is not read.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -95,6 +110,9 @@ pub struct NodeHealth {
     /// The counts of the node since it started, by their names.
     pub counts: BTreeMap<String, Value>,
     pub memory: Memory,
+    /// `None` for a node whose kernel exposes no CPU time, and for a node of a release whose
+    /// `health` call has no such key.
+    pub cpu: Option<Cpu>,
 }
 
 /// Calls `GET /v4/health` of the node. `None` when the connection, the call or the reading of
@@ -305,6 +323,35 @@ fn node_series(text: &mut String, labels: &Labels, health: Option<&NodeHealth>) 
         "Time at which the credentials of the log store the node holds end, in seconds since the Unix epoch, 0 when it holds none.",
         format_args!("{}", seconds(health.credentials_expires_ms)),
     );
+    if let Some(cpu) = &health.cpu {
+        let times: [(&str, &str, u64); 3] = [
+            (
+                "cpu_user_seconds_total",
+                "CPU time in user mode of the kernel the node runs in since that kernel booted, in seconds.",
+                cpu.user_ms,
+            ),
+            (
+                "cpu_system_seconds_total",
+                "CPU time in kernel mode of the kernel the node runs in since that kernel booted, in seconds.",
+                cpu.system_ms,
+            ),
+            (
+                "cpu_idle_seconds_total",
+                "Idle CPU time of the kernel the node runs in since that kernel booted, in seconds.",
+                cpu.idle_ms,
+            ),
+        ];
+        for (name, help, ms) in times {
+            node_sample(
+                text,
+                labels,
+                "counter",
+                name,
+                help,
+                format_args!("{}", seconds(ms)),
+            );
+        }
+    }
     for (name, value) in &health.counts {
         let Some(count) = value.as_u64().filter(|_| is_count_name(name)) else {
             continue;
@@ -742,6 +789,9 @@ mod tests {
             "credential_enclave_memory_available_bytes{} 3221225472",
             "credential_enclave_body_limit_bytes{} 2147483648",
             "credential_enclave_body_in_use_bytes{} 1048576",
+            "credential_enclave_cpu_user_seconds_total{} 1.234",
+            "credential_enclave_cpu_system_seconds_total{} 0.567",
+            "credential_enclave_cpu_idle_seconds_total{} 89.012",
             "credential_enclave_calls_started_total{} 90",
             "credential_enclave_store_write_failures_total{} 1",
             "credential_enclave_calls_refused_capacity_total{} 1",
@@ -752,6 +802,7 @@ mod tests {
         }
         assert!(text.contains("# TYPE credential_enclave_calls_started_total counter\n"));
         assert!(text.contains("# TYPE credential_enclave_delegations gauge\n"));
+        assert!(text.contains("# TYPE credential_enclave_cpu_user_seconds_total counter\n"));
         // The series of the host program itself.
         for sample in [
             "credential_enclave_host_node_running 1",
@@ -792,6 +843,8 @@ mod tests {
         assert!(text.contains(r#"credential_enclave_later_count_total{node="n\"x",release="v3.0.0",env="prod",role="call"} 5"#), "{text}");
         assert!(!text.contains("Bad-Name"), "{text}");
         assert!(!text.contains("credential_enclave_text_total"), "{text}");
+        // The answer of this node states no `cpu`: no series of the CPU time is written.
+        assert!(!text.contains("credential_enclave_cpu_"), "{text}");
     }
 
     #[tokio::test]

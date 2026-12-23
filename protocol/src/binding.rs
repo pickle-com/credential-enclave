@@ -4,19 +4,22 @@
 //! ```text
 //! binding = UTF-8(JSON {"v":4,"sign":b64u(node signing public key),"seal":b64u(node sealing public key),
 //!                       "env":"prod","role":"call",
-//!                       "log":{"name":"...","region":"...","account":"...","buckets":n},"format":4})
+//!                       "log":{"name":"...","region":"...","account":"...","buckets":n},"format":4,
+//!                       "mark":1})
 //! ```
 //!
-//! `env`, `role` and `log` are the values a node received at boot, and `format` is the format
-//! number of the credential log in the source of the node program. A node does not change its
-//! binding after boot, so the binding a verifier read holds for as long as the node runs.
+//! `env`, `role` and `log` are the values a node received at boot, `format` is the format
+//! number of the credential log in the source of the node program, and `mark` is the number of
+//! the rule by which the node marks a change of a setting in the log store ([`crate::MARK`]).
+//! A node does not change its binding after boot, so the binding a verifier read holds for as
+//! long as the node runs.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::encoding::{b64u, b64u_decode_array, hex, to_json};
 use crate::keys::NodeKeys;
-use crate::{limits, purpose, FORMAT, VERSION};
+use crate::{limits, purpose, FORMAT, MARK, VERSION};
 
 /// An env: one environment the operator runs apart from the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -259,8 +262,9 @@ fn hashed(numbered: &str) -> String {
     format!("{front}-{numbered}")
 }
 
-/// What a binding states: the two public keys of a node, its env, its role, its log store and
-/// the format number of the records it writes.
+/// What a binding states: the two public keys of a node, its env, its role, its log store,
+/// the format number of the records it writes and the number of the rule by which it marks a
+/// change of a setting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
     /// The node signing public key (Ed25519). Its base64url form is the node identifier.
@@ -272,11 +276,16 @@ pub struct Binding {
     pub log: LogStore,
     /// The format number of the credential log the node writes.
     pub format: u64,
+    /// The number of the rule by which the node marks a change of the setting of a key in the
+    /// log store ([`crate::MARK`]), and 0 for a node whose binding states none: a node of a
+    /// release that writes a setting record without a notice and without a new version of
+    /// the change marker.
+    pub mark: u64,
 }
 
 impl Binding {
     /// The binding of a node with the keys `keys` that received `env`, `role` and `log` at
-    /// boot. Its format number is the one of this source.
+    /// boot. Its format number and the number of its marking rule are those of this source.
     pub fn of(keys: &NodeKeys, env: Env, role: Role, log: &LogStore) -> Binding {
         Binding {
             sign: keys.sign_public(),
@@ -285,7 +294,14 @@ impl Binding {
             role,
             log: log.clone(),
             format: FORMAT,
+            mark: MARK,
         }
+    }
+
+    /// Whether the node marks a change of the setting of a key in the log store: its binding
+    /// states a marking rule.
+    pub fn marks(&self) -> bool {
+        self.mark >= 1
     }
 
     /// The node identifier: `b64u(node signing public key)`.
@@ -293,10 +309,11 @@ impl Binding {
         b64u(&self.sign)
     }
 
-    /// The bytes of the binding: the JSON object with its seven keys in the order the format
-    /// writes them. They are at most 512 bytes long.
+    /// The bytes of the binding: the JSON object with its keys in the order the format writes
+    /// them. They are at most 512 bytes long. A binding that states no marking rule has no
+    /// key `mark`: its bytes are those a node of a release without that rule writes.
     pub fn to_bytes(&self) -> Vec<u8> {
-        to_json(&serde_json::json!({
+        let mut binding = serde_json::json!({
             "v": VERSION,
             "sign": b64u(&self.sign),
             "seal": b64u(&self.seal),
@@ -304,14 +321,21 @@ impl Binding {
             "role": self.role.as_str(),
             "log": self.log.to_value(),
             "format": self.format,
-        }))
+        });
+        if self.mark != 0 {
+            if let Some(object) = binding.as_object_mut() {
+                object.insert("mark".to_string(), Value::from(self.mark));
+            }
+        }
+        to_json(&binding)
     }
 
     /// Reads a binding: at most 512 bytes of a JSON object in which `v` is 4, `sign` and
     /// `seal` are the base64url of 32 bytes, `env` is an env value, `role` a role value, `log`
-    /// a log store and `format` an integer. Every other value is `None`. Keys the protocol
-    /// does not define are ignored, so a later node release can add a key and an earlier
-    /// reader still reads the binding.
+    /// a log store, `format` an integer and `mark`, when the binding has that key, an
+    /// integer. Every other value is `None`. A binding without `mark` states the marking rule
+    /// 0: none. Keys the protocol does not define are ignored, so a later node release can add
+    /// a key and an earlier reader still reads the binding.
     pub fn from_bytes(binding: &[u8]) -> Option<Binding> {
         if binding.len() > limits::BINDING_BYTES {
             return None;
@@ -321,7 +345,11 @@ impl Binding {
             return None;
         }
         let format = value.get("format")?.as_u64()?;
-        if format > limits::INTEGER_MAX {
+        let mark = match value.get("mark") {
+            None => 0,
+            Some(mark) => mark.as_u64()?,
+        };
+        if format > limits::INTEGER_MAX || mark > limits::INTEGER_MAX {
             return None;
         }
         Some(Binding {
@@ -331,6 +359,7 @@ impl Binding {
             role: Role::parse(value.get("role")?.as_str()?)?,
             log: LogStore::from_value(value.get("log")?)?,
             format,
+            mark,
         })
     }
 }
@@ -454,7 +483,7 @@ mod tests {
                 concat!(
                     r#"{{"v":4,"sign":"{}","seal":"{}","env":"prod","role":"call","#,
                     r#""log":{{"name":"character-credential-log-prod","region":"us-west-2","#,
-                    r#""account":"553424001018","buckets":1024}},"format":4}}"#
+                    r#""account":"553424001018","buckets":1024}},"format":4,"mark":1}}"#
                 ),
                 b64u(&keys.sign_public()),
                 b64u(&keys.seal_public())
@@ -466,7 +495,15 @@ mod tests {
 
         let mut value: Value = serde_json::from_slice(&bytes).unwrap();
         value["later"] = serde_json::json!({"a": 1});
-        assert_eq!(Binding::from_bytes(&to_json(&value)), Some(binding));
+        assert_eq!(Binding::from_bytes(&to_json(&value)), Some(binding.clone()));
+        assert!(binding.marks());
+        // The binding of a node of a release without a marking rule has no key `mark`: it
+        // reads as the rule 0, and its bytes are written without that key.
+        let mut unmarked: Value = serde_json::from_slice(&bytes).unwrap();
+        unmarked.as_object_mut().unwrap().remove("mark");
+        let read = Binding::from_bytes(&to_json(&unmarked)).unwrap();
+        assert_eq!((read.mark, read.marks()), (0, false));
+        assert_eq!(read.to_bytes(), to_json(&unmarked));
 
         let changed = |change: fn(&mut Value)| {
             let mut value: Value = serde_json::from_slice(&bytes).unwrap();
@@ -488,6 +525,10 @@ mod tests {
         );
         assert_eq!(
             changed(|value| value["format"] = serde_json::json!("4")),
+            None
+        );
+        assert_eq!(
+            changed(|value| value["mark"] = serde_json::json!(true)),
             None
         );
         assert_eq!(
