@@ -486,7 +486,7 @@ export class World {
     let account = this.accounts.get(userId);
     if (account === undefined) {
       account = {
-        userId: userId, keyId: null, signPk: null, logPk: null, namedSecrets: false, connections: [],
+        userId: userId, keyId: null, signPk: null, logPk: null, namedSecrets: false, identityKey: false, connections: [],
         logins: new Map(), cards: new Map(), secrets: new Map(), oneTimes: new Map(), mailSetup: null, writes: [],
       };
       this.accounts.set(userId, account);
@@ -665,6 +665,7 @@ export class World {
     if (key === "GET /api/secure/v4/account") {
       const answer = { user_id: account.userId, key_id: account.keyId };
       if (account.namedSecrets) answer.named_secrets = true;
+      if (account.identityKey !== false) answer.identity_key = account.identityKey;
       return ok(answer);
     }
     if (key === "PUT /api/secure/v4/account/key") {
@@ -1079,6 +1080,12 @@ export class Device {
     this.panels = new Map();
     this.program = null;
     this.source = null;
+    // Whether the app build of this device has the operations of the app key root, the roots the
+    // program handed it (null: told to forget) and what its native code reads from the key groups
+    // of its channels, by channel.
+    this.appKeys = given.appKeys !== false;
+    this.appKeyRoots = [];
+    this.identityKeyChannels = new Map();
     world.account(this.userId);
     world.devices.push(this);
   }
@@ -1128,6 +1135,18 @@ export class Device {
       screenUpdate: (args) => device.screenUpdate(args),
       screenClose: (args) => device.screenClose(args),
     });
+    if (device.appKeys) {
+      Object.assign(native, {
+        appKeyRoot: (args) => {
+          device.appKeyRoots.push(args.root === null ? null : JSON.parse(JSON.stringify(args)));
+          return null;
+        },
+        identityKeys: (args) => {
+          const channel = device.identityKeyChannels.get(args.channel);
+          return channel === undefined ? null : JSON.parse(JSON.stringify(channel));
+        },
+      });
+    }
     return Object.freeze(native);
   }
 

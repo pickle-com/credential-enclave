@@ -170,7 +170,10 @@ function storedForm(key, value) {
       Number.isSafeInteger(value.made_ms) && value.made_ms >= 0;
   }
   if (key.indexOf("log.") === 0) return Number.isSafeInteger(value.read_ms) && value.read_ms >= 0;
-  if (key === "account") return typeof value.key_id === "string" && /^[0-9a-f]{16}$/.test(value.key_id);
+  if (key === "account") {
+    return typeof value.key_id === "string" && /^[0-9a-f]{16}$/.test(value.key_id) &&
+      (value.user_id === undefined || (typeof value.user_id === "string" && value.user_id !== ""));
+  }
   if (key.indexOf("compat.") === 0) return compatStoredForm(key, value);
   return false;
 }
@@ -258,6 +261,7 @@ function handleEvent(name, payload) {
   if (name === "start") {
     deviceEnv();
     publishState();
+    handKeptAppKeyRoot();
     wake();
   } else if (name === "foreground") {
     screenForegrounded();
@@ -270,6 +274,7 @@ function handleEvent(name, payload) {
     closeOpenScreen();
     forgetTransfer();
     forgetJudgedKey();
+    forgetAppKeyRoot();
     if (has("screenOpen")) {
       native.publish({ state: { key_state: null, delegation: null, key_pending: null, named_secrets: null, secret_site_switch: null } });
     }

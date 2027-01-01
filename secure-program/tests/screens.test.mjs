@@ -107,6 +107,16 @@ test("every screen is opened with the values and the actions the contract names"
   assert.equal(await failureOf(look(fresh, "create_key", {})), "cancelled");
   assert.equal(await failureOf(look(withKey, "enter_app_password", { identity: "someone@naver.com" })), "cancelled");
   assert.equal(await failureOf(look(waiting, "begin_transfer", {})), "cancelled");
+  assert.equal(await failureOf(look(fresh, "create_key_without_delegation", {})), "cancelled");
+  const inChannel = async (world) => {
+    const device = await withKey(world);
+    device.identityKeyChannels.set("S0CHANNEL", {
+      user_id: "user-1", image: new Array(64).fill(1),
+      accounts: [{ user_id: "user-1", fingerprint: new Array(16).fill("0A").join(":") }],
+    });
+    return device;
+  };
+  assert.deepEqual(await look(inChannel, "open_identity_keys", { channel: "S0CHANNEL" }), {});
   assert.equal(await failureOf(look(withKey, "open_login", { name: "shop.example" })), "cancelled");
   assert.equal(await failureOf(look(withKey, "open_card", { name: "" })), "cancelled");
   assert.deepEqual(await look(withKey, "open_secret", { name: "API_KEY" }), { name: "API_KEY", state: "absent", deleted: false });
@@ -797,7 +807,9 @@ test("the confirmation of the key screen makes the key and turns its delegation 
   device.load(SOURCE);
   await device.event("start");
   const procedure = await open(device, "create_key", { character_name: "Pickle", character_name_subject: "피클이" });
-  assert.deepEqual(device.screen.values, { mode: "first", period_days: 30, character_name: "Pickle", character_name_subject: "피클이" });
+  assert.deepEqual(device.screen.values, {
+    mode: "first", period_days: 30, identity_key: false, character_name: "Pickle", character_name_subject: "피클이",
+  });
   assert.equal(world.commands.length, 0);
   await arm(device);
   // A registration that fails leaves the screen open and makes no item.
@@ -882,6 +894,8 @@ test("a key that replaces the key of the account removes no item, and an unconfi
   device.load(SOURCE);
   const procedure = await open(device, "create_key", {});
   assert.equal(device.screen.values.mode, "replace");
+  // An account the backend names no account identity key of sees the screen without those words.
+  assert.equal(device.screen.values.identity_key, false);
   await arm(device);
   world.loseReplies = true;
   await act(device, "confirm");

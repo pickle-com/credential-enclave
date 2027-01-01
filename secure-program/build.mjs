@@ -20,7 +20,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const MODULES = [
   "bytes.js", "constants.js", "trust.js", "runtime.js", "keys.js", "der.js", "verify.js", "update.js",
   "delegation.js", "log.js", "rows.js", "connections.js", "transfer.js", "screens.js", "screen_flows.js",
-  "vault.js", "compat_bridge.js", "compat_keys.js", "compat_migrate.js", "compat_log.js", "compat_ui.js",
+  "app_key_root.js", "vault.js", "compat_bridge.js", "compat_keys.js", "compat_migrate.js", "compat_log.js", "compat_ui.js",
   "procedures.js",
 ];
 

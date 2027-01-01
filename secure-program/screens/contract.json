@@ -7,7 +7,7 @@
     "actions": ["close", "back", "refresh", "load_older", "select_key", "set_delegation", "set_days"]
   },
   "key_create": {
-    "values": ["mode", "period_days", "character_name", "character_name_subject"],
+    "values": ["mode", "period_days", "identity_key", "character_name", "character_name_subject"],
     "actions": ["confirm", "close", "back"]
   },
   "mail_app_password": {
@@ -17,6 +17,14 @@
   "key_transfer": {
     "values": ["role", "stage", "code", "failure", "device"],
     "actions": ["approve", "decline", "submit_code", "cancel", "close", "back"]
+  },
+  "key_create_without_delegation": {
+    "values": ["mode"],
+    "actions": ["confirm", "close", "back"]
+  },
+  "identity_keys": {
+    "values": ["rows", "accounts", "view"],
+    "actions": ["close", "back", "view"]
   },
   "vault_login": {
     "values": [

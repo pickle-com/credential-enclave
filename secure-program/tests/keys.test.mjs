@@ -33,7 +33,7 @@ test("the key state follows the key_id the backend names and the keys the device
   register(world, "user-1", keys);
   await world.clock.advance(61000);
   assert.deepEqual(await device.run("sync"), { key_state: "present" });
-  assert.deepEqual(device.kept("account"), { v: 1, key_id: keys.keyId });
+  assert.deepEqual(device.kept("account"), { v: 1, key_id: keys.keyId, user_id: device.userId });
   assert.equal(device.state.key_state, "present");
   assert.equal(device.state.key_pending, false);
 });

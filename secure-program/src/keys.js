@@ -116,7 +116,8 @@ function deviceKey(keyId) {
   return null;
 }
 
-// The last judgement of this runtime {atMs, userId, keyId, keyState} (null: none yet, or dropped).
+// The last judgement of this runtime {atMs, userId, keyId, keyState, namedSecrets, identityKey}
+// (null: none yet, or dropped).
 let judgement = null;
 
 /** The judgement of the key of the account this runtime made last, or null. */
@@ -128,16 +129,26 @@ function forgetJudgedKey() {
   judgement = null;
 }
 
-/** The judgement of the key of the account: {userId, keyId, keyState, key}. keyId is the key_id
- *  the backend says is registered (null: none), keyState is present (that master key is on this
- *  device: key is its derived keys), waiting (it is not) or absent (no key is registered). The
- *  judgement is kept in the memory of the runtime for KEY_JUDGE_TTL_MS. A failed request leaves
- *  what was judged and published before. */
+/** The judgement of the key of the account: {userId, keyId, keyState, key, identityKey}. keyId
+ *  is the key_id the backend says is registered (null: none), keyState is present (that master key
+ *  is on this device: key is its derived keys), waiting (it is not) or absent (no key is
+ *  registered). identityKey is true when the backend says the account has an account identity key
+ *  in the public key directory of the backend: a value of the operator domain that only adds what
+ *  the screen of a new key says is lost (createKeyProcedure). The judgement is kept in the memory
+ *  of the runtime for KEY_JUDGE_TTL_MS. A failed request leaves what was judged and published
+ *  before. */
 async function judgeKey(turn) {
+  const judged = await judgeKeyNow(turn);
+  handAppKeyRoot(judged);
+  return judged;
+}
+
+async function judgeKeyNow(turn) {
   if (judgement !== null && native.nowMs() - judgement.atMs < KEY_JUDGE_TTL_MS && native.nowMs() >= judgement.atMs) {
     return {
       userId: judgement.userId, keyId: judgement.keyId, keyState: judgement.keyState,
       key: judgement.keyState === "present" ? deviceKey(judgement.keyId) : null,
+      identityKey: judgement.identityKey,
     };
   }
   const account = await api("GET", "/api/secure/v4/account", null, null, null, turn);
@@ -152,10 +163,11 @@ async function judgeKey(turn) {
   judgement = {
     atMs: native.nowMs(), userId: userId, keyId: keyId, keyState: keyState,
     namedSecrets: account.named_secrets === true,
+    identityKey: account.identity_key === true,
   };
-  writeStored("account", keyId === null ? null : { key_id: keyId });
+  writeStored("account", keyId === null ? null : { key_id: keyId, user_id: userId });
   publishState();
-  return { userId: userId, keyId: keyId, keyState: keyState, key: key };
+  return { userId: userId, keyId: keyId, keyState: keyState, key: key, identityKey: judgement.identityKey };
 }
 
 /** The judgement when the key of the account is on this device; key_required otherwise. */
@@ -182,15 +194,13 @@ function registrationProof(key, userId) {
   return native.ed25519Sign(key.signSeed, b64u(utf8("pickle.secure.v4.register\n" + userId)));
 }
 
-/** Makes a master key, registers it on the account, puts it into the platform secret store and
- *  sends the setting command that turns its delegation on for FIRST_PERIOD_DAYS days. replace is
- *  true when the account has a registered key that this device does not hold. The registration
- *  comes before the item: the store has no operation that removes an item, and a key whose
- *  registration failed would stay on the device and in the platform account store with no account
- *  that uses it. Returns {key_state, key_id, delegation}: delegation is on when a node that
- *  marks a change of a setting answered that the setting is recorded, and unconfirmed when no
- *  such answer came. */
-async function makeKey(judged, replace, turn) {
+/** Makes a master key, registers it on the account and puts it into the platform secret store.
+ *  replace is true when the account has a registered key that this device does not hold. The
+ *  registration comes before the item: the store has no operation that removes an item, and a key
+ *  whose registration failed would stay on the device and in the platform account store with no
+ *  account that uses it. The device keeps that the key has no setting of its delegation. Returns
+ *  the derived keys. */
+async function registerNewKey(judged, replace, turn) {
   const masterKey = native.randomBytes(32);
   const key = deriveKeys(masterKey);
   await api("PUT", "/api/secure/v4/account/key", {
@@ -199,8 +209,18 @@ async function makeKey(judged, replace, turn) {
   keyStoreAdd("k." + key.keyId, masterKey);
   writeStored("delegation." + key.keyId, { setting: null, off_pending: false, period_days: FIRST_PERIOD_DAYS });
   forgetJudgedKey();
-  writeStored("account", { key_id: key.keyId });
+  writeStored("account", { key_id: key.keyId, user_id: judged.userId });
   publishState();
+  handAppKeyRoot({ userId: judged.userId, keyId: key.keyId, keyState: "present", key: key });
+  return key;
+}
+
+/** Makes a master key (registerNewKey) and sends the setting command that turns its delegation on
+ *  for FIRST_PERIOD_DAYS days. Returns {key_state, key_id, delegation}: delegation is on when a
+ *  node that marks a change of a setting answered that the setting is recorded, and unconfirmed
+ *  when no such answer came. */
+async function makeKey(judged, replace, turn) {
+  const key = await registerNewKey(judged, replace, turn);
   // The key is made whatever the setting command comes to: a command no answer confirmed leaves
   // the delegation unconfirmed, and the program does not send it again by itself.
   let delegation = "on";
@@ -211,4 +231,11 @@ async function makeKey(judged, replace, turn) {
     delegation = "unconfirmed";
   }
   return { key_state: "present", key_id: key.keyId, delegation: delegation };
+}
+
+/** Makes a master key (registerNewKey) and sends no setting command: the delegation of the key is
+ *  off until the user turns it on. Returns {key_state, key_id, delegation: "off"}. */
+async function makeKeyOnly(judged, replace, turn) {
+  const key = await registerNewKey(judged, replace, turn);
+  return { key_state: "present", key_id: key.keyId, delegation: "off" };
 }
