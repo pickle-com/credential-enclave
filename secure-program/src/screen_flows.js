@@ -293,7 +293,10 @@ async function openAccessLogProcedure(args, turn) {
 
 /** create_key: the screen on which the user confirms the making of the master key. The
  *  confirmation of that screen is the operation of the user that turns the delegation of the key
- *  on for the first time. */
+ *  on for the first time. A key that replaces the key of the account also loses what the app kept
+ *  under the keys of the old app key root; the screen says so (identity_key) when the backend said
+ *  the account has an account identity key. An account without one sees the screen without those
+ *  words. */
 async function createKeyProcedure(args, turn) {
   const judged = await judgeKey(turn);
   if (judged.keyState === "present") throw fail("invalid_state", judged.keyState);
@@ -301,6 +304,7 @@ async function createKeyProcedure(args, turn) {
   let session = null;
   session = await showScreen("key_create", {
     mode: replace ? "replace" : "first", period_days: FIRST_PERIOD_DAYS,
+    identity_key: replace && judged.identityKey === true,
     character_name: declaredName(args.character_name), character_name_subject: declaredName(args.character_name_subject),
   }, Object.assign({
     confirm: { confirm: true, run: async function (given, actionTurn) {

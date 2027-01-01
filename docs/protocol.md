@@ -32,12 +32,28 @@ record key               = HKDF(ikm = UK, salt = the 16 bytes of the record id,
                                 info = "pickle.secure.v1.record", 32)
 log name key NK          = HKDF(ikm = UK, salt = none, info = "pickle.secure.v4.log-name", 32)
 
+app key root             = HKDF(ikm = MK, salt = none, info = "pickle.secure.v1.app-key-root", 32)
+account identity key     = the Ed25519 public key of the seed
+                           HKDF(ikm = app key root, salt = none,
+                                info = "pickle.app-key.v1.account-identity", 32)
+
 node identifier          = b64u(node signing public key)                             (43 characters)
 ```
 
 HKDF is HKDF-SHA256 (RFC 5869), and "salt = none" is the salt of length zero. A node never
 receives the master key. It receives the user key and the two public keys (`sign_pk`, `log_pk`)
 from the device.
+
+The app key root is the one value derived from the master key that the secure program hands to
+the native code of the app (the bridge operation `appKeyRoot`, `secure-program/src/app_key_root.js`).
+The keys an app keeps on the devices of an account alone come from it: every device that holds the
+master key computes the same root. The root goes to no request, to no node, to no stored value of
+the program and to no value an ordinary screen reads, and an HKDF output under another info gives
+neither the master key nor the other values above. With the root the program hands the account
+identity key and a proof that the account uses it: the Ed25519 signature of the account signing
+key over `"pickle.app-key.v1.account-identity-key\n" || user_id || "\n" || b64u(account identity key)`.
+The backend lists that key for an account only when the proof verifies under the `sign_pk`
+registered on the account. A node receives neither the root nor a key derived from it.
 
 A node makes two key pairs when its process starts, inside the enclave: an Ed25519 signing key
 and an X25519 sealing key. Both live as long as the node process.

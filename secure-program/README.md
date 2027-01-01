@@ -3,7 +3,11 @@
 The secure program is the code the secure executor of the Pickle apps runs on the device of a user:
 JavaScriptCore on iOS, QuickJS on Android. It holds the master key of the user, verifies the nodes
 of the credential enclave before it gives them the user key, encrypts the values the user enters,
-reads the credential log, and moves the master key between the devices of one account. An app
+reads the credential log, and moves the master key between the devices of one account. For the
+keys an app keeps on the devices of an account alone it derives the app key root of the account
+from the master key and hands it to the native code of the app, makes a master key without turning
+its delegation on, and shows the account identity public keys of a channel on a protected screen.
+An app
 receives the program as one source file, `secure-program.js`, and runs only a source whose release
 is recorded in the public ledger and approved by an operator signature.
 
